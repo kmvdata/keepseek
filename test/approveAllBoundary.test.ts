@@ -58,6 +58,7 @@ interface ApproveAllHost {
   approveAllRerun?: ApproveAllTrigger;
   approveAllTimer?: ReturnType<typeof setTimeout>;
   approveAllInFlight: boolean;
+  approveAllWaitRepeats: Map<string, number>;
   warnedApproveAllReasons: Set<string>;
   repairLoopsBySession: Map<string, { status: string; pendingDraftEditIds: string[] }>;
   drainApproveAllExecution(trigger: ApproveAllTrigger): Promise<void>;
@@ -327,6 +328,64 @@ test('a trigger that arrives mid-pass is queued, not dropped', async t => {
   assert.equal(queuedPassRan, true, 'the queued trigger runs after the pass ends: '
     + JSON.stringify(h.host.approveAllLedger));
   assert.equal(h.host.approveAllRerun, undefined, 'the queued trigger is consumed once');
+});
+
+/**
+ * A held slot must not be an endless wait.
+ *
+ * The failure this pins: the slot-held branch recorded `deferred_to_boundary`
+ * through the once-per-draft helper, which never spent the wait budget, so
+ * `wait_exhausted` was unreachable on that path and the card kept promising a
+ * boundary that never came. The fixes are that the wait ages per pass and that
+ * the deferral schedules the one follow-up pass it needs.
+ */
+test('a held interaction slot ages into a manual-eligible stop instead of an endless wait', async t => {
+  const h = await createHarness({ approvalMode: 'approve-all' });
+  t.after(() => h.dispose());
+  const set = h.host.changeSets.addDraftEdits({
+    runId: 'run-1', sessionId: h.session.id, messageId: 'message-1',
+    edits: [createDraftFixture(h.root, 'edit-held', 'held.ts')]
+  })!;
+  const slot = holdInteractionSlot(h.host, h.session.id);
+
+  // The timer is the real scheduled attempt; draining the step directly while
+  // cancelling it keeps this test about the budget instead of about a timer race.
+  const step = async () => {
+    if (h.host.approveAllTimer) {
+      clearTimeout(h.host.approveAllTimer);
+      h.host.approveAllTimer = undefined;
+    }
+    await h.host.drainApproveAllStep('continuation');
+  };
+
+  await step();
+  assert.equal(h.host.approveAllStops.get(set.id)?.reason, undefined,
+    'the first wait is still a wait, not a stop');
+  assert.notEqual(h.host.approveAllTimer, undefined,
+    'a slot-held deferral schedules the follow-up pass it needs');
+
+  for (let pass = 0; pass < 3; pass += 1) await step();
+  assert.equal(h.host.approveAllStops.get(set.id)?.reason, 'wait_exhausted',
+    'repeated waits with no progress become a stated stop: ' + JSON.stringify(h.host.approveAllStops.get(set.id)));
+  assert.equal(h.host.approveAllStops.get(set.id)?.gate, 'preflight_failed');
+  assert.equal(h.host.approveAllBlocked.has(set.id), true, 'the draft is latched for manual handling');
+
+  const blocked = h.host.approveAllViewModel(h.session.id).blocked.find(item => item.id === set.id);
+  assert.equal(blocked?.gate, 'preflight_failed', 'the view model carries the exact gate');
+  assert.equal(blocked?.manual, true, 'a file draft offers the manual fallback once nothing is scheduled');
+
+  // Boundedness: the exhausted wait is sticky and restarts nothing, so no pass
+  // can revive the budget or leave a periodic retry behind.
+  await step();
+  assert.equal(h.host.approveAllWaitRepeats.has(set.id), false, 'a spent budget is not refilled');
+  assert.equal(h.host.approveAllTimer, undefined, 'no follow-up pass is scheduled after exhaustion');
+  assert.equal(h.host.approveAllRerun, undefined);
+  assert.equal(h.host.approveAllStops.get(set.id)?.reason, 'wait_exhausted', 'the stop stays sticky');
+
+  // Handing the slot back is still a real boundary; whether that pass writes the
+  // draft is covered by the slot_unavailable case below, so it is not re-asserted
+  // here with a timer of its own.
+  slot.release();
 });
 
 test('slot_unavailable is recorded and the same draft is applied after slot_released', async t => {

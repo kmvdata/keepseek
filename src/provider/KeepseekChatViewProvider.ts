@@ -309,6 +309,9 @@ const APPROVE_ALL_MAX_FOREIGN_SESSIONS = 3;
  * never show neither a write nor a button.
  */
 const APPROVE_ALL_MAX_WAITS_PER_DRAFT = 3;
+/** Delay before the single follow-up pass a slot-held deferral schedules for
+ * itself. Without it a wait whose release never arrives has no next attempt. */
+const APPROVE_ALL_SLOT_RETRY_MS = 1500;
 /** What one session contributed to a project-wide approve-all pass. */
 type ApproveAllUnitResult = 'served' | 'deferred' | 'blocked' | 'none';
 interface ApproveAllLedgerEntry {
@@ -5941,6 +5944,30 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   /**
+   * A wait that also spends the draft's wait budget.
+   *
+   * Delegating to `noteApproveAllDraftOnce` keeps one ledger entry per
+   * (draft, gate), while the counter makes the promise of "the next boundary
+   * tries again" finite. Without the counter a wait whose boundary never arrives
+   * stays a wait forever, and the card keeps advertising an attempt that does not
+   * exist.
+   */
+  private noteApproveAllWaitOnce(draftId: string, gate: ApproveAllGate, trigger: ApproveAllTrigger, reason: string): void {
+    // Sticky: a spent budget must not be revived by the next pass.
+    if (this.approveAllStops.get(draftId)?.reason === 'wait_exhausted') return;
+    const repeats = (this.approveAllWaitRepeats.get(draftId) ?? 0) + 1;
+    if (repeats >= APPROVE_ALL_MAX_WAITS_PER_DRAFT) {
+      this.approveAllWaitRepeats.delete(draftId);
+      this.approveAllStops.set(draftId, { gate: 'preflight_failed', reason: 'wait_exhausted', trigger });
+      this.approveAllBlocked.add(draftId);
+      this.recordApproveAllGate('preflight_failed', trigger, { draftId, reason: 'wait_exhausted' });
+      return;
+    }
+    this.approveAllWaitRepeats.set(draftId, repeats);
+    this.noteApproveAllDraftOnce(draftId, gate, trigger, reason);
+  }
+
+  /**
    * Record why one draft did not reach the disk, in one place: the ledger entry,
    * the latch used by the view model, and the per-draft stop that outlives
    * ledger rotation. `deferred_to_boundary` is a wait, not a block.
@@ -6097,7 +6124,20 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     if (this.interactions.currentFor(session.id)) {
       const pending = this.pendingApproveAllDrafts(session.id);
       for (const draft of pending) {
-        this.noteApproveAllDraftOnce(draft.id, 'deferred_to_boundary', trigger, 'interaction_slot_held');
+        this.noteApproveAllWaitOnce(draft.id, 'deferred_to_boundary', trigger, 'interaction_slot_held');
+      }
+      // A wait only means something while an attempt is scheduled. The release
+      // callback is the normal boundary, but it can arrive before this pass or be
+      // refused by its own guards, so the deferral schedules the one follow-up it
+      // needs. `continuation` is deliberately not a window trigger: a window
+      // trigger would clear the wait budget and turn the retry into a poll.
+      //
+      // `approveAllInFlight` is not consulted on purpose: this branch runs inside
+      // the pass that set it, so it names the attempt that just gave up, not a
+      // future one. Only a pending timer or a queued rerun is a real next attempt.
+      const exhausted = pending.some(draft => this.approveAllStops.get(draft.id)?.reason === 'wait_exhausted');
+      if (pending.length && !exhausted && !this.approveAllTimer && !this.approveAllRerun) {
+        this.startApproveAllTimer('continuation', APPROVE_ALL_SLOT_RETRY_MS);
       }
       return pending.length ? 'deferred' : 'none';
     }
