@@ -45,6 +45,9 @@ export const READ_PLUGIN_SKILL_TOOL_NAME = 'keepseek_read_plugin_skill';
  * prompt-generation turn adds it, so it never joins a frozen session schema. */
 export const ASK_CHOICES_TOOL_NAME = 'keepseek_ask_choices';
 export const CURRENT_AGENT_PROTOCOL_VERSION = 15;
+/** Declared before a prompt-generation answer. Prompt-only for the same reason:
+ * the projection adds it, so it never joins a frozen session schema. */
+export const PROMPT_VERDICT_TOOL_NAME = 'keepseek_prompt_verdict';
 
 const UNPROJECTED_HISTORY_MESSAGE_LIMIT = 24;
 const CORE_AGENT_TOOL_NAMES = [
@@ -577,6 +580,7 @@ function getRawAgentTools(): DeepSeekFunctionTool[] {
     createDraftRunTool(),
     createApplyPatchTool(),
     createAskChoicesTool(),
+    createPromptVerdictTool(),
     {
       type: 'function',
       function: {
@@ -1259,6 +1263,35 @@ function createAskChoicesTool(): DeepSeekFunctionTool {
           }
         },
         required: ['question', 'options'],
+        additionalProperties: false
+      }
+    }
+  };
+}
+
+/**
+ * The verdict is a declaration, not an inspection: the turn states whether the
+ * request is executable before it writes the answer. Read-only, and prompt-only
+ * for the same reason as the list dialog above: only that turn exposes it, so no
+ * other session freezes it into its tool schema.
+ */
+function createPromptVerdictTool(): DeepSeekFunctionTool {
+  return {
+    type: 'function',
+    function: {
+      name: PROMPT_VERDICT_TOOL_NAME,
+      description: 'Declare exactly once, before answering, whether the request can be carried out from what you inspected: feasible when it can, blocked when it cannot. Read-only: it never inspects or changes the workspace. Prompt-only, so it never joins a frozen session schema.',
+      strict: true,
+      parameters: {
+        type: 'object',
+        properties: {
+          verdict: {
+            type: 'string',
+            enum: ['feasible', 'blocked'],
+            description: 'feasible when the request is executable as written; blocked when a missing target, contradictory criteria, unsupported capability or failed premise prevents it.'
+          }
+        },
+        required: ['verdict'],
         additionalProperties: false
       }
     }

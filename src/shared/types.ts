@@ -746,6 +746,10 @@ export interface HandoffPromptBlock {
   version: 1;
   body: string;
   bodyHash: string;
+  /** Present only when the turn declared the request executable before answering.
+   * Absent for legacy blocks and for answers that never declared a verdict, which
+   * keeps them copyable but withholds every execution affordance. */
+  verdict?: 'feasible';
 }
 
 /** One image attachment. Bytes live only in the content-addressed attachment

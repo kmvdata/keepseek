@@ -23,7 +23,6 @@ export const conversationsMenuBindingsFragment: WebviewFragment = {
         if (target.closest('input, select, button, label')) {
           return;
         }
-        if (!canNavigateSessions()) return;
 
         var item = target.closest('[data-session-id]');
         var sessionId = item?.dataset.sessionId || '';
@@ -97,7 +96,6 @@ export const conversationsMenuBindingsFragment: WebviewFragment = {
         var item = target.closest('[data-session-id]');
         if (item && (event.key === 'Enter' || event.key === ' ')) {
           event.preventDefault();
-          if (!canNavigateSessions()) return;
           var keyboardSessionId = item.dataset.sessionId || '';
           if (keyboardSessionId) {
             if (keyboardSessionId !== state.activeSessionId) {

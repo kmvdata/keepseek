@@ -3354,14 +3354,17 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
+  /** Drops the viewed session's view state only.
+   *
+   * Navigation must not abort or cancel an in-progress write: an Apply/Discard or
+   * a command batch belongs to the session that started it and survives being
+   * navigated away from. Those stop through Discard/Stop or their cancel paths. */
   private clearSessionTransientState(): void {
     this.sessionContextGeneration = (this.sessionContextGeneration ?? 0) + 1;
     this.runContextReadiness = 'loading';
     this.sessionRecoveryReady = false;
     this.updateRequestContextReadiness();
     this.externalAuthorizationEpoch = (this.externalAuthorizationEpoch ?? 0) + 1;
-        this.changeActionAbortController?.abort();
-    this.draftRunBatches?.cancel();
     this.externalEffectGrants?.clear();
     this.authorizedExternalExecutionUris?.clear();
     this.fileContext.clear();
@@ -3905,19 +3908,16 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private async createNewSessionForNavigation(): Promise<ChatSession | undefined> {
-    if (this.sessionReady && !this.interactionSnapshot(this.stateRevision).canNavigate) return;
-    // Navigation stays available while a main run is in flight; the run is bound to
-    // the session captured at admission. Background work, context refresh and
-    // in-progress change actions remain hard barriers.
-    if (this.runContextRefreshInFlight || this.activeDraftRunId || this.activeChangeActions.size || this.hasActiveBackgroundRun()) {
-      return;
-    }
+    // Navigation and display never consult run state. A main run, a background
+    // repair, a context refresh and an in-progress Apply/command batch stay pinned
+    // to the session captured at admission, so opening another conversation
+    // neither redirects nor cancels them. Only the startup/recovery barrier in
+    // ensureSessionNavigationReady and the exclusive navigation slot below bar it.
     const operation = this.interactions.begin('navigation', this.sessionStore.activeSessionId, 'loading_session');
     if (!operation) return;
     this.postState({ immediate: true });
     try {
       await this.ensureSessionNavigationReady();
-      if (this.hasActiveBackgroundRun()) return;
       // Check after initialization, before clearing references or publishing a
       // navigation: an unused session remains the same composer and context.
       if (!this.sessionStore.hasUserMessages) return this.sessionStore.getActiveSession();
@@ -3965,19 +3965,13 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private async selectSession(sessionId: string): Promise<void> {
-    if (this.sessionReady && !this.interactionSnapshot(this.stateRevision).canNavigate) return;
-    // Navigation stays available while a main run is in flight; the run is bound to
-    // the session captured at admission. Background work, context refresh and
-    // in-progress change actions remain hard barriers.
-    if (this.runContextRefreshInFlight || this.activeDraftRunId || this.activeChangeActions.size || this.hasActiveBackgroundRun()) {
-      return;
-    }
+    // Same rule as a new session: selecting one never waits for a run, a background
+    // repair, a context refresh or a write to finish in another session.
     const operation = this.interactions.begin('navigation', this.sessionStore.activeSessionId, 'loading_session');
     if (!operation) return;
     this.postState({ immediate: true });
     try {
       await this.ensureSessionNavigationReady();
-      if (this.hasActiveBackgroundRun()) return;
       const wasActiveSession = sessionId === this.sessionStore.activeSessionId;
       const selection = await this.sessionStore.selectSessionBounded(sessionId, {
         timeoutMs: this.historySessionLoadTimeoutMs,
@@ -4037,7 +4031,6 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private async copyOtherWorkspaceSession(workspaceKey: string, sessionId: string): Promise<void> {
-    if (!this.interactionSnapshot(this.stateRevision).canNavigate) return;
     const operation = this.interactions.begin('navigation', this.sessionStore.activeSessionId, 'loading_session');
     if (!operation) return;
     this.postState({ immediate: true });
@@ -4137,6 +4130,12 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       }
 
       if (result.activeSessionChanged) {
+        // Deleting a session still revokes work that belonged to it. Navigation no
+        // longer does, because it must not cancel another session's write; a
+        // deleted session's batch may not outlive its owner.
+        const batchSessionId = this.draftRunBatches?.state?.sessionId;
+        if (batchSessionId && uniqueSessionIds.includes(batchSessionId)) this.draftRunBatches.cancel();
+        this.changeActionAbortController?.abort();
         this.clearSessionTransientState();
         const session = this.sessionStore.getActiveSession();
         this.interactions.update(operation, 'preparing_context', session.id);

@@ -190,11 +190,6 @@ export function getScript(): string {
         && Array.isArray(state.models) && state.models.length === 0;
     }
 
-    function canNavigateSessions() {
-      var interaction = currentInteraction();
-      return !pendingSubmission && (interaction ? interaction.canNavigate === true : !state.isBusy && !isBackgroundActive());
-    }
-
     function canChangeContext() {
       var interaction = currentInteraction();
       return interaction ? (interaction.canChangeContext ?? interaction.canSubmit) === true : !state.isBusy;
@@ -1153,7 +1148,6 @@ ${conversationsStateFragment.source}
 
     if (newChatTab) {
       newChatTab.addEventListener('click', function() {
-        if (!canNavigateSessions()) return;
         closeSettingsMenu();
         closeSessionMenu();
         resetLocalContextUsageEstimate();
@@ -1165,7 +1159,6 @@ ${conversationsStateFragment.source}
       settingsTab.addEventListener('click', function(event) {
         event.preventDefault();
         event.stopPropagation();
-        if (state.isBusy) return;
         toggleSettingsMenu();
       });
     }
@@ -1340,7 +1333,6 @@ ${conversationsStateFragment.source}
       historyTab.addEventListener('click', function(event) {
         event.preventDefault();
         event.stopPropagation();
-        if (!canNavigateSessions()) return;
         closeSettingsMenu();
         toggleSessionMenu();
       });
@@ -1818,8 +1810,10 @@ ${conversationsTitleRefreshFragment.source}
     }
 
     function renderSettingsControls() {
+      // Settings, history and new session deliberately do not consume interaction
+      // capability: navigation and display are never serialized behind a run.
+      // Capability still gates the composer, Stop, Apply/Discard and plan cards.
       if (settingsTab) {
-        settingsTab.disabled = state.isBusy;
         settingsTab.classList.toggle('active', settingsMenuOpen);
         settingsTab.setAttribute('aria-expanded', settingsMenuOpen ? 'true' : 'false');
       }
@@ -1978,11 +1972,9 @@ ${conversationsTitleRefreshFragment.source}
     }
 
     function renderSessionControls() {
-      if (newChatTab) {
-        newChatTab.disabled = !canNavigateSessions();
-      }
+      // New session and history stay available for the same reason as settings:
+      // they only navigate or list sessions, and a run stays pinned to its own.
       if (historyTab) {
-        historyTab.disabled = !canNavigateSessions();
         historyTab.classList.toggle('active', sessionMenuOpen);
         historyTab.setAttribute('aria-expanded', sessionMenuOpen ? 'true' : 'false');
       }
