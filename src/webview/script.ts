@@ -158,6 +158,9 @@ export function getScript(): string {
     var historyCleanupDeletedSessionIds = new Set();
     var historyCleanupDeletedSessionKeys = new Set();
     var historyCleanupPendingDrafts = new Map();
+    // Optimistic send echoes: interface-only rows for a composer submit that the
+    // host has not persisted yet. See registerSubmissionEcho() below.
+    var submissionEchoes = [];
     // Message images are served per view: the host answers a request with
     // asWebviewUri links that only resolve in this webview, so the map is
     // dropped whenever the visible conversation changes.
@@ -211,21 +214,98 @@ export function getScript(): string {
     }
 
     function applySubmissionResult(message) {
-      var pending = pendingSubmission;
-      if (!pending || message.requestId !== pending.requestId || message.sessionId !== pending.sessionId) return;
       if (message.status !== 'accepted' && message.status !== 'rejected' && message.status !== 'failed') return;
-      pendingSubmission = null;
-      if (message.status === 'accepted' && pending.sessionId === state.activeSessionId) {
-        if (pending.kind === 'composer' && window.keepseekInputControls?.acceptSubmission) {
-          window.keepseekInputControls.acceptSubmission(pending.prompt);
-        } else if (pending.kind === 'edit' && editingMessageId === pending.messageId && editingDraftText === pending.prompt) {
-          editingMessageId = ''; editingDraftText = ''; pendingEditFocusId = ''; savedEditRange = null;
-          inlineShortcutController.deactivateMark(); closeEditReferenceMenu(false);
-        }
-      } else if (message.status !== 'accepted' && pending.sessionId === state.activeSessionId) {
+      // Latch and echo are resolved separately: a snapshot can retire the latch
+      // before the receipt lands, and the echo still owns the rendered row.
+      var pending = pendingSubmission && message.requestId === pendingSubmission.requestId
+        && message.sessionId === pendingSubmission.sessionId ? pendingSubmission : null;
+      var echo = findSubmissionEcho(message.sessionId, message.requestId);
+      if (!pending && !echo) return;
+      if (pending) pendingSubmission = null;
+      if (pending && message.status === 'accepted' && pending.sessionId === state.activeSessionId
+        && pending.kind === 'edit' && editingMessageId === pending.messageId && editingDraftText === pending.prompt) {
+        // Only the inline editor still holds unsent text: the composer cleared
+        // when its echo appeared, so it is never cleared twice.
+        editingMessageId = ''; editingDraftText = ''; pendingEditFocusId = ''; savedEditRange = null;
+        inlineShortcutController.deactivateMark(); closeEditReferenceMenu(false);
+      }
+      if (echo) {
+        if (message.status === 'accepted') acceptSubmissionEcho(echo, message.messageId);
+        else failSubmissionEcho(echo, message.reason);
+      }
+      if (pending && message.status !== 'accepted' && pending.sessionId === state.activeSessionId) {
         setTransientStatus(String(message.reason || t('submissionNotAccepted')));
       }
       render();
+    }
+
+    // A composer submit draws its row in the same task that clears the composer,
+    // so the transcript and the input can never disagree. An echo is interface
+    // state only: it never enters state.messages, the request projection or the
+    // persisted session. It leaves when the persisted message carrying its id
+    // arrives; a failed echo stays until the window reloads or its conversation
+    // is deleted, and it is never retried or refilled into the composer.
+    function registerSubmissionEcho(requestId, sessionId, prompt) {
+      if (!requestId || !sessionId) return null;
+      var echo = { requestId: String(requestId), sessionId: String(sessionId),
+        prompt: String(prompt || ''), status: 'pending', messageId: '', reason: '' };
+      submissionEchoes.push(echo);
+      while (submissionEchoes.length > 32) submissionEchoes.shift();
+      return echo;
+    }
+
+    function findSubmissionEcho(sessionId, requestId) {
+      var wantedSession = String(sessionId || '');
+      var wantedRequest = String(requestId || '');
+      if (!wantedSession || !wantedRequest) return null;
+      for (var i = submissionEchoes.length - 1; i >= 0; i--) {
+        if (submissionEchoes[i].sessionId === wantedSession && submissionEchoes[i].requestId === wantedRequest) {
+          return submissionEchoes[i];
+        }
+      }
+      return null;
+    }
+
+    function removeSubmissionEcho(echo) {
+      var index = submissionEchoes.indexOf(echo);
+      if (index >= 0) submissionEchoes.splice(index, 1);
+    }
+
+    /** A receipt with a persisted id hands the row to the snapshot; without one
+     * the receipt itself is the only handoff signal, so the row leaves at once. */
+    function acceptSubmissionEcho(echo, messageId) {
+      if (!messageId) {
+        removeSubmissionEcho(echo);
+        return;
+      }
+      echo.status = 'accepted';
+      echo.messageId = String(messageId);
+    }
+
+    function failSubmissionEcho(echo, reason) {
+      echo.status = 'failed';
+      echo.reason = String(reason || t('submissionNotAccepted'));
+    }
+
+    /** Drops echoes the snapshot already supersedes, so no row is ever doubled. */
+    function pruneSubmissionEchoes() {
+      if (!submissionEchoes.length) return;
+      var persistedIds = new Set();
+      var messages = Array.isArray(state.messages) ? state.messages : [];
+      for (var i = 0; i < messages.length; i++) {
+        if (messages[i] && messages[i].id) persistedIds.add(String(messages[i].id));
+      }
+      submissionEchoes = submissionEchoes.filter(function(echo) {
+        if (historyCleanupDeletedSessionIds.has(echo.sessionId)) return false;
+        return echo.status !== 'accepted' || !persistedIds.has(echo.messageId);
+      });
+    }
+
+    /** Echoes of the visible conversation, oldest first. */
+    function visibleSubmissionEchoes() {
+      pruneSubmissionEchoes();
+      var sessionId = String(state.activeSessionId || '');
+      return submissionEchoes.filter(function(echo) { return echo.sessionId === sessionId; });
     }
 
     function changeVisibleSession(previousSessionId, nextSessionId) {
@@ -1332,6 +1412,7 @@ ${conversationsMenuBindingsFragment.source}
           var unsent = id === state.activeSessionId && promptInput ? promptInput.innerHTML : sessionPromptDrafts.get(id);
           if (unsent !== undefined) historyCleanupPendingDrafts.set(id, unsent);
         });
+        submissionEchoes = submissionEchoes.filter(function(echo) { return !cleanupIds.has(echo.sessionId); });
         (Array.isArray(state.sessionSummaries) ? state.sessionSummaries : []).forEach(function(summary) {
           if (cleanupIds.has(summary.id) && (!summary.workspaceKey || summary.workspaceKey === cleanupWorkspace)) {
             historyCleanupDeletedSessionIds.add(summary.id);
@@ -1676,6 +1757,11 @@ PLACEHOLDER_NOT_USED
           return focusedAction[key] && button.dataset[key] === focusedAction[key];
         });
       }) || buttons.find(sameTarget) || null;
+    }
+
+    /** A send lands on the newest row even when the user scrolled up first. */
+    function scrollTranscriptToLatest() {
+      transcript.scrollTop = transcript.scrollHeight;
     }
 
     function syncSendButtonAvailability() {
@@ -4125,6 +4211,9 @@ ${conversationsSessionListFragment.source}
       unlinkedChangeSetRegion.remove();
       transcript.innerHTML = '';
       transcript.append(planRegion);
+      // Pruned first: a snapshot that already carries the persisted message must
+      // never coexist with the echo of that same send.
+      var submissionEchoesForView = visibleSubmissionEchoes();
 
       var hasUnlinkedDrafts = (Array.isArray(changeSetProjection.unlinked)
         ? changeSetProjection.unlinked.some(isChangeSetActionable)
@@ -4143,7 +4232,7 @@ ${conversationsSessionListFragment.source}
       }
 
       pendingManualApprovalIds.clear();
-      if (!state.messages.length && !hasUnlinkedDrafts) {
+      if (!state.messages.length && !hasUnlinkedDrafts && !submissionEchoesForView.length) {
         var empty = document.createElement('div');
         empty.className = 'transcript-empty';
         var icon = document.createElement('div');
@@ -4313,6 +4402,10 @@ ${conversationsSessionListFragment.source}
         transcript.append(item);
       }
 
+      submissionEchoesForView.forEach(function(echo) {
+        transcript.append(createSubmissionEchoItem(echo));
+      });
+
       requestMissingMessageImagePreviews();
       transcript.append(unlinkedChangeSetRegion);
       renderUnlinkedChangeSets(changeSetProjection.unlinked, draftRunProjection.unlinked);
@@ -4320,6 +4413,53 @@ ${conversationsSessionListFragment.source}
       if (shouldStick) {
         transcript.scrollTop = transcript.scrollHeight;
       }
+    }
+
+    // --------------------------------------------------------- send echoes
+    // A waiting or failed send draws exactly the row its persisted message will
+    // draw, so the handoff changes nothing except the inline state marker.
+
+    function createSubmissionEchoItem(echo) {
+      var item = document.createElement('article');
+      item.className = 'message user is-submission-echo'
+        + (echo.status === 'failed' ? ' is-submission-failed' : '');
+      item.dataset.submissionEchoId = echo.requestId;
+
+      var body = document.createElement('div');
+      body.className = 'message-body';
+
+      var role = document.createElement('div');
+      role.className = 'message-role';
+      role.append(document.createTextNode(t('you')));
+      var marker = createSubmissionEchoMarker(echo);
+      if (marker) role.append(marker);
+
+      var content = document.createElement('div');
+      content.className = 'message-content';
+      renderMarkdownContent(content, echo.prompt, true, { compactReferenceLinks: true });
+
+      body.append(role, content);
+      item.append(body);
+      return item;
+    }
+
+    function createSubmissionEchoMarker(echo) {
+      if (echo.status === 'accepted') return null;
+      var marker = document.createElement('span');
+      marker.className = 'message-submission-state';
+      marker.setAttribute('role', 'img');
+      if (echo.status === 'failed') {
+        var reason = String(echo.reason || t('submissionNotAccepted'));
+        marker.classList.add('is-failed');
+        marker.textContent = '!';
+        marker.setAttribute('aria-label', t('submissionFailed') + ': ' + reason);
+        marker.title = reason;
+        return marker;
+      }
+      marker.classList.add('is-pending');
+      marker.setAttribute('aria-label', t('submissionSending'));
+      marker.title = t('submissionSending');
+      return marker;
     }
 
     // ------------------------------------------------------------------ images

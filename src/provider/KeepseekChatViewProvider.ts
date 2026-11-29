@@ -826,7 +826,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   private readonly usageDisplayReadiness = new Map<string, 'loading' | 'ready' | 'incomplete'>();
   private pendingSubmissionIds?: Set<string>;
   private activeSessionEntryRevision = 0;
-  private submissionResults?: Map<string, { type: 'submissionResult'; requestId: string; sessionId: string; status: 'accepted' | 'rejected' | 'failed'; reason?: string }>;
+  private submissionResults?: Map<string, { type: 'submissionResult'; requestId: string; sessionId: string; status: 'accepted' | 'rejected' | 'failed'; reason?: string; messageId?: string }>;
 
   /**
    * True when the session being viewed has a run in flight.
@@ -2046,15 +2046,18 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       // in-flight attempt still owns the real outcome and will report it.
       this.postToWebview({ type: 'submissionResult', requestId, sessionId, status: 'rejected',
         reason: this.language === 'en'
-          ? 'This message is already being sent. Your draft is kept until the first attempt reports.'
-          : '这条消息正在发送中，请等待首次结果；草稿已保留。' });
+          ? 'This message is already being sent. Wait for the first attempt to report.'
+          : '这条消息正在发送中，请等待首次结果。' });
       return;
     }
     if (previous) { this.postToWebview(previous); return; }
     let accepted = false;
-    const feedback = (status: 'accepted' | 'rejected' | 'failed', reason?: string) => {
+    const feedback = (status: 'accepted' | 'rejected' | 'failed', reason?: string, userMessageId?: string) => {
       if (!requestId || accepted) return;
-      const result = { type: 'submissionResult' as const, requestId, sessionId, status, ...(reason ? { reason } : {}) };
+      // The persisted message id lets the interface retire its optimistic echo at
+      // the exact moment the real row exists: never both rows, never neither.
+      const result = { type: 'submissionResult' as const, requestId, sessionId, status,
+        ...(reason ? { reason } : {}), ...(userMessageId ? { messageId: userMessageId } : {}) };
       this.submissionResults!.set(key, result);
       while (this.submissionResults!.size > 64) this.submissionResults!.delete(this.submissionResults!.keys().next().value!);
       this.postToWebview(result);
@@ -2062,12 +2065,16 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     };
     const state = this.interactionSnapshot(this.stateRevision);
     if (sessionId !== this.sessionStore.activeSessionId || typeof message.stateRevision === 'number' && message.stateRevision < this.activeSessionEntryRevision) {
-      feedback('rejected', this.language === 'en' ? 'The selected session changed. Your draft was kept.' : '当前会话已变化，草稿已保留。');
+      feedback('rejected', this.language === 'en'
+        ? 'The selected session changed. This message was not sent and stays in the conversation as a failed message.'
+        : '当前会话已变化，这条消息没有发送成功，已作为失败消息留在对话中。');
       return;
     }
     if (!state.canSubmit || !message.prompt.trim()) {
       feedback('rejected', state.blockingReason && !['loading_session', 'preparing_context', 'preparing_task', 'running', 'saving', 'action'].includes(state.blockingReason)
-        ? state.blockingReason : this.language === 'en' ? 'The session is not ready to accept a task. Your draft was kept.' : '会话暂未就绪，草稿已保留，请在就绪后发送。');
+        ? state.blockingReason : this.language === 'en'
+          ? 'The session is not ready to accept a task. This message was not sent and stays in the conversation as a failed message.'
+          : '会话暂未就绪，这条消息没有发送成功，已作为失败消息留在对话中。');
       this.postState({ immediate: true, omitMessages: true });
       return;
     }
@@ -2079,11 +2086,11 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       await this.sendPrompt(message.prompt, message.sourceId, message.modelId, message.settings, {
         ...(message.type === 'editUserPrompt' ? { replaceMessageId: message.messageId } : {}),
         references: message.references, skillIds: message.skillIds, attachments: promptAttachments,
-        onSubmissionAccepted: () => feedback('accepted')
+        onSubmissionAccepted: (userMessageId) => feedback('accepted', undefined, userMessageId)
       });
       if (!accepted) feedback('rejected', this.interactionFailure?.message ?? (this.language === 'en'
-        ? 'The task could not start. Check the model, context and recovery state; your draft was kept.'
-        : '任务未能启动，请检查模型、上下文及恢复状态；草稿已保留。'));
+        ? 'The task could not start. Check the model, context and recovery state; this message was not sent, stays in the conversation as a failed message and is not retried.'
+        : '任务未能启动，请检查模型、上下文及恢复状态；这条消息没有发送成功，已作为失败消息留在对话中，不会自动重试。'));
     } catch (error) { feedback('failed', getErrorMessage(error)); }
     finally { if (requestId) this.pendingSubmissionIds?.delete(key); }
   }
@@ -8122,7 +8129,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     settings?: Partial<AgentSettings>,
     options?: {
       interactionOperation?: InteractionOperation;
-      onSubmissionAccepted?: () => void;
+      /** Reports the persisted user message id so the interface retires its echo. */
+      onSubmissionAccepted?: (userMessageId: string) => void;
       replaceMessageId?: string;
       attachments?: MessageAttachment[];
       references?: PromptReferenceInput[];
@@ -8560,7 +8568,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       capOversizedFirstUserProviderContent(activeSession);
       activeSession.updatedAt = now;
       await this.sessionStore.persist();
-      options?.onSubmissionAccepted?.();
+      options?.onSubmissionAccepted?.(userMessage.id);
       try {
         const titleSubmission = captureSessionTitleSubmission(activeSession.id, userMessage);
         if (titleSubmission && !activeSession.customTitle && !activeSession.autoTitle?.stopped

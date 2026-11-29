@@ -1404,6 +1404,51 @@ ${conversationsStylesFragment.source}
       padding-left: 10px;
     }
 
+    /* A send echo is a user row that is not persisted yet: it borrows the exact
+       role/content styling and only adds an inline state marker, so the handoff
+       to the real message cannot look like a second message. */
+    .message-role .message-submission-state {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      vertical-align: middle;
+      margin-left: 5px;
+    }
+
+    .message-submission-state.is-pending {
+      width: 9px;
+      height: 9px;
+      border: 1.5px solid currentColor;
+      border-top-color: transparent;
+      border-radius: 50%;
+      animation: message-submission-spin 0.9s linear infinite;
+    }
+
+    .message-submission-state.is-failed {
+      width: 13px;
+      height: 13px;
+      border-radius: 50%;
+      background: var(--vscode-errorForeground);
+      color: var(--vscode-editor-background);
+      font-size: 9px;
+      font-weight: 700;
+      line-height: 1;
+    }
+
+    @keyframes message-submission-spin {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      /* The marker still means "sending", so it keeps a readable static ring. */
+      .message-submission-state.is-pending {
+        animation: none;
+        border-top-color: currentColor;
+        opacity: 0.7;
+      }
+    }
+
     .message-content {
       width: 100%;
       white-space: pre-wrap;

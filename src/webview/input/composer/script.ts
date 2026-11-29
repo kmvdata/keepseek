@@ -38,9 +38,9 @@ export const composerSubmitBindingsFragment: WebviewFragment = {
         if (!prompt.trim()) return;
         var requestId = beginPromptSubmission('composer', prompt);
         if (!requestId) return;
-        closeCommandMenu();
-        closeReferenceMenu(false);
-        vscode.postMessage({
+        // Everything the host needs is read from the DOM first: references,
+        // images, Skills and settings all live in the composer being cleared.
+        var submission = {
           type: 'sendPrompt',
           requestId: requestId,
           sessionId: state.activeSessionId,
@@ -52,9 +52,18 @@ export const composerSubmitBindingsFragment: WebviewFragment = {
           references: collectPromptFileReferences(),
           ...(attachmentHasImages() ? { attachments: attachmentCollect() } : {}),
           skillIds: collectActiveSkillIds()
-        });
-        renderInputControls();
-        syncSendButtonAvailability();
+        };
+        closeCommandMenu();
+        closeReferenceMenu(false);
+        vscode.postMessage(submission);
+        // Echo, cleared composer and scrolled transcript happen in this one task:
+        // no frame shows the message in both places, and the send never waits for
+        // the host receipt. render() also re-applies send-button availability.
+        registerSubmissionEcho(requestId, submission.sessionId, prompt);
+        clearPrompt();
+        render();
+        scrollTranscriptToLatest();
+        promptInput.focus();
       });
 
       if (sendButton) {
@@ -160,9 +169,6 @@ export const composerPublicApiFragment: WebviewFragment = {
         showStatus: setComposerStatus,
         isPromptSubmittableEmpty: isPromptSubmittableEmpty,
         clearPrompt: clearPrompt
-        ,acceptSubmission: function(prompt) {
-          if (serializePrompt() === prompt) clearPrompt();
-        }
         ,restoreDraft: function(markup) {
           promptInput.innerHTML = markup;
           sanitizePromptContent();
