@@ -150,27 +150,15 @@ nativeStorageRoot/chat-sessions/v1/subagents/<workspaceHash>/<parentSessionId>/
 4. 改 handoff/store：preview 缩减不得改变 canonical、`hasMore` 必须按实际交付字节重算、损坏或越界一律拒绝而不是降级读取。
 5. 改统计：provider 实际用量与本地估算分开；覆盖 failed/stopped、nested、重复 ID、非法 schema、币种分组，并对 UI payload 做隐私断言。
 
-## 14. 回归测试
+## 14. 按需测试
 
 ```bash
-bun run build:test
-bun run test
+bun run compile
+bun run build:test   # 只有要跑临时用例或 scripts/ 核查脚本时
+bun run test         # 按需，只跑 test/ 下当前存在的用例
 ```
 
-新增测试文件必须在 `test/runTests.ts` 追加 `import`，否则 `bun run test` 静默不跑。
+`test/` 不保存长期回归套件，历史用例随版本删除。需要验证当下版本某条子代理行为时，临时写 `test/<name>.test.ts`，跑通后即删除；`test/runTests.ts` 自动发现现存用例，没有登记表要维护。`test/registerVscodeStub.ts` 与 `test/stubs/vscode.ts` 是 `scripts/` 共用的 VS Code stub，必须保留。
 
-| 测试 | 契约 |
-| --- | --- |
-| `test/subagentProfileCapability.test.ts` | 内置与自定义 profile 的工具集合、`canDelegate` 与 lane 推导 |
-| `test/handoffGuardCorpus.test.ts` | handoff/委派边界语料与守卫 |
-| `test/changeSetBatchAdmission.test.ts` | ChangeSet 批次准入与路径租约 |
-| `test/approveAllBoundary.test.ts`、`test/approveAllExecution.test.ts` | approve-all 边界、ledger 与真实执行 |
-| `test/validationBarrier.test.ts`、`test/validationAuthorization.test.ts`、`test/runValidationReconciliation.test.ts` | 验证屏障、授权与结果对账 |
-| `test/writeLease.test.ts` | 项目写租约：单一写者、TTL+pid 回收、epoch、嵌套深度 |
-| `test/handoffPromptBlock.test.ts` | 委派 prompt 块注入与文本边界 |
-
-`test/` 现有 28 个 `*.test.ts`，全部已在 `test/runTests.ts` 登记；文件级索引见 [`AGENTS.md`](AGENTS.md) 附录 A。上表只列与子代理直接相关的契约。
-
-调度、结果合同、continuation、store 恢复与用量归集目前**没有专属用例**；改动这些区域时须自行补断言，并优先扩展上表最接近的既有契约。
-
+调度、结果合同、continuation、store 恢复与用量归集没有专属用例；改动这些区域时以代码审查加最小可复现验证为主，用户要求时再补临时用例。
 审查子代理改动时最关键的问题是：**这个 child 是否只获得任务必需的信息和能力，它的结果是否仍必须经过父会话原有的安全边界？**

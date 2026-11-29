@@ -137,12 +137,11 @@ bun run compile
 ```
 
 Open the repository in VS Code and press `F5` to launch an Extension Development Host. After changing the source, run the following checks:
-
 ```bash
 bun run lint
-bun run build:test
-bun run test
 ```
+
+To verify one specific behavior of the current build, add a throwaway `test/<name>.test.ts`, run `bun run build:test && bun run test`, then delete it: `test/` does not keep long-term regression suites.```
 
 The main source directories are organized by responsibility: `src/agent/` handles task orchestration and model protocols, `src/context/` expands references, `src/edits/` and `src/runs/` manage pending edits and commands, `src/sessions/` persists conversations, and `src/webview/` implements the sidebar interface. Before maintaining the project, read [AGENTS.md](AGENTS.md) for its caching, safety, and change-impact rules; [SUBAGENTS.md](SUBAGENTS.md) covers the subagent subsystem.
 

@@ -8,7 +8,7 @@ KeepSeek 是 VS Code 侧边栏编程 Agent，支持多模型/协议、项目上�
 
 1. 先读本文件，再按任务阅读目标源码、相邻模块和测试。
 2. 修改前用 `rg` 找全类型、消息、工具名和持久化字段引用；按“改动路由”确认影响面。
-3. 保留用户改动，不重写无关文件，不用破坏性 Git 命令。实现最小完整变更，补齐当前协议 normalize/recovery 和测试。
+3. 保留用户改动，不重写无关文件，不用破坏性 Git 命令。实现最小完整变更，补齐当前协议 normalize/recovery；测试只在用户要求或需要验证当下行为时临时补。
 4. 涉及请求字节、副作用、审批或恢复时，先明确不变式，再动代码。
 5. 交付时说明改动、验证和风险；未经真实 Apply/执行/测试，不得声称已经发生或通过。
 
@@ -18,8 +18,8 @@ KeepSeek 是 VS Code 侧边栏编程 Agent，支持多模型/协议、项目上�
 bun run compile
 bun run lint
 bun run watch
-bun run build:test
-bun run test
+bun run build:test   # 按需：运行 scripts/ 核查脚本或临时用例前
+bun run test         # 按需：只跑 test/ 下当前存在的用例
 bun run eval:agent:live
 bun run eval:agent:score
 bun run package:market
@@ -59,7 +59,7 @@ src/edits/             DraftEdit、canonical Patch IR、ChangeSet、SafeFileEdit
 src/runs/              DraftRun、风险、一次性 permit、store、batch、依赖、spawn；gitRelease* 发布链路
 src/sessions/          会话、replay 归一化、分片持久化、清理/隔离/GC；queue/ 为项目写租约
 src/shared/            跨层 types/config/i18n/文本守卫/原子存储、dataLayout/storageRoot、配置注册诊断
-test/                  按行为契约组织的回归测试（28 个 *.test.ts，见附录 A）
+test/                  按需临时用例（runTests.ts 自动发现）+ scripts/ 共用的 VS Code stub
 eval/                  行为评估用例与说明（agent-behavior/）
 ```
 
@@ -128,22 +128,22 @@ eval/                  行为评估用例与说明（agent-behavior/）
 
 ## 4. 改动路由
 
-- **配置**：`package.json` contributes.configuration + `shared/config.ts` + UI/测试。
-- **模型来源/协议**：accounts store/resolver/catalog/discovery/capabilities + provider client + projection/replay + UI/测试。
-- **Agent 工具**：`protocol.ts` 固定 schema + `runner.ts` 路由 + 独立 service + authorization/evidence/测试。
-- **投影/压缩**：types + providerRequestProjection + historyProjection/compressor/archive + contextUsage + Runner + 三协议测试。
+- **配置**：`package.json` contributes.configuration + `shared/config.ts` + UI。
+- **模型来源/协议**：accounts store/resolver/catalog/discovery/capabilities + provider client + projection/replay + UI。
+- **Agent 工具**：`protocol.ts` 固定 schema + `runner.ts` 路由 + 独立 service + authorization/evidence。
+- **投影/压缩**：types + providerRequestProjection + historyProjection/compressor/archive + contextUsage + Runner。
 - **evidence/epoch**：evidence/* + admission + contextEpoch/runCheckpoint + replay/DSML + session migration/Run Details。
 - **项目上下文**：projectInstructions + skill activation/load + dedup/currentRunContext + protocol/usage/trace。
-- **Skill 机制**：`skills/skillDiscovery|skillMetadata`（frontmatter 与 `metadata.keepseek` 解析、YAML 守卫）+ `skillCreator`/`skillStore` + `codexPlugin*`（插件 Skill 与资源快照）+ Webview Skill 菜单/`$` 选择 + 当前协议测试。
+- **Skill 机制**：`skills/skillDiscovery|skillMetadata`（frontmatter 与 `metadata.keepseek` 解析、YAML 守卫）+ `skillCreator`/`skillStore` + `codexPlugin*`（插件 Skill 与资源快照）+ Webview Skill 菜单/`$` 选择。
 - **引用/输入**：context/references + Webview references/composer codec + opener/授权；手测拖拽、@、编辑重发。
 - **Webview 消息**：webviewMessages 联合类型 + Provider `handleMessage()` + 发送/接收 fragment + i18n。
 - **DraftEdit**：draftEdit/textPatch/artifact + ChangeSet/SafeFileEditor/Diff + approval hash/surface + checkpoint/subagent/UI。
 - **审批/DraftRun**：approvalProcessing 批次规则 + store/reviewer + runs/* + Provider/Runner/authorization + user-tail/usage/UI。
-- **项目写租约/并行会话**：`sessions/queue/writeLease*`（记录/镜像/协调器）+ `modeGate`/`writeGate` + ChangeSet/DraftRun/validation 的批次边界 + `test/writeLease.test.ts`。判定必须同步、授予必须异步，两者不可互换。
+- **项目写租约/并行会话**：`sessions/queue/writeLease*`（记录/镜像/协调器）+ `modeGate`/`writeGate` + ChangeSet/DraftRun/validation 的批次边界。判定必须同步、授予必须异步，两者不可互换。
 - **子代理**：subagents runtime/scheduler/store/profile/pathScope + model resolver + protocol/admission/checkpoint/usage。
-- **会话结构**：`shared/types.ts` + chatSessionStore normalize + GlobalSessionStorage + UI/当前协议测试；原生 replay 归一化由 `sessions/providerReplayNormalization.ts` 负责。
-- **活动节点/运行详情**：`agent/logging/activityNodes|runDetails|interactionTrace|performanceTrace|subagentDetails` + Webview 明细视图 + `test/activityNodes.test.ts`（时长只取记录、结果正文不进派生视图、节点数有上限）。
-- **审批静态判定**：`approvals/authorization/*`（`commandSemantics`、`commandScope`、`localGitScope`、`gitRemoteScope`、`protectedTargets`、`preflight`、`packageLaunch`、`projectLaunchIdentity`、`exactOperationGrants`、`editTargets`、`executionBoundary`）+ `test/commandCapabilityGrammar.test.ts`、`test/protectedTargetPolicy.test.ts`。
+- **会话结构**：`shared/types.ts` + chatSessionStore normalize + GlobalSessionStorage + UI；原生 replay 归一化由 `sessions/providerReplayNormalization.ts` 负责。
+- **活动节点/运行详情**：`agent/logging/activityNodes|runDetails|interactionTrace|performanceTrace|subagentDetails` + Webview 明细视图（时长只取记录、结果正文不进派生视图、节点数有上限）。
+- **审批静态判定**：`approvals/authorization/*`（`commandSemantics`、`commandScope`、`localGitScope`、`gitRemoteScope`、`protectedTargets`、`preflight`、`packageLaunch`、`projectLaunchIdentity`、`exactOperationGrants`、`editTargets`、`executionBoundary`）。
 - **Git 发布链路**：`runs/gitReleaseAuthorization|gitReleaseBatch|gitReleaseEvidence|gitTaskIntent|commandRecovery`；发布必须核实目的地、引用与实际推送对象。
 - **行为评估**：`agent/behaviorEvaluation.ts` + `eval/agent-behavior/cases.json` + `scripts/run-agent-behavior-live.js`、`scripts/score-agent-behavior.js`（`bun run eval:agent:*`），不属于固定验证。
 - **来源特有逻辑**：`agent/deepseek/*`（`balance`、`balanceStore`、`dsmlToolParser`）、`agent/kimi/balance.ts`；余额与凭据同样只经 `accounts/accountResolver.ts`。
@@ -151,7 +151,9 @@ eval/                  行为评估用例与说明（agent-behavior/）
 
 ## 5. 验证与交付
 
-- 默认运行 compile、lint、`bun run build:test && bun run test`；仅文档改动可用链接/格式检查替代，并说明未跑代码测试。
+- 默认只跑 `bun run compile`；改了 `src/` 再跑 `bun run lint`。不要每轮都跑 `build:test`/`test`、基准或现场验收脚本。
+- 需要验证当下版本某条具体行为时才临时写用例，跑完即删；`test/` 不保存长期回归套件，删除用例是常规操作。
+- 仅文档改动可用链接/格式检查替代，并说明未跑代码测试。
 - 改缓存/投影：验证字节稳定、三协议 payload/replay、无摘要/摘要失败 fallback、protected/recent、usage 一致。
 - 改 evidence/epoch：验证分页与跨 scope 拒绝、envelope 恢复、context-too-long、无伪 user、工具不重跑、未知副作用不重试。
 - 改 edits/runs/approvals：验证两模式与非法审计拒绝、人工请求生命周期、hash 冲突、恢复、取消/超时/重复点击、删除/外部路径、依赖和跨平台 argv。
@@ -159,26 +161,21 @@ eval/                  行为评估用例与说明（agent-behavior/）
 - 改写租约/串行化：验证两窗口同工程只出一个写者、TTL 过期但 pid 存活不被抢占、pid 死亡后可回收、epoch 过期操作失效、嵌套批次释放不提前放锁、空闲租约不被闸门拒绝、冲突只重生一次后转 blocked，且草稿生成全程不持锁。
 - 改 Webview fragment：验证首次 ready、输入/拖拽/@、会话、设置、Apply/Discard 和键盘/焦点。
 - 改 Webview fragment/样式：验证 fragment 顺序、顶层标识符唯一、根级 DOM id 唯一、getStyles() 选择器相对顺序，且 new Function(getScript()) 可编译。
-- 测试应守行为契约，优先扩展最接近的现有 `test/*.test.ts`；不要只断言内部实现。
-- `test/` 现有 28 个 `*.test.ts`，全部已在 `test/runTests.ts` 登记；按改动区域挑最接近的既有契约，文件级索引见附录 A。
+- `test/runTests.ts` 自动发现 `test/*.test.ts`，没有用例时 `bun run test` 直接退出；删除文件即完成清理，不需要改登记表。
+- 只有用户明确要求，或改动直接关联一个已知失败时才补用例；不要为“以后”预留测试，也不要把一次性断言留成新套件。
 - `scripts/verify-*`、`scripts/check-*`、`scripts/benchmark-*`、`scripts/field-acceptance-*` 是宿主侧手工核查或基准，不在 `bun run test` 内，也不属于固定验证；需要时先读脚本确认副作用。
-- 新增或迁移测试必须在 `test/runTests.ts` 追加 `import`；未登记的用例 `bun run test` 静默不跑。
-- 保留原文件行尾：仓库为 mixed CRLF/LF——`test/runTests.ts` 含 CRLF 行，`AGENTS.md` 与 `SUBAGENTS.md` 当前为 LF。局部修改沿用相邻行行尾，禁止整文件重写制造全量 diff。
+- `test/registerVscodeStub.ts` 与 `test/stubs/vscode.ts` 是 `scripts/benchmark-*`、`verify-*`、`check-*`、`field-acceptance-*` 共用的 VS Code API stub，必须保留；不要随用例一起删除。
+- 保留原文件行尾：仓库为 mixed CRLF/LF——`tsconfig*.json`、`.vscodeignore`、`.gitignore`、`eval/agent-behavior/README.md` 为 CRLF；`AGENTS.md`、`SUBAGENTS.md`、`test/runTests.ts` 为 LF。局部修改沿用相邻行行尾，禁止整文件重写制造全量 diff。
 
 ## 6. 按需阅读
 
 - `SUBAGENTS.md`：子代理架构、安全、恢复与用量
 - `eval/agent-behavior/README.md`：行为评估用例格式、评分方式与运行前提
 
-## 附录 A. 测试文件索引
+## 附录 A. 按需测试约定
 
-`test/*.test.ts` 共 28 个，全部已在 `test/runTests.ts` 登记。按覆盖面分组（契约细节以文件内 describe/it 为准）：
+`test/` 只保存当下正在使用的一次性用例，不保存历史回归套件；旧版本用例已按用户要求删除。
 
-- 会话与持久化：`sessionStartupStorageContracts`、`sessionOpenLazy`、`sessionObjectGc`、`sessionQuarantine`、`sessionAbsentTombstone`、`sessionMissingRecordShapes`、`sessionHistoryOrderAndStatus`、`sessionRunDismissal`、`sessionMenuToggle`、`startupContextFailure`、`accountEditorStartupFailure`
-- 编辑/审批/命令：`changeSetBatchAdmission`、`approveAllBoundary`、`approveAllExecution`、`validationBarrier`、`validationAuthorization`、`runValidationReconciliation`、`commandCapabilityGrammar`、`protectedTargetPolicy`、`writeLease`
-- Agent 与投影：`builtinGenPrompt`、`genPromptTurn`、`handoffGuardCorpus`、`handoffPromptBlock`
-- 子代理：`subagentProfileCapability`
-- Webview：`composerReadinessGate`、`webviewHelperResolution`
-- 派生视图：`activityNodes`
-
-`test/stubs/`、`sessionFixtures.ts`、`sessionUseFixture.ts`、`registerVscodeStub.ts` 是夹具与 stub，不是用例。调度、结果合同、continuation、子代理 store 恢复与用量归集仍无专属用例。
+- `test/runTests.ts`：唯一入口。自动加载 `test/*.test.ts`（由 `tsconfig.test.json` 编译到 `out-test/`）后运行；没有用例时直接退出，`bun run build:test && bun run test` 仍可用。
+- `test/registerVscodeStub.ts` 与 `test/stubs/vscode.ts`：`scripts/` 下基准、核查与现场验收脚本共用的 VS Code API stub，必须保留。
+- 用例只守当前版本的行为契约；删除用例文件不需要改任何清单，也不要为“长期回归”新增套件。

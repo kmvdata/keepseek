@@ -9,13 +9,7 @@
 - `scripts/run-agent-behavior-live.js`：显式 opt-in 的可选 live runner；使用当前编译产物中的真实 system prompt 与 v3 工具 schema，工具执行由只读 fixture 模拟，绝不写工作区。
 - `scripts/score-agent-behavior.js`：读取 JSONL 记录，按 Provider / 模型 / 工具能力等级 / Thinking 配置聚合比较。
 
-离线契约测试不联网、不读取密钥：
-
-```bash
-bun run build:test
-bun run test
-```
-
+离线核对不联网、不读取密钥：先 `bun run build:test` 生成 `out-test/`；需要针对当下版本核对行为评测时，临时在 `test/` 下加用例并 `bun run test`，用完即删。`test/` 不保存长期回归套件。
 Live 评测必须显式设置 `KEEPSEEK_EVAL_LIVE=1`，凭据只从进程环境读取且不会写入记录。示例：
 
 ```bash
