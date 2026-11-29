@@ -14,6 +14,7 @@ import { getRuntimeIdentity, initializeRuntimeIdentity } from './shared/runtimeI
 import { getNativeStorageUri } from './shared/storageRoot';
 import { getConfigurationRegistrationDiagnostics } from './shared/configurationRegistration';
 import { getErrorMessage } from './shared/errors';
+import { readLocalBuildStamp } from './shared/buildInfo';
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
   const startupTrace = new StartupPerformanceTrace();
@@ -155,13 +156,17 @@ export function deactivate(): void {}
 
 function createExtensionInfo(context: vscode.ExtensionContext): KeepseekExtensionInfo {
   const packageJson = context.extension.packageJSON as Record<string, unknown>;
+  const localBuildTime = context.extensionMode === vscode.ExtensionMode.Production
+    ? readLocalBuildStamp(context.extensionUri)
+    : undefined;
   return {
     displayName: readPackageString(packageJson.displayName, 'KeepSeek'),
     version: readPackageString(packageJson.version, '0.0.0'),
     publisher: readPackageString(packageJson.publisher, KEEPSEEK_PUBLISHER),
     author: 'kmvdata',
     repositoryUrl: 'https://github.com/kmvdata/keepseek',
-    license: 'MIT'
+    license: 'MIT',
+    ...(localBuildTime ? { localBuildTime } : {})
   };
 }
 

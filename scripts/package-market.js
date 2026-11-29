@@ -29,6 +29,8 @@ function main() {
   step('Compiling TypeScript sources');
   runCompile();
 
+  writeBuildStampIfRequested();
+
   // vsce's CLI always runs vscode:prepublish through npm, which cannot spawn
   // on a UNC checkout; it exits non-zero and leaves the previous VSIX in place,
   // so the success message below would describe stale code. pack-vsix.cjs drives
@@ -106,6 +108,17 @@ function runCompile() {
     step(`Retrying the compile (attempt ${attempt + 1}/${attempts}) after a transient output error`);
     sleep(250 * attempt);
   }
+}
+
+function writeBuildStampIfRequested() {
+  const requested = (process.env.KEEPSEEK_BUILD_STAMP || '').trim();
+  if (!requested) return;
+  const parsed = Date.parse(requested);
+  if (!Number.isFinite(parsed)) fail(`KEEPSEEK_BUILD_STAMP is not a valid timestamp: ${requested}`);
+  const target = path.join(root, 'out', 'buildStamp.json');
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, `${JSON.stringify({ channel: 'local', packagedAt: new Date(parsed).toISOString() }, null, 2)}\\n`, 'utf8');
+  step(`Wrote local build stamp ${path.relative(root, target)}`);
 }
 
 function runCaptured(command, args) {

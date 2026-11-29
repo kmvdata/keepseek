@@ -14,7 +14,9 @@ function main() {
   const beforePackage = readPackageJson();
   const expectedExtensionId = getExtensionId(beforePackage);
 
-  step(`Packaging ${expectedExtensionId}...`);
+  const buildStamp = new Date().toISOString();
+  process.env.KEEPSEEK_BUILD_STAMP = buildStamp;
+  step(`Packaging ${expectedExtensionId} (local build ${buildStamp})...`);
   run(npmCommand, ['run', 'package:market']);
 
   const packageJson = readPackageJson();

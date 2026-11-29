@@ -6,6 +6,8 @@ export const aboutDeclarationFragment: WebviewFragment = {
       var aboutOverlay = document.getElementById('aboutDialogOverlay');
       var aboutProductValue = document.getElementById('aboutProductValue');
       var aboutVersionValue = document.getElementById('aboutVersionValue');
+      var aboutBuildTimeRow = document.getElementById('aboutBuildTimeRow');
+      var aboutBuildTimeValue = document.getElementById('aboutBuildTimeValue');
       var aboutAuthorValue = document.getElementById('aboutAuthorValue');
       var aboutLicenseValue = document.getElementById('aboutLicenseValue');
       var aboutRepositoryValue = document.getElementById('aboutRepositoryValue');
@@ -31,6 +33,11 @@ export const aboutOpenFragment: WebviewFragment = {
         }
         if (aboutVersionValue) {
           aboutVersionValue.textContent = formatExtensionVersion(info.version);
+        }
+        if (aboutBuildTimeValue && aboutBuildTimeRow) {
+          var localBuildTime = readNonEmptyString(info.localBuildTime, '');
+          aboutBuildTimeValue.textContent = localBuildTime;
+          aboutBuildTimeRow.classList.toggle('hidden', !localBuildTime);
         }
         if (aboutAuthorValue) {
           aboutAuthorValue.textContent = info.author;

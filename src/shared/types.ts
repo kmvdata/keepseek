@@ -40,6 +40,8 @@ export interface KeepseekExtensionInfo {
   author: string;
   repositoryUrl: string;
   license: string;
+  /** Formatted local packaging time (`YYYY-MM-DD HH:mm`); present only in `reinstall:vsix` builds. */
+  localBuildTime?: string;
 }
 
 export type ReasoningEffort = 'high' | 'max';

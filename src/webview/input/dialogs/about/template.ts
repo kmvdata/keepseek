@@ -19,6 +19,10 @@ export const aboutTemplateFragment: WebviewFragment = {
               <span class="about-label" data-i18n="aboutVersionLabel">版本</span>
               <span id="aboutVersionValue" class="about-value">v0.0.0</span>
             </div>
+            <div id="aboutBuildTimeRow" class="about-row hidden">
+              <span class="about-label" data-i18n="aboutBuildTimeLabel">打包时间</span>
+              <span id="aboutBuildTimeValue" class="about-value"></span>
+            </div>
             <div class="about-row">
               <span class="about-label" data-i18n="aboutAuthorLabel">作者 / 维护者</span>
               <span id="aboutAuthorValue" class="about-value">kmvdata</span>

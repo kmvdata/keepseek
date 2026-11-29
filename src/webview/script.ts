@@ -615,7 +615,8 @@ export function getScript(): string {
         publisher: readNonEmptyString(info.publisher, 'keepseek'),
         author: readNonEmptyString(info.author, 'kmvdata'),
         repositoryUrl: readNonEmptyString(info.repositoryUrl, 'https://github.com/kmvdata/keepseek'),
-        license: readNonEmptyString(info.license, 'MIT')
+        license: readNonEmptyString(info.license, 'MIT'),
+        localBuildTime: readNonEmptyString(info.localBuildTime, '')
       };
     }
 

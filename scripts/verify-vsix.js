@@ -60,6 +60,35 @@ if (missing.length || stale.length) {
   process.exit(1);
 }
 
+const STAMP_ENTRY = 'extension/out/buildStamp.json';
+const requestedStamp = (process.env.KEEPSEEK_BUILD_STAMP || '').trim();
+const hasStamp = entries.has(STAMP_ENTRY);
+const problems = [];
+if (requestedStamp && !hasStamp) {
+  problems.push(`Local build is missing ${STAMP_ENTRY}; the About dialog would hide the build time.`);
+}
+if (!requestedStamp && hasStamp) {
+  problems.push(`Market VSIX must not contain ${STAMP_ENTRY}. Run bun run package:market so out/ is cleaned before packaging.`);
+}
+if (hasStamp) {
+  let stamp;
+  try {
+    stamp = JSON.parse(readZipEntry(vsixPath, STAMP_ENTRY));
+  } catch {
+    stamp = undefined;
+  }
+  if (!stamp || stamp.channel !== 'local' || typeof stamp.packagedAt !== 'string' || !Number.isFinite(Date.parse(stamp.packagedAt))) {
+    problems.push(`${STAMP_ENTRY} is not a valid local build stamp.`);
+  }
+}
+if (problems.length) {
+  console.error('Build stamp check failed:');
+  for (const problem of problems) {
+    console.error(`  - ${problem}`);
+  }
+  process.exit(1);
+}
+
 for (const relative of ['resources/builtin-skills/gen-prompt/SKILL.md', 'resources/builtin-skills/gen-prompt/agents/openai.yaml']) {
   if (readZipEntry(vsixPath, 'extension/' + relative) !== fs.readFileSync(path.join(root, relative), 'utf8')) {
     throw new Error('Packaged built-in Skill differs from its source: ' + relative);
