@@ -773,8 +773,8 @@ export interface MessageAttachment {
 export interface ChatMessage {
   /** Host-only provenance for portable prompt export. Absence predates the receipt. */
   externalHandoffContext?: boolean;
-  /** Host-only frozen prompt of a prompt-generation turn: rendered as its own
-   * block and copied byte-exact. Never enters a provider request or projection. */
+  /** Host-only frozen prompt of a prompt-generation turn: shown as the message
+   * body and copied byte-exact. Never enters a provider request or projection. */
   handoffPrompt?: HandoffPromptBlock;
   /** Host-only user task membership; never grants authority or changes provider bytes. */
   userTask?: import('../sessions/userTask').UserTaskLink;

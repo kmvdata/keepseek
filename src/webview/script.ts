@@ -2334,7 +2334,8 @@ ${conversationsSessionListFragment.source}
     }
 
     function copyMessageText(message, button) {
-      var text = String(message.content || '');
+      // A gen-prompt answer copies its frozen bytes, not a re-rendered form of them.
+      var text = getFrozenPromptBody(message) || String(message.content || '');
       copyTextToClipboard(text).then(function() {
         setTransientStatus(t('copied'));
         showMessageCopyFeedback(button);
@@ -4397,19 +4398,18 @@ ${conversationsSessionListFragment.source}
                 content.classList.add('is-stream-text');
                 content.textContent = message.content;
               }
-            } else if (hasActivityNodes) {
+            } else if (hasActivityNodes && !getFrozenPromptBody(message)) {
               // Step rows replace the fused narration. The whole-message branch
               // below stays intact as the fallback for every other message.
               renderActivityNodes(content, message);
             } else {
-              renderMarkdownContent(content, message.content, message.role !== 'assistant', {
-                compactReferenceLinks: message.role === 'user'
-              });
+              // A frozen gen-prompt answer is the prompt itself: the bytes shown here are the
+              // bytes the copy action returns, so it carries no step narration and no second
+              // rendered copy of the same prompt.
+              renderMarkdownContent(content, getFrozenPromptBody(message) || message.content,
+                message.role !== 'assistant', { compactReferenceLinks: message.role === 'user' });
             }
             body.append(content);
-          }
-          if (message.role === 'assistant' && !message.isStreaming && message.handoffPrompt) {
-            body.append(createHandoffPromptCard(message.handoffPrompt));
           }
           if (message.role === 'user' && !isDraftRunAutoContinuation) {
             body.append(createUserMessageActions(message));
@@ -6749,29 +6749,11 @@ ${conversationsSessionListFragment.source}
     }
 
     /**
-     * The frozen prompt of a gen-prompt turn is its own block. The body is assigned
-     * as text and never re-parsed, so the model's own answer cannot mix into the
-     * copyable bytes and a body containing triple backticks cannot escape. No fence
-     * text is injected either: 'code.textContent' stays byte-identical to the frozen
-     * body, which is exactly what the copy button reads.
+     * The frozen prompt bytes of a gen-prompt assistant message. Display and copy both read
+     * this one value, so the transcript never shows a second, differently wrapped copy.
      */
-    function createHandoffPromptCard(prompt) {
-      var wrapper = document.createElement('div');
-      wrapper.className = 'message-prompt-block';
-      wrapper.title = t('handoffPromptCopyHint');
-
-      var heading = document.createElement('div');
-      heading.className = 'message-prompt-title';
-      heading.textContent = t('handoffPromptBlock');
-
-      var block = createMarkdownCodeBlock('markdown', prompt.body);
-      var toolbar = block.querySelector('.message-code-toolbar');
-      var copy = toolbar ? toolbar.querySelector('button[data-code-action="copy"]') : null;
-      // The code-block toolbar already renders the copy button at its right edge, which is
-      // the top-right corner of this block; no footer row is added.
-      if (copy) copy.classList.add('message-prompt-copy');
-      wrapper.append(heading, block);
-      return wrapper;
+    function getFrozenPromptBody(message) {
+      return String(message && message.handoffPrompt ? message.handoffPrompt.body || '' : '');
     }
 
     function getCopyIconSvg() {

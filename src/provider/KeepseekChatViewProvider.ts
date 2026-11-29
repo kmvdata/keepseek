@@ -4446,6 +4446,27 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     pluginTools?: PluginSkillToolContext,
     inheritedPluginSkills?: readonly ActivatedSkill[]
   ): Promise<{ context: CurrentRunContext; failures: Array<{ id: string; name: string; error: string }> }> {
+    // A background refresh of the same conversation advances the generation while this request
+    // sits between awaits. The prompt still belongs to the user, so rebuilding the context once
+    // against the newest generation is the correct outcome; only leaving the conversation is a
+    // real abort. A second supersession surfaces, so this cannot spin.
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await this.refreshCurrentRunContextOnce(session, prompt, explicitSkillIds, pluginTools, inheritedPluginSkills);
+      } catch (error) {
+        const superseded = (error as { sessionContextSuperseded?: true } | undefined)?.sessionContextSuperseded === true;
+        if (attempt > 0 || !superseded || this.sessionStore.activeSessionId !== session.id) throw error;
+      }
+    }
+  }
+
+  private async refreshCurrentRunContextOnce(
+    session: ChatSession,
+    prompt: string,
+    explicitSkillIds?: readonly string[],
+    pluginTools?: PluginSkillToolContext,
+    inheritedPluginSkills?: readonly ActivatedSkill[]
+  ): Promise<{ context: CurrentRunContext; failures: Array<{ id: string; name: string; error: string }> }> {
     const generation = this.sessionContextGeneration ?? 0;
     const snapshot = await this.measureInteractionStage('project-sources', session.id,
       () => this.sharedProjectSources.refresh(session.id, session.projectScopeUri));
@@ -4472,7 +4493,12 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
 
   private assertSessionContextOwner(session: ChatSession, generation: number): void {
     if (this.sessionStore.activeSessionId !== session.id || (this.sessionContextGeneration ?? 0) !== generation) {
-      throw new Error('Session preparation superseded / 会话准备已被后续操作替代');
+      // Tagged so the send path can tell a same-conversation refresh apart from a real
+      // session change instead of matching on message text.
+      const error = new Error('Session preparation superseded / 会话准备已被后续操作替代') as Error
+        & { sessionContextSuperseded?: true };
+      error.sessionContextSuperseded = true;
+      throw error;
     }
   }
 

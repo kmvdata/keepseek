@@ -148,25 +148,17 @@ function client(hostDefaults) {
     check(doc().documentElement.scrollWidth <= doc().documentElement.clientWidth + 1, 'document has no horizontal overflow');
     check(doc().body.scrollWidth <= doc().body.clientWidth + 1, 'body has no horizontal overflow');
     check(transcript.scrollWidth <= transcript.clientWidth + 1, 'transcript has no horizontal overflow');
-    /* A frozen gen-prompt block must fit the transcript: its text wraps, nothing scrolls. */
-    const promptBlock = inside('.message-prompt-block', width, scale);
-    close(promptBlock.left, assistant.left, 'frozen prompt block aligns with the assistant gutter');
-    close(promptBlock.width, assistant.width, 'frozen prompt block uses the assistant width');
-    const promptCode = inside('.message-prompt-block .message-code-block', width, scale);
-    close(promptCode.width, assistant.width, 'frozen prompt code block uses the assistant width');
-    const promptPre = element('.message-prompt-block pre');
-    check(style(promptPre).whiteSpace === 'pre-wrap', 'frozen prompt uses pre-wrap');
-    check(promptPre.scrollWidth <= promptPre.clientWidth + 1, 'frozen prompt wraps inside its block');
-    check(!doc().querySelector('.message-prompt-footer'), 'the frozen prompt has no bottom footer');
-    const promptToolbar = rect('.message-prompt-block .message-code-toolbar');
-    const promptCodeRect = rect('.message-prompt-block .message-code-block');
-    const promptCopyRect = rect('.message-prompt-block button[data-code-action="copy"]');
-    check(promptCopyRect.top >= promptToolbar.top - 0.5 && promptCopyRect.bottom <= promptToolbar.bottom + 0.5,
-      'frozen prompt copy button stays in the top toolbar');
-    check(promptCopyRect.bottom <= promptPre.getBoundingClientRect().top + 0.5,
-      'frozen prompt copy button sits above the prompt text');
-    check(promptCopyRect.right >= promptCodeRect.right - 8 && promptCopyRect.right <= promptCodeRect.right,
-      'frozen prompt copy button hugs the top-right corner');
+/* A frozen gen-prompt answer renders as ordinary prose: one copy, no code-block
+       wrapper, and no horizontal overflow from its own long tokens. */
+    const promptMessage = '[data-message-id="frozen-prompt"]';
+    const promptContent = inside(promptMessage + ' .message-content', width, scale);
+    close(promptContent.left, assistant.left, 'frozen prompt prose aligns with the assistant gutter');
+    close(promptContent.width, assistant.width, 'frozen prompt prose uses the assistant width');
+    check(!doc().querySelector(promptMessage + ' .message-code-block'), 'the frozen prompt adds no code block');
+    check(!doc().querySelector('.message-prompt-block'), 'the frozen prompt adds no second copy block');
+    const promptCopyRect = rect(promptMessage + ' button[data-message-action="copy"]');
+    check(promptCopyRect.width / scale >= 24 && promptCopyRect.height / scale >= 24,
+      'frozen prompt copy action keeps its click target');
     for (const selector of ['#referenceMenuButton', '#commandMenuButton', '#executionModeButton', '#sendButton']) {
       const button = element(selector);
       const bounds = button.getBoundingClientRect();
