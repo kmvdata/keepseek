@@ -992,6 +992,39 @@ ${conversationsStylesFragment.source}
       white-space: pre-wrap;
     }
 
+    /* The command row owns a trailing icon action, so it needs a third column. */
+    .draft-run-field.has-copy {
+      grid-template-columns: 86px minmax(0, 1fr) auto;
+      align-items: start;
+    }
+
+    .draft-run-field-copy {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex: 0 0 auto;
+      width: 22px;
+      height: 22px;
+      min-width: 22px;
+      min-height: 22px;
+      padding: 0;
+      border: none;
+      border-radius: 4px;
+      color: var(--vscode-descriptionForeground);
+      background: transparent;
+    }
+
+    .draft-run-field-copy:hover:not(:disabled),
+    .draft-run-field-copy:focus-visible {
+      color: var(--vscode-foreground);
+      background: var(--vscode-toolbar-hoverBackground);
+      outline: none;
+    }
+
+    .draft-run-field-copy.is-copied {
+      color: var(--vscode-testing-iconPassed, var(--vscode-charts-green));
+    }
+
     .draft-run-risk {
       padding: 6px 7px;
       border-radius: 4px;

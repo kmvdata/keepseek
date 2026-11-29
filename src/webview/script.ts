@@ -3445,7 +3445,7 @@ ${conversationsSessionListFragment.source}
 
       var fields = document.createElement('div');
       fields.className = 'draft-run-fields';
-      appendDraftRunField(fields, t('draftRunCommand'), formatShellCommand(spec.executable, spec.args, spec.env), true);
+      appendDraftRunField(fields, t('draftRunCommand'), formatShellCommand(spec.executable, spec.args, spec.env), true, true);
       var dispatch = draftRun.dispatch;
       if (dispatch) {
         var boundaryKey = 'draftRunBoundary_' + dispatch.boundary;
@@ -3723,7 +3723,7 @@ ${conversationsSessionListFragment.source}
       }
     }
 
-    function appendDraftRunField(container, labelText, value, code) {
+    function appendDraftRunField(container, labelText, value, code, copyable) {
       var row = document.createElement('div');
       row.className = 'draft-run-field';
       var label = document.createElement('span');
@@ -3733,7 +3733,47 @@ ${conversationsSessionListFragment.source}
       content.className = 'draft-run-field-value';
       content.textContent = value || '—';
       row.append(label, content);
+      // The command stays copyable so a failed or unreadable run can still be
+      // reproduced by hand in a terminal; the icon keeps the row compact.
+      if (copyable && value) {
+        row.classList.add('has-copy');
+        row.append(createDraftRunCopyButton(String(value)));
+      }
       container.append(row);
+    }
+
+    function createDraftRunCopyButton(text) {
+      var button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'draft-run-field-copy';
+      button.innerHTML = getCopyIconSvg();
+      button.title = t('draftRunCopyCommand');
+      button.setAttribute('aria-label', t('draftRunCopyCommand'));
+      button.addEventListener('click', function(event) {
+        event.preventDefault();
+        event.stopPropagation();
+        copyTextToClipboard(text).then(function() {
+          setTransientStatus(t('copied'));
+          showDraftRunCopyFeedback(button);
+        }, function() {
+          setTransientStatus(t('copyFailed'));
+        });
+      });
+      return button;
+    }
+
+    function showDraftRunCopyFeedback(button) {
+      button.innerHTML = getCheckIconSvg();
+      button.title = t('copied');
+      button.setAttribute('aria-label', t('copied'));
+      button.classList.add('is-copied');
+      setTimeout(function() {
+        if (!button.isConnected) return;
+        button.innerHTML = getCopyIconSvg();
+        button.title = t('draftRunCopyCommand');
+        button.setAttribute('aria-label', t('draftRunCopyCommand'));
+        button.classList.remove('is-copied');
+      }, 1200);
     }
 
     function createDraftRunPreflightDetails(args, capability, replan, executionStarted) {
