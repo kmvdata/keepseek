@@ -117,7 +117,10 @@ function writeBuildStampIfRequested() {
   if (!Number.isFinite(parsed)) fail(`KEEPSEEK_BUILD_STAMP is not a valid timestamp: ${requested}`);
   const target = path.join(root, 'out', 'buildStamp.json');
   fs.mkdirSync(path.dirname(target), { recursive: true });
-  fs.writeFileSync(target, `${JSON.stringify({ channel: 'local', packagedAt: new Date(parsed).toISOString() }, null, 2)}\\n`, 'utf8');
+  // A literal backslash-n is not JSON whitespace: writing one made the packaged
+  // stamp unparsable. Emit the real newline the verifier and buildInfo expect.
+  const stamp = JSON.stringify({ channel: 'local', packagedAt: new Date(parsed).toISOString() }, null, 2);
+  fs.writeFileSync(target, `${stamp}\n`, 'utf8');
   step(`Wrote local build stamp ${path.relative(root, target)}`);
 }
 

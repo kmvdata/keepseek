@@ -4920,15 +4920,14 @@ export class AgentLoop {
       throw new Error(`Tool argument "${key}" cannot be empty.`);
     }
 
+    return key === 'content' ? value : value.trim();
+  }
   private readRequiredStringArray(args: Record<string, unknown>, key: string): string[] {
     const value = args[key];
     if (!Array.isArray(value) || value.length === 0 || value.some(item => typeof item !== 'string')) {
       throw new Error(`Tool argument "${key}" must be a non-empty array of strings.`);
     }
     return value.map((item: string) => item.trim()).filter(Boolean);
-  }
-
-  private readOptionalString(args: Record<string, unknown>, key: string): string | undefined {
   }
 
   private readOptionalString(args: Record<string, unknown>, key: string): string | undefined {
