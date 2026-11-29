@@ -7,7 +7,10 @@ const inspectionTools = new Set([
   'keepseek_list_workspace_files', 'keepseek_list_workspace_directory', 'keepseek_search_workspace',
   'keepseek_read_workspace_file', 'keepseek_read_workspace_file_range', 'keepseek_read_workspace_diagnostics',
   'keepseek_find_symbol', 'keepseek_find_references', 'keepseek_get_document_symbols', 'keepseek_get_workspace_symbols',
-  'keepseek_git_status', 'keepseek_git_diff', 'keepseek_git_current_branch', 'keepseek_read_evidence'
+  'keepseek_git_status', 'keepseek_git_diff', 'keepseek_git_current_branch', 'keepseek_read_evidence',
+  // The one non-inspection capability a prompt turn may use: a read-only list
+  // dialog that resolves a contested requirement instead of guessing it.
+  'keepseek_ask_choices'
 ]);
 
 export function isPromptInspectionTool(name: string): boolean {

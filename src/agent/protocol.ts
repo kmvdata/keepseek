@@ -41,6 +41,9 @@ export const READ_SUBAGENT_RESULT_TOOL_NAME = 'keepseek_read_subagent_result';
 export const DELEGATION_CHECKPOINT_TOOL_NAME = 'keepseek_delegation_checkpoint';
 export const READ_EVIDENCE_TOOL_NAME = 'keepseek_read_evidence';
 export const READ_PLUGIN_SKILL_TOOL_NAME = 'keepseek_read_plugin_skill';
+/** One bounded decision shown in the host UI. Prompt-only: the projection of a
+ * prompt-generation turn adds it, so it never joins a frozen session schema. */
+export const ASK_CHOICES_TOOL_NAME = 'keepseek_ask_choices';
 export const CURRENT_AGENT_PROTOCOL_VERSION = 15;
 
 const UNPROJECTED_HISTORY_MESSAGE_LIMIT = 24;
@@ -573,6 +576,7 @@ function getRawAgentTools(): DeepSeekFunctionTool[] {
     ...createSubagentTools(),
     createDraftRunTool(),
     createApplyPatchTool(),
+    createAskChoicesTool(),
     {
       type: 'function',
       function: {
@@ -1226,6 +1230,35 @@ function createApplyPatchTool(): DeepSeekFunctionTool {
           reason: { type: 'string', description: 'Short human-readable reason for this multi-file ChangeSet.' }
         },
         required: ['patch', 'reason'],
+        additionalProperties: false
+      }
+    }
+  };
+}
+
+/**
+ * The list dialog is a read-only decision surface: one question, a bounded set
+ * of options. Only a prompt-generation turn exposes it, and only because that
+ * turn would otherwise have to bury a material decision in the executor task.
+ */
+function createAskChoicesTool(): DeepSeekFunctionTool {
+  return {
+    type: 'function',
+    function: {
+      name: ASK_CHOICES_TOOL_NAME,
+      description: 'Show one short multiple-choice list to the user in the host UI and wait for the answer. Read-only: it never inspects or changes the workspace. Use it when one unresolved decision would otherwise force a guess. Returns the selected label, or an error whose errorType is cancelled when the user dismissed the list without choosing.',
+      strict: true,
+      parameters: {
+        type: 'object',
+        properties: {
+          question: { type: 'string', description: 'One short question naming the decision, in the user language.' },
+          options: {
+            type: 'array',
+            description: 'Two to six distinct, mutually exclusive answers. Each option is one line of plain text stating the consequence of choosing it.',
+            items: { type: 'string' }
+          }
+        },
+        required: ['question', 'options'],
         additionalProperties: false
       }
     }

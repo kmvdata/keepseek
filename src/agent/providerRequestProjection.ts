@@ -29,6 +29,7 @@ import type {
 } from './providers/anthropicTypes';
 import { buildHistoryProjection, type HistoryProjectionResult } from './historyProjection';
 import {
+  ASK_CHOICES_TOOL_NAME,
   CURRENT_AGENT_PROTOCOL_VERSION,
   buildInitialAgentMessages,
   getMessageContentForAgent,
@@ -236,6 +237,10 @@ export function buildProviderRequestProjection(
       ))]
     : [];
   const promptOnly = Boolean(dominantPromptSkill(input.currentRunContext?.skills));
+  // A prompt-only turn may need one decision before it can write a pure prompt.
+  // That list dialog is exposed here and nowhere else, so no other session
+  // freezes it into its tool schema.
+  if (promptOnly && includeTools) requestedNames.push(ASK_CHOICES_TOOL_NAME);
   // getAgentTools historically treats an empty list as "all". Narrow the
   // canonical list itself so even stale and empty frozen schemas fail closed.
   const schema = includeTools ? getAgentTools({ toolNames: requestedNames, requestProtocolVersion }) : [];

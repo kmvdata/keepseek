@@ -77,6 +77,7 @@ import {
   type ContextCompressionSettings
 } from '../shared/modelProfiles';
 import {
+  ASK_CHOICES_TOOL_NAME,
   CREATE_DRAFT_EDIT_TOOL_NAME,
   CREATE_INCREMENTAL_DRAFT_EDIT_TOOL_NAME,
   APPLY_PATCH_TOOL_NAME,
@@ -133,6 +134,7 @@ import {
 import { WorkspaceToolAdapter, WorkspaceToolService } from './tools/workspaceTools';
 import { preflightSafeValidation, ValidationToolAdapter, ValidationToolService } from './tools/validationTools';
 import { SemanticToolAdapter, SemanticToolService } from './tools/semanticTools';
+import { UserChoiceToolAdapter, UserChoiceService } from './tools/userChoice';
 import { GitToolAdapter, GitToolService } from './tools/gitTools';
 import {
   createAuthorizationDeniedToolResult,
@@ -379,7 +381,8 @@ export class AgentLoop {
     private readonly semanticTools: SemanticToolAdapter = new SemanticToolService(workspaceTools),
     private readonly gitTools: GitToolAdapter = new GitToolService(workspaceTools),
     private readonly globalStorageUri?: vscode.Uri,
-    private readonly subagentTools?: SubagentToolAdapter
+    private readonly subagentTools?: SubagentToolAdapter,
+    private readonly userChoice: UserChoiceToolAdapter = new UserChoiceService()
   ) {}
 
   public async run(request: AgentRequest, callbacks: AgentRunCallbacks = {}): Promise<AgentResponse> {
@@ -3971,6 +3974,13 @@ export class AgentLoop {
           return await this.workspaceTools.readWorkspaceFile(this.readRequiredString(args, 'path'), language, options.authorization?.executionSnapshot);
         case READ_WORKSPACE_DIAGNOSTICS_TOOL_NAME:
           return await this.validationTools.readWorkspaceDiagnostics(language);
+        case ASK_CHOICES_TOOL_NAME:
+          return await this.userChoice.askChoices({
+            question: this.readRequiredString(args, 'question'),
+            options: this.readRequiredStringArray(args, 'options'),
+            language,
+            signal: options.signal
+          });
         case FIND_SYMBOL_TOOL_NAME:
           return await this.semanticTools.findSymbol({
             query: this.readRequiredString(args, 'query'),
@@ -4910,7 +4920,15 @@ export class AgentLoop {
       throw new Error(`Tool argument "${key}" cannot be empty.`);
     }
 
-    return key === 'content' ? value : value.trim();
+  private readRequiredStringArray(args: Record<string, unknown>, key: string): string[] {
+    const value = args[key];
+    if (!Array.isArray(value) || value.length === 0 || value.some(item => typeof item !== 'string')) {
+      throw new Error(`Tool argument "${key}" must be a non-empty array of strings.`);
+    }
+    return value.map((item: string) => item.trim()).filter(Boolean);
+  }
+
+  private readOptionalString(args: Record<string, unknown>, key: string): string | undefined {
   }
 
   private readOptionalString(args: Record<string, unknown>, key: string): string | undefined {
