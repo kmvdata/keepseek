@@ -4,6 +4,7 @@ import './handoffGuardCorpus.test';
 import './handoffPromptBlock.test';
 import './approveAllExecution.test';
 import './approveAllBoundary.test';
+import './approveAllStalledDrain.test';
 import './validationAuthorization.test';
 import './validationBarrier.test';
 import './activityNodes.test';

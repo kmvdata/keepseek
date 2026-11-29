@@ -280,9 +280,16 @@ type ApproveAllTrigger = 'mode_switch' | 'run_end' | 'checkpoint' | 'change_acti
 const APPROVE_ALL_HARD_GATES: ReadonlySet<ApproveAllGate> = new Set<ApproveAllGate>([
   'non_approve_all', 'pending_truncation', 'untrusted', 'identity_mismatch', 'untrusted_target', 'not_queue_head'
 ]);
-/** A wait, not a refusal: the host has not tried yet and will try at a boundary. */
+/**
+ * A wait, not a refusal: the host has not tried yet and will try at a boundary.
+ *
+ * `prompt_generation_read_only` belongs here because the veto it names is a turn,
+ * and a turn ends. Treating it as a refusal made the record permanent: the draft
+ * kept advertising "this turn only generates a prompt" long after that turn had
+ * finished, so no later boundary ever attempted the write.
+ */
 const APPROVE_ALL_WAIT_GATES: ReadonlySet<ApproveAllGate> = new Set<ApproveAllGate>([
-  'deferred_to_boundary', 'slot_unavailable'
+  'deferred_to_boundary', 'slot_unavailable', 'prompt_generation_read_only'
 ]);
 /** Boundaries that release the "already attempted" window: a genuinely new
  * chance for a blocked draft. Continuations, nudges and our own change-action
@@ -309,6 +316,15 @@ const APPROVE_ALL_MAX_FOREIGN_SESSIONS = 3;
  * never show neither a write nor a button.
  */
 const APPROVE_ALL_MAX_WAITS_PER_DRAFT = 3;
+/**
+ * Continuation passes a project may run while its pending set never shrinks.
+ *
+ * Waits alone are not a bound: a draft that is deferred without ever spending a
+ * wait (a busy host, an attempt that lands in the same window) would keep the
+ * continuation chain alive and the card would keep promising an attempt. This
+ * cap converts that chain into a stated stop with a manual entry.
+ */
+const APPROVE_ALL_MAX_CONTINUATIONS = 12;
 /** Delay before the single follow-up pass a slot-held deferral schedules for
  * itself. Without it a wait whose release never arrives has no next attempt. */
 const APPROVE_ALL_SLOT_RETRY_MS = 1500;
@@ -739,12 +755,24 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
    * suppresses it after the stop, not before.
    */
   private sessionRunWorkInFlight(sessionId: string): boolean {
+    return this.sessionFacilitiesInUse(sessionId) || this.sessionAwaitsUser(sessionId);
+  }
+
+  /**
+   * The live facilities alone, without the "awaits the user" state.
+   *
+   * Applying a draft is exactly what a session awaiting the user is waiting for,
+   * so `sessionAwaitsUser` must never take part in a write's admission test: it
+   * reports true for as long as the draft is pending, and refusing the write
+   * because the draft is pending is a deadlock nothing can break. Only a live
+   * run, command slot or background run actually owns the facilities.
+   */
+  private sessionFacilitiesInUse(sessionId: string): boolean {
     if (this.sessionRuns.isRunning(sessionId)) return true;
     if (this.activeDraftRunSessionId === sessionId) return true;
     const backgroundRun = this.backgroundRunCoordinator.getActiveRun();
-    if (backgroundRun?.sessionId === sessionId && backgroundRun.status !== 'completed'
-      && backgroundRun.status !== 'failed' && backgroundRun.status !== 'stopped') return true;
-    return this.sessionAwaitsUser(sessionId);
+    return Boolean(backgroundRun?.sessionId === sessionId && backgroundRun.status !== 'completed'
+      && backgroundRun.status !== 'failed' && backgroundRun.status !== 'stopped');
   }
 
   /**
@@ -1029,8 +1057,23 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   private approveAllInFlight = false;
   /** Covers selection, failed loading and cancellation before a durable user receipt exists. */
   private promptOnlyPreparation?: string;
+  /**
+   * Sessions whose *current* turn is a prompt-generation turn.
+   *
+   * This has to be turn state, not a reading of the history: `lastUserSelectedPrompt`
+   * looks only at the last user message, so once a gen-prompt turn was submitted
+   * every later boundary kept believing the session was still inside it — the
+   * receipt outlived the turn, and the drafts prepared before it were vetoed
+   * forever. The entry is written when the turn starts and removed when it
+   * settles; an unsettled run therefore still blocks writes (the safety property)
+   * while a finished one no longer does.
+   */
+  private readonly promptOnlyTurns = new Set<string>();
   private promptGenerationBlocksAutomaticWork(session: ChatSession): boolean {
-    return this.promptOnlyPreparation === session.id || lastUserSelectedPrompt(session.messages);
+    // Only the turn itself vetoes. A live ordinary run needs no entry here: the
+    // interaction slot it holds already defers the write, and that path records a
+    // wait instead of hiding the session from the pass.
+    return this.promptOnlyPreparation === session.id || this.promptOnlyTurns.has(session.id);
   }
 
   /** Set when a trigger arrives mid-pass: one queued pass, never a timer storm. */
@@ -1060,6 +1103,10 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   private readonly approveAllStops = new Map<string, { gate: ApproveAllGate; reason?: string; trigger: ApproveAllTrigger }>();
   /** Consecutive waits per draft, so an endless wait becomes a manual entry. */
   private readonly approveAllWaitRepeats = new Map<string, number>();
+  /** Continuation passes since the pending set last changed, keyed by `'*'`. */
+  private readonly approveAllContinuations = new Map<string, number>();
+  /** The pending set the continuation counter belongs to; a change resets it. */
+  private approveAllPendingSignature = '';
   private deferredContinuationFallback: ReturnType<typeof setTimeout> | undefined;
   private liveContextUsage: ContextUsageEstimate | undefined;
   private liveTurnUsage: TurnUsageStats | undefined;
@@ -2813,7 +2860,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       return { ok: false, phase: 'busy', reason: `active_change_actions:${this.activeChangeActions.size}` };
     }
     if (this.isBusy || this.isStartingRun || this.runContextRefreshInFlight
-      || this.sessionRunWorkInFlight(session.id) || this.interactions.currentFor(session.id)) {
+      || this.sessionFacilitiesInUse(session.id) || this.interactions.currentFor(session.id)) {
       this.postChangeActionFeedback(message, 'busy', this.t('changeActionBusy'));
       return { ok: false, phase: 'slot_unavailable', reason: 'host_not_idle' };
     }
@@ -5920,6 +5967,10 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
    * not fill the ledger with "nothing to do" entries.
    */
   private maybeScheduleApproveAllAfterRun(sessionId: string): void {
+    // The turn is over, so any prompt-only veto it carried ends with it. This is
+    // what makes a draft prepared before such a turn writable again: nothing else
+    // marks the end of a turn.
+    this.promptOnlyTurns.delete(sessionId);
     if (!this.sessionStore.getSessionById(sessionId) || !this.isApproveAllPolicy()) return;
     if (!this.sessionHasPendingApproveAllWork(sessionId)) return;
     this.scheduleApproveAllExecution('run_end');
@@ -6036,6 +6087,12 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       await this.drainApproveAllStep(trigger);
     } finally {
       this.approveAllInFlight = false;
+      // Invariant A, enforced once per pass: a draft that is still writable must
+      // never be left with no next attempt and no stated reason. This runs after
+      // the in-flight flag is cleared, so a pass that only recorded `busy` (the
+      // write it was waiting for has just finished) still schedules the retry it
+      // needs instead of ending silently.
+      this.ensureApproveAllProgress(trigger);
       // A trigger that arrived mid-pass is one queued pass, not a dropped request.
       // The throttle (one ChangeSet per pass) is preserved because each queued
       // pass advances at most one draft and the same draft is never attempted
@@ -6048,11 +6105,116 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
+  /**
+   * The single scheduling backstop for one drain pass (invariant A).
+   *
+   * Every exit of a pass must leave each still-writable draft in exactly one of
+   * four states: a timer is set, a pass is queued, this pass is still advancing,
+   * or the draft has a recorded stop with a manual entry. The exits that used to
+   * rely on an external event — `busy` waiting for the write to finish,
+   * `none_pending` after a draft spent its attempt, a deferral whose release
+   * never arrives — could all end with nothing scheduled, which is the silent
+   * `pending` this function makes impossible.
+   *
+   * It chooses one of two outcomes, never both: schedule the continuation, or
+   * stop the draft that has no attempt left. Doing both would spend the wait
+   * budget of a draft that is about to be tried.
+   */
+  private ensureApproveAllProgress(trigger: ApproveAllTrigger): void {
+    if (this.titleLifecycleDisposed || !this.isApproveAllPolicy()) return;
+    // A queued pass is a next attempt; nothing to add.
+    if (this.approveAllRerun) return;
+    // A workspace precondition is not something a timer can satisfy: retrying
+    // would produce the same hard gate forever, and the card already states it.
+    // Trust and truncation are therefore excluded from the backstop — which is
+    // also what keeps the "no forced apply" rule true for them.
+    if (!vscode.workspace.isTrusted) return;
+    const pending = this.pendingApproveAllDraftIds();
+    if (!pending.length) {
+      // Nothing is left to advance, so the campaign is over. Dropping the counter
+      // here is what makes the cap count a stall, not the whole session's history.
+      this.approveAllContinuations.clear();
+      this.approveAllPendingSignature = '';
+      return;
+    }
+    // A draft already resting in a stated, non-wait stop is a valid end state:
+    // it has its reason and its manual entry, and retrying it would only repeat
+    // the same refusal. Only drafts the host still owes an attempt are counted.
+    const advanceable = pending.filter(id => {
+      const gate = this.approveAllStops.get(id)?.gate;
+      if (gate && APPROVE_ALL_HARD_GATES.has(gate)) return false;
+      return !gate || APPROVE_ALL_WAIT_GATES.has(gate);
+    });
+    if (!advanceable.length) {
+      this.approveAllContinuations.clear();
+      this.approveAllPendingSignature = '';
+      return;
+    }
+    if (this.approveAllTimer) return;
+    // A chain is only a stall while it advances nothing. The signature is the
+    // pending set itself, so one apply per pass keeps the counter near zero and
+    // only a set that never shrinks reaches the cap.
+    const signature = [...advanceable].sort().join('\u0000');
+    if (signature !== this.approveAllPendingSignature) {
+      this.approveAllPendingSignature = signature;
+      this.approveAllContinuations.clear();
+    }
+    // Campaigns are driven by `continuation` timers, which deliberately do not
+    // open a new window. Counting them is what finally bounds a campaign: without
+    // this cap a boundary whose precondition never clears would reschedule itself
+    // forever. The stop is sticky once reached, so the user gets a manual entry
+    // instead of an endless "about to try".
+    const continuations = (this.approveAllContinuations.get('*') ?? 0) + 1;
+    this.approveAllContinuations.set('*', continuations);
+    const stalled = continuations > APPROVE_ALL_MAX_CONTINUATIONS
+      ? advanceable
+      // A draft with no wait budget left has already consumed every stated wait;
+      // another attempt would only re-record the same reason.
+      : advanceable.filter(id => (this.approveAllWaitRepeats.get(id) ?? 0) >= APPROVE_ALL_MAX_WAITS_PER_DRAFT);
+    for (const id of stalled) {
+      if (this.approveAllStops.get(id)?.reason === 'stalled_without_attempt') continue;
+      this.approveAllStops.set(id, { gate: 'preflight_failed', reason: 'stalled_without_attempt', trigger });
+      this.approveAllBlocked.add(id);
+      this.recordApproveAllGate('preflight_failed', trigger, { draftId: id, reason: 'stalled_without_attempt' });
+    }
+    if (stalled.length === advanceable.length) {
+      // Every still-owed draft is now a stated stop with a manual entry.
+      // Scheduling one more attempt would contradict the card.
+      this.approveAllContinuations.clear();
+      this.approveAllPendingSignature = '';
+      return;
+    }
+    this.startApproveAllTimer('continuation', APPROVE_ALL_SLOT_RETRY_MS);
+  }
+
+  /** Every draft id of this project a pass could still write. */
+  private pendingApproveAllDraftIds(): string[] {
+    const ids = new Set<string>();
+    const queue = this.sessionStore.getProjectQueue();
+    const sessionIds = new Set<string>((queue?.entries ?? []).map(entry => entry.sessionId));
+    const viewed = this.sessionStore.getActiveSession();
+    if (viewed?.id) sessionIds.add(viewed.id);
+    for (const sessionId of sessionIds) {
+      for (const set of this.changeSets.toWebviewState(sessionId)) {
+        if (set.files.some(file => APPROVE_ALL_APPLICABLE.has(file.status))) ids.add(set.id);
+      }
+      for (const run of this.draftRuns.toWebviewState(sessionId)) {
+        if (run.status === 'pending') ids.add(run.id);
+      }
+    }
+    return [...ids];
+  }
+
   private async drainApproveAllStep(trigger: ApproveAllTrigger): Promise<void> {
     // Project-wide preconditions: no session of this project writes without trust,
     // and a started write owns the workspace until it completes.
     if (!vscode.workspace.isTrusted) { this.recordApproveAllGate('untrusted', trigger); return; }
     if (this.activeChangeActions.size) {
+      // A write is finishing right now. Nothing here may touch the disk, but this
+      // is a wait, not a dead end: the draft keeps no attempt record and the
+      // pass's own backstop (`ensureApproveAllProgress`) schedules the retry. The
+      // previous version only wrote the ledger entry and returned, which is how a
+      // batch could stay pending with no attempt and no next boundary anywhere.
       this.recordApproveAllGate('busy', trigger, { reason: `active_change_actions:${this.activeChangeActions.size}` });
       return;
     }
@@ -6095,11 +6257,10 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   private async drainApproveAllForSession(session: ChatSession, trigger: ApproveAllTrigger):
   Promise<ApproveAllUnitResult> {
     if (this.promptGenerationBlocksAutomaticWork(session)) {
-      const pending = [
-        ...this.changeSets.toWebviewState(session.id).filter(set => set.files.some(file => APPROVE_ALL_APPLICABLE.has(file.status))),
-        ...this.draftRuns.toWebviewState(session.id).filter(run => run.status === 'pending')
-      ];
-      for (const draft of pending) {
+      // Only the live turn may veto, and a veto is a wait: the drafts it holds
+      // back stay writable and are attempted at the next boundary. `noteApproveAllStop`
+      // treats this gate as a wait too, so it never latches the draft as failed.
+      for (const draft of this.pendingApproveAllDrafts(session.id)) {
         if (this.approveAllStops.get(draft.id)?.gate !== 'prompt_generation_read_only') {
           this.noteApproveAllStop(draft.id, 'prompt_generation_read_only', trigger);
         }
@@ -6393,7 +6554,10 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       && item.sessionId === session.id && !this.approveAllAttempted.has(item.id));
     if (!run) return 'none';
     // The owner is running its own task; its command waits for that boundary.
-    if (this.sessionRunWorkInFlight(session.id)) {
+    // Only live facilities count: a session whose command *is* this pending draft
+    // is "awaiting the user" by definition, so consulting that flag here would
+    // defer the dispatch to itself and never run the command.
+    if (this.sessionFacilitiesInUse(session.id)) {
       this.noteApproveAllDraftOnce(run.id, 'deferred_to_boundary', trigger, 'owner_session_run_in_flight');
       return 'deferred';
     }
@@ -6921,6 +7085,10 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     }
     const blocked: ApproveAllViewModel['blocked'] = [];
     const scheduled = this.approveAllInFlight || Boolean(this.approveAllTimer) || Boolean(this.approveAllRerun);
+    // `scheduled` is the project-wide truth the card reads. It must be exactly the
+    // facts that will produce another attempt: a pass, a timer or a queued pass.
+    // Nothing else is inferred here — a "waiting" draft with none of the three is
+    // the dead end the manual entry exists for.
     // A pending draft is only "waiting" while something can still act on it: a
     // live run owns the slot and its own boundary is the next attempt.
     const waitingForBoundary = scheduled || this.isStartingRun || this.isBusy;
@@ -6934,15 +7102,21 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       const stop = this.approveAllStops.get(set.id);
       const entry = latestGateById.get(set.id);
       const recorded = stop?.gate ?? entry?.gate;
+      // A stalled draft is not waiting for anything: the host already consumed
+      // its attempts. Keeping such a draft inside the "live wait" exemption is
+      // what hid the manual entry — the card kept promising a boundary that would
+      // never come, for a draft no pass would try again.
+      const stalled = stop?.reason === 'stalled_without_attempt' || stop?.reason === 'wait_exhausted';
       // A deferral is only a "stop" once nothing is scheduled any more: while a
       // run or a pass is live the host is expected to act, and advertising a
       // manual fallback then would be noise (and a guaranteed busy refusal).
       const recordedGate = recorded && recorded !== 'applied' && recorded !== 'none_pending'
         && recorded !== 'not_applicable' && recorded !== 'non_approve_all'
-        && !(APPROVE_ALL_WAIT_GATES.has(recorded) && waitingForBoundary)
+        && (stalled || !(APPROVE_ALL_WAIT_GATES.has(recorded) && waitingForBoundary))
         ? recorded
         : undefined;
-      const gate = workspaceGate ?? recordedGate ?? (waitingForBoundary ? undefined : 'deferred_to_boundary');
+      const gate = workspaceGate ?? recordedGate
+        ?? (waitingForBoundary && !stalled ? undefined : 'deferred_to_boundary');
       // Only a real stop is reported. `applied`/`none_pending` entries describe
       // the pass, not this draft. A hard gate is a workspace/session
       // precondition: it is reported with its reason but never offers a manual
@@ -6958,10 +7132,11 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         // pending truncation) or a *live* scheduled wait overrides an older,
         // weaker per-draft record, because the button must match what a click
         // would do. A wait with nothing scheduled is not a wait: it is the dead
-        // end this fallback exists for, so it keeps the button.
+        // end this fallback exists for, so it keeps the button — and so does a
+        // stalled draft, which no scheduled pass will serve again.
         manual: !APPROVE_ALL_HARD_GATES.has(gate)
-          && !(APPROVE_ALL_WAIT_GATES.has(gate) && waitingForBoundary)
-          && this.manualFallbackFor(set.id, 'changeSet', waitingForBoundary)
+          && (stalled || !(APPROVE_ALL_WAIT_GATES.has(gate) && waitingForBoundary))
+          && this.manualFallbackFor(set.id, 'changeSet', waitingForBoundary && !stalled)
       });
     }
     for (const run of pendingRuns) {
@@ -6969,6 +7144,13 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       const entry = latestGateById.get(run.id);
       const gate = stop?.gate ?? entry?.gate;
       if (!gate || gate === 'applied' || gate === 'none_pending' || gate === 'not_applicable') continue;
+      // A live wait is not a block: while a pass or a run is still expected to
+      // act, the card must not claim the command was refused. The ChangeSet branch
+      // already applies this exemption; this one used to be missing, so a run that
+      // was simply deferred was rendered with the "waiting for manual approval"
+      // title even though a command never offers a manual entry.
+      const stalled = stop?.reason === 'stalled_without_attempt' || stop?.reason === 'wait_exhausted';
+      if (!stalled && APPROVE_ALL_WAIT_GATES.has(gate) && waitingForBoundary) continue;
       // Command execution never gets a manual fallback: its own gates are the
       // authority, and "forcing" it would bypass scope and identity checks.
       blocked.push({ id: run.id, kind: 'draftRun', label: run.spec?.reason || run.id, gate,
@@ -7547,6 +7729,12 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       }
       work = this.enterTaskWork(session, message.userTask);
       this.activeTaskScope = work;
+      // A resumed prompt-generation turn is a live prompt-only turn again: it is
+      // registered here so the veto survives the restart only while it runs, and
+      // the same run-end cleanup clears it. A resumed ordinary turn clears any
+      // stale entry instead of inheriting a veto nothing would ever end.
+      if (cp.request.turnIntent) this.promptOnlyTurns.add(session.id);
+      else this.promptOnlyTurns.delete(session.id);
       const currentModel = findModelBySelection(this.availableModels, { sourceId: cp.source.sourceId, modelId: cp.source.modelId });
       const blocker = recoveryBlocker(cp, currentModel);
       if (blocker) throw new Error(blocker);
@@ -7747,6 +7935,11 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     if (!incoming?.draftRunBatch && !promptOnlyRequested) this.draftRunBatches?.cancel();
     if (promptOnlyRequested) this.promptOnlyPreparation = taskSessionForSave.id;
     else if (this.promptOnlyPreparation === taskSessionForSave.id) this.promptOnlyPreparation = undefined;
+    // The turn state is registered here, not derived later from the history: the
+    // user receipt stays in the transcript forever, so reading it would keep the
+    // veto alive after this turn settles.
+    if (promptOnlyRequested) this.promptOnlyTurns.add(taskSessionForSave.id);
+    else this.promptOnlyTurns.delete(taskSessionForSave.id);
     const preparationController = new AbortController();
     this.currentRunAbortController = preparationController;
     const continuationSignal =  incoming?.draftRunBatch?.signal;

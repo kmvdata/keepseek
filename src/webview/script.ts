@@ -3775,7 +3775,13 @@ ${conversationsSessionListFragment.source}
       if (!entry) return '';
       var reason = String(entry.reason || '');
       var label = getApproveAllGateLabel(entry.gate);
-      return reason && reason !== label ? label + ' · ' + reason : label;
+      // Internal stop codes are not an explanation a user can act on. The two the
+      // scheduler produces have their own sentence, so the card never shows a raw
+      // identifier instead of a cause.
+      var detail = reason === 'stalled_without_attempt' ? t('approveAllGateStalled')
+        : reason === 'wait_exhausted' ? t('approveAllGateWaitExhausted')
+          : reason;
+      return detail && detail !== label ? label + ' · ' + detail : label;
     }
 
     /** True when the host recorded this draft as blocked and refused to force it. */
@@ -3785,9 +3791,13 @@ ${conversationsSessionListFragment.source}
       if (!entry || entry.manual === false) return false;
       // A live wait is not a block: while a pass or a run is still expected to
       // act, the button could only report "busy". With nothing scheduled the very
-      // same record is a dead end, and the manual apply is the only way out.
+      // same record is a dead end, and the manual apply is the only way out. A
+      // stalled draft is in that second case by definition: the host already spent
+      // its attempts, so no scheduled pass will ever retry it.
+      if (entry.reason === 'stalled_without_attempt' || entry.reason === 'wait_exhausted') return true;
       var waiting = state.approveAll && state.approveAll.scheduled === true;
-      if (entry.gate === 'deferred_to_boundary' || entry.gate === 'slot_unavailable') return !waiting;
+      if (entry.gate === 'deferred_to_boundary' || entry.gate === 'slot_unavailable'
+        || entry.gate === 'prompt_generation_read_only') return !waiting;
       return true;
     }
 
