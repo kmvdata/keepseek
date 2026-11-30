@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { getConfiguredWorkspaceToolFileLimit } from '../../shared/config';
-import { getFileReferenceAuthorizationKey, resolveFileReferenceUri } from './fileReference';
+import { resolveFileReferenceUri } from './fileReference';
+import { createExternalReadGrants, isExternalReadAuthorized, type ExternalReadGrants } from './referenceAuthorization';
 import { normalizeKeepseekLanguage, type KeepseekLanguage } from '../../shared/i18n';
 import { isInsideMarkdownFence, isStandaloneReferenceLine } from './referenceSyntax';
 import {
@@ -25,6 +26,11 @@ interface PromptDirectoryReference {
 
 export interface ExpandDirectoryReferencesOptions {
   authorizedExternalReferenceUris?: Iterable<string>;
+  /**
+   * 用户拖入/选入 input 的外部目录根（uri.toString()），只派生其子树只读。
+   * 不放宽写入、DraftRun cwd 或 DraftEdit 目标。
+   */
+  authorizedExternalReadRoots?: Iterable<string>;
   language?: KeepseekLanguage;
 }
 
@@ -38,7 +44,7 @@ export async function expandDirectoryReferencesInPrompt(
     return prompt;
   }
 
-  const authorizedExternalReferenceUris = new Set(options.authorizedExternalReferenceUris ?? []);
+  const grants = createExternalReadGrants(options.authorizedExternalReferenceUris, options.authorizedExternalReadRoots);
   let expandedPrompt = '';
   let cursor = 0;
 
@@ -47,7 +53,7 @@ export async function expandDirectoryReferencesInPrompt(
       continue;
     }
 
-    const expandedReference = await expandPromptDirectoryReference(reference, authorizedExternalReferenceUris, language);
+    const expandedReference = await expandPromptDirectoryReference(reference, grants, language);
     if (!expandedReference) {
       continue;
     }
@@ -139,10 +145,10 @@ function getDirectoryReferenceReplacementStart(
 
 async function expandPromptDirectoryReference(
   reference: PromptDirectoryReference,
-  authorizedExternalReferenceUris: ReadonlySet<string>,
+  grants: ExternalReadGrants,
   language: KeepseekLanguage
 ): Promise<string | undefined> {
-  if (!canExpandDirectoryReferenceUri(reference.uri, authorizedExternalReferenceUris)) {
+  if (!vscode.workspace.getWorkspaceFolder(reference.uri) && !(await isExternalReadAuthorized(grants, reference.uri))) {
     return undefined;
   }
 
@@ -172,13 +178,6 @@ async function expandPromptDirectoryReference(
   } catch {
     return undefined;
   }
-}
-
-function canExpandDirectoryReferenceUri(uri: vscode.Uri, authorizedExternalReferenceUris: ReadonlySet<string>): boolean {
-  if (vscode.workspace.getWorkspaceFolder(uri)) {
-    return true;
-  }
-  return authorizedExternalReferenceUris.has(getFileReferenceAuthorizationKey(uri));
 }
 
 function formatExpandedDirectoryReference(input: {
