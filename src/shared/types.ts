@@ -1690,6 +1690,8 @@ export interface AgentRequest {
   historyRewriteReason?: string;
   /** 用户显式引用（input 组件/右键/拖拽）已授权的外部文件/目录 URI（uri.toString()）。只读工具对这些路径放行，不弹确认。 */
   authorizedExternalReferenceUris?: string[];
+  /** 用户显式放入 input 的外部目录根（uri.toString()），只派生其子树只读；写路径与 DraftRun cwd 永不读取。 */
+  authorizedExternalReadRoots?: string[];
   language: KeepseekLanguage;
   sessionId?: string;
   assistantMessageId?: string;

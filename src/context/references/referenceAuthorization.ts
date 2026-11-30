@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
@@ -107,4 +108,81 @@ async function canonicalPathOf(value: string): Promise<string | undefined> {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * 外部读取别名：`ext-` 加根 URI 的 sha256 前 12 位十六进制。
+ *
+ * 别名会被持久化进会话并重放给之后的每一条请求，所以它必须是纯函数、不含
+ * 主机路径、跨会话稳定。渲染侧（引用指针）与解析侧（读取工具）都从同一份
+ * 根集合派生，因此两边得到同一个别名。
+ */
+export function getExternalReadAlias(uri: vscode.Uri | string): string {
+  const value = typeof uri === 'string' ? uri : uri.toString();
+  return `ext-${createHash('sha256').update(value).digest('hex').slice(0, 12)}`;
+}
+
+export interface ExternalReadAliasTarget {
+  alias: string;
+  /** 别名之后的相对路径分段；空数组表示别名本身。 */
+  segments: string[];
+}
+
+/**
+ * 解析 `ext-<12hex>` 或 `ext-<12hex>/相对/路径`。
+ *
+ * 只接受纯小写十六进制别名；`.`、`..` 与空字节一律拒绝，且解析结果之后仍要
+ * 经过 `isExternalReadAuthorized`——别名本身从来不构成授权。
+ */
+export function parseExternalReadAlias(value: string): ExternalReadAliasTarget | undefined {
+  const match = /^(ext-[0-9a-f]{12})(?:\/(.*))?$/u.exec(value.trim());
+  if (!match) {
+    return undefined;
+  }
+  const segments = (match[2] ?? '').split('/').filter((segment) => Boolean(segment));
+  if (segments.some((segment) => segment === '.' || segment === '..' || segment.includes('\0'))) {
+    return undefined;
+  }
+  return { alias: match[1], segments };
+}
+
+/**
+ * 外部目标的别名路径标签：`ext-<alias>` 或 `ext-<alias>/相对/路径`。
+ *
+ * 这是展示与解析用的标签，不是授权判定；允许与拒绝始终由
+ * `isExternalReadAuthorized` 回答。最深命中根胜出，使一个文件在多个
+ * 授权根下都有稳定标签；精确授权的文件以自身为根。
+ */
+export function getExternalReadAliasPath(uri: vscode.Uri, roots?: Iterable<string>): string | undefined {
+  if (uri.scheme !== 'file') {
+    return undefined;
+  }
+  const root = findExternalReadRoot(uri, roots);
+  if (root) {
+    const relative = path.relative(root.fsPath, uri.fsPath).split(path.sep).join('/');
+    const alias = getExternalReadAlias(root);
+    return relative ? `${alias}/${relative}` : alias;
+  }
+  return getExternalReadAlias(uri);
+}
+
+function findExternalReadRoot(uri: vscode.Uri, roots?: Iterable<string>): vscode.Uri | undefined {
+  let best: vscode.Uri | undefined;
+  let bestLength = -1;
+  for (const value of roots ?? []) {
+    let root: vscode.Uri;
+    try {
+      root = vscode.Uri.parse(value);
+    } catch {
+      continue;
+    }
+    if (root.scheme !== 'file' || !isPathInside(root.fsPath, uri.fsPath)) {
+      continue;
+    }
+    if (root.fsPath.length > bestLength) {
+      best = root;
+      bestLength = root.fsPath.length;
+    }
+  }
+  return best;
 }

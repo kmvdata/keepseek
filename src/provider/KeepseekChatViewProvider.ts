@@ -8308,7 +8308,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       const referenceInlineBudget = resolveReferenceInlineBudget({ model });
       const expandedPrompt = await expandPromptReferencesInPrompt(trimmedPrompt, {
         authorizedExternalReferenceUris,
-        referenceInlineBudgetChars: referenceInlineBudget.chars,
+        referenceInlineLimits: { perMessageChars: referenceInlineBudget.chars },
         skillManifests: this.skillStore.getManifests(),
         expandSkillContents: false,
         language: this.language

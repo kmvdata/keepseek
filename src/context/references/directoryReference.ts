@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { getConfiguredWorkspaceToolFileLimit } from '../../shared/config';
 import { resolveFileReferenceUri } from './fileReference';
-import { createExternalReadGrants, isExternalReadAuthorized, type ExternalReadGrants } from './referenceAuthorization';
+import { createExternalReadGrants, getExternalReadAliasPath, isExternalReadAuthorized, type ExternalReadGrants } from './referenceAuthorization';
 import { normalizeKeepseekLanguage, type KeepseekLanguage } from '../../shared/i18n';
 import { isInsideMarkdownFence, isStandaloneReferenceLine } from './referenceSyntax';
 import {
@@ -148,8 +148,11 @@ async function expandPromptDirectoryReference(
   grants: ExternalReadGrants,
   language: KeepseekLanguage
 ): Promise<string | undefined> {
-  if (!vscode.workspace.getWorkspaceFolder(reference.uri) && !(await isExternalReadAuthorized(grants, reference.uri))) {
-    return undefined;
+  const insideWorkspace = Boolean(vscode.workspace.getWorkspaceFolder(reference.uri));
+  if (!insideWorkspace && !(await isExternalReadAuthorized(grants, reference.uri))) {
+    // 未授权的外部目录同样产出指针：模型必须看到“这条引用没有被接受”，
+    // 但指针只说明需要用户重新引用，不承诺内容可读（R1）。
+    return formatUnauthorizedDirectoryPointer(reference, grants, language);
   }
 
   try {
@@ -165,7 +168,17 @@ async function expandPromptDirectoryReference(
       maxEntries: limit,
       includeWorkspaceFolder
     });
-    const pathLabel = getWorkspaceResourcePath(reference.uri, includeWorkspaceFolder);
+    // 外部目录一律用 ext- 别名标签：绝对路径会随会话持久化并重放给之后
+    // 每一条请求，把宿主目录结构写进模型读到的文本。
+    const externalAliasPath = vscode.workspace.getWorkspaceFolder(reference.uri)
+      ? undefined
+      : getExternalReadAliasPath(reference.uri, grants.roots);
+    const pathLabel = externalAliasPath ?? getWorkspaceResourcePath(reference.uri, includeWorkspaceFolder);
+    const browseExample = externalAliasPath
+      ? language === 'en'
+        ? `Browse it with keepseek_list_workspace_directory({ path: "${externalAliasPath}", recursive: false })`
+        : `浏览示例：keepseek_list_workspace_directory({ path: "${externalAliasPath}", recursive: false })`
+      : undefined;
 
     return formatExpandedDirectoryReference({
       heading: reference.target,
@@ -173,7 +186,8 @@ async function expandPromptDirectoryReference(
       entries: listing.entries,
       truncated: listing.truncated,
       limit,
-      language
+      language,
+      browseExample
     });
   } catch {
     return undefined;
@@ -187,6 +201,8 @@ function formatExpandedDirectoryReference(input: {
   truncated: boolean;
   limit: number;
   language: KeepseekLanguage;
+  /** 外部目录的别名浏览示例；工作区内目录为 undefined。 */
+  browseExample?: string;
 }): string {
   const title = input.language === 'en'
     ? `Directory reference: <${input.heading}>`
@@ -211,7 +227,8 @@ function formatExpandedDirectoryReference(input: {
       ]
     : [];
 
-  return [title, guidance, pathLine, entriesTitle, ...entries, ...truncated].join('\n');
+  const browse = input.browseExample ? [input.browseExample] : [];
+  return [title, guidance, pathLine, entriesTitle, ...entries, ...browse, ...truncated].join('\n');
 }
 
 function formatDirectoryEntryLine(entry: WorkspaceDirectoryEntry): string {
@@ -219,6 +236,25 @@ function formatDirectoryEntryLine(entry: WorkspaceDirectoryEntry): string {
     return `- ${entry.path}/`;
   }
   return `- ${entry.path}${entry.size ? ` (${entry.size})` : ''}`;
+}
+
+function formatUnauthorizedDirectoryPointer(
+  reference: PromptDirectoryReference,
+  grants: ExternalReadGrants,
+  language: KeepseekLanguage
+): string {
+  const directoryName = getWorkspaceDirectoryName(reference.uri);
+  const aliasPath = getExternalReadAliasPath(reference.uri, grants.roots);
+  const location = aliasPath ? ` — ${aliasPath}` : '';
+  const reason = language === 'en'
+    ? 'this external directory has no read authorization; reference it again in the input first'
+    : '该外部目录没有读取授权，需要重新引用后才能读取';
+  const tail = language === 'en'
+    ? 'Ask the user to reference this directory again before browsing it.'
+    : '请让用户重新引用该目录后再浏览。';
+  return language === 'en'
+    ? `[reference not inlined] directory ${directoryName}${location} (reason: ${reason}). ${tail}`
+    : `[引用未内联] 目录 ${directoryName}${location}（原因：${reason}）。${tail}`;
 }
 
 function getDirectoryReferenceLabel(language: KeepseekLanguage): string {

@@ -34,6 +34,8 @@ export interface AgentRequestCoordinatorInput {
   historyRewriteReason?: string;
   /** 用户显式引用（input 组件/右键/拖拽）已授权的外部文件/目录 URI（uri.toString()）。只读工具对这些路径放行，不弹确认。 */
   authorizedExternalReferenceUris?: AgentRequest['authorizedExternalReferenceUris'];
+  /** 用户拖入/选入 input 的外部目录根（uri.toString()），只派生其子树只读（R2）。 */
+  authorizedExternalReadRoots?: AgentRequest['authorizedExternalReadRoots'];
   language: KeepseekLanguage;
   sessionId?: string;
   assistantMessageId?: string;
@@ -94,6 +96,9 @@ export class AgentRequestCoordinator {
       historyRewriteReason: input.historyRewriteReason,
       authorizedExternalReferenceUris: input.authorizedExternalReferenceUris
         ? [...input.authorizedExternalReferenceUris]
+        : undefined,
+      authorizedExternalReadRoots: input.authorizedExternalReadRoots
+        ? [...input.authorizedExternalReadRoots]
         : undefined,
       language: input.language,
       sessionId: input.sessionId,

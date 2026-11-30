@@ -608,6 +608,9 @@ export class AgentLoop {
     preparedBudget?: LogicalRunBudget
   ): Promise<AgentResponse> {
     this.workspaceTools.setAuthorizedExternalReferenceUris(request.authorizedExternalReferenceUris);
+    // 目录根随授权一起注入：解析 ext- 别名与派生子树只读都依赖它。未注入时
+    // 读取行为与只有精确文件集合时完全一致。
+    this.workspaceTools.setAuthorizedExternalReadRoots?.(request.authorizedExternalReadRoots);
     const checkpoint = request.checkpoint!;
     const restored = checkpoint.state;
     let saveStep: (() => Promise<void>) | undefined;

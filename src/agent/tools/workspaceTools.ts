@@ -16,6 +16,13 @@ import {
   SKIPPED_WORKSPACE_DIRECTORY_NAMES,
   WORKSPACE_DIRECTORY_GLOB_EXCLUDE
 } from '../../workspace/workspaceDirectory';
+import {
+  createExternalReadGrants,
+  getExternalReadAlias,
+  isExternalReadAuthorized,
+  parseExternalReadAlias,
+  type ExternalReadGrants
+} from '../../context/references/referenceAuthorization';
 import { READ_WORKSPACE_FILE_RANGE_TOOL_NAME } from '../protocol';
 import { stableWorkspaceRootId } from '../subagents/pathScope';
 
@@ -179,6 +186,12 @@ export interface WorkspaceToolAdapter {
   getLabel(uri: vscode.Uri): string;
   /** 设置本轮 Agent run 中用户显式引用、已授权的外部文件/目录 URI 集合（uri.toString()）。 */
   setAuthorizedExternalReferenceUris(uris?: Iterable<string>): void;
+  /**
+   * 设置本轮 Agent run 中用户显式引用、已授权的外部目录根（uri.toString()）。
+   * 只派生其子树只读（R2）；不参与写入、DraftRun cwd 或 DraftEdit 目标判定（R3）。
+   * 未注入时读取行为与只有精确文件集合时完全一致。
+   */
+  setAuthorizedExternalReadRoots?(roots?: Iterable<string>): void;
   inspectExternalRead?(rawPath: string): Promise<ExternalReadScope | undefined>;
   grantUserExternalReadOnce?(uri: string): void;
   revokeUserExternalReadOnce?(): void;
@@ -192,6 +205,7 @@ export class WorkspaceToolService implements WorkspaceToolAdapter {
   public revokeUserExternalReadOnce(): void { this.userReadOnce = undefined; }
 
   private readonly authorizedExternalReferenceUris = new Set<string>();
+  private readonly authorizedExternalReadRoots = new Set<string>();
 
   public setAuthorizedExternalReferenceUris(uris?: Iterable<string>): void {
     this.userReadOnce = undefined;
@@ -205,6 +219,21 @@ export class WorkspaceToolService implements WorkspaceToolAdapter {
     }
   }
 
+  public setAuthorizedExternalReadRoots(roots?: Iterable<string>): void {
+    this.authorizedExternalReadRoots.clear();
+    if (roots) {
+      for (const root of roots) {
+        if (root) {
+          this.authorizedExternalReadRoots.add(root);
+        }
+      }
+    }
+  }
+
+  private getExternalReadGrants(): ExternalReadGrants {
+    return createExternalReadGrants(this.authorizedExternalReferenceUris, this.authorizedExternalReadRoots);
+  }
+
   public async inspectExternalRead(rawPath: string): Promise<ExternalReadScope | undefined> {
     const folders = vscode.workspace.workspaceFolders ?? [];
     if (!folders.length) return undefined;
@@ -214,7 +243,10 @@ export class WorkspaceToolService implements WorkspaceToolAdapter {
       if (inside) return undefined;
       throw new Error('External read requires a local extension-host file. / 外部读取需要扩展宿主上的本地文件。');
     }
-    const authorized = this.authorizedExternalReferenceUris.has(uri.toString()) || this.userReadOnce === uri.toString();
+    const grants = this.getExternalReadGrants();
+    // R2：判定在 canonical 路径上完成，目录授权等于其子树。userReadOnce 仍是
+    // 一次性的显式用户授权，先短路，不参与目录派生。
+    const authorized = this.userReadOnce === uri.toString() || await isExternalReadAuthorized(grants, uri);
     if (!inside) assertOperationPath(uri.fsPath);
     // Avoid even statting an unauthorized external reference.
     if (!inside && !authorized) return { uri: uri.toString(), canonicalUri: uri.toString(), authorized: false, fingerprint: '' };
@@ -227,7 +259,10 @@ export class WorkspaceToolService implements WorkspaceToolAdapter {
     const canonicalUri = vscode.Uri.file(canonical).toString();
     // A workspace symlink does not inherit reference permission from the
     // workspace. An external symlink also needs authorization of its target.
-    const targetAuthorized = canonicalUri === uri.toString() || this.authorizedExternalReferenceUris.has(canonicalUri);
+    // 双保险：解析出的 canonical 目标必须同样通过 R2 派生判定，否则符号链接
+    // 就能把授权根的子树范围扩到根之外。
+    const targetAuthorized = canonicalUri === uri.toString()
+      || await isExternalReadAuthorized(grants, vscode.Uri.parse(canonicalUri));
     if (!authorized || !targetAuthorized) return { uri: uri.toString(), canonicalUri, authorized: false, fingerprint: '' };
     const info = await stat(canonical);
     if (!info.isFile()) throw new Error('External read target must be a regular file. / 外部读取目标必须是普通文件。');
@@ -320,7 +355,7 @@ export class WorkspaceToolService implements WorkspaceToolAdapter {
   }
 
   public async listWorkspaceDirectory(rawPath: string, recursive: boolean, maxFiles: number | undefined, language: KeepseekLanguage): Promise<string> {
-    const uri = this.resolveWorkspacePathUri(rawPath);
+    const uri = await this.resolveWorkspacePathUri(rawPath);
     const stat = await vscode.workspace.fs.stat(uri);
     if (stat.type !== vscode.FileType.Directory) {
       return JSON.stringify({
@@ -442,7 +477,7 @@ export class WorkspaceToolService implements WorkspaceToolAdapter {
 
   public async readWorkspaceFile(rawPath: string, language: KeepseekLanguage, expectedScope?: string): Promise<string> {
     await this.assertReadScope(rawPath, expectedScope);
-    const uri = this.resolveWorkspacePathUri(rawPath);
+    const uri = await this.resolveWorkspacePathUri(rawPath);
 
     if (shouldSkipTextUri(uri)) {
       return JSON.stringify({
@@ -521,7 +556,7 @@ export class WorkspaceToolService implements WorkspaceToolAdapter {
   public async readWorkspaceFileRange(input: WorkspaceFileRangeInput, language: KeepseekLanguage, expectedScope?: string): Promise<string> {
     try {
       await this.assertReadScope(input.path, expectedScope);
-      const uri = this.resolveWorkspacePathUri(input.path);
+      const uri = await this.resolveWorkspacePathUri(input.path);
       const range = normalizeWorkspaceReadRange(input.startLine, input.endLine, input.maxBytes);
       const data = await this.readWorkspaceFileRangeData(
         uri,
@@ -545,8 +580,15 @@ export class WorkspaceToolService implements WorkspaceToolAdapter {
     }
   }
 
+  /**
+   * 写路径解析（DraftEdit 目标、git 路径）。
+   *
+   * R3：写路径永远不读外部读取授权集合。这里刻意不解析 ext- 别名、也不看
+   * files/roots，只承认工作区内部路径；外部目标仍由 editTargets 与
+   * protectedTargets 拒绝，“外部不可写”的结论不变。
+   */
   public resolveTargetUri(targetPath: string): vscode.Uri {
-    return this.resolveWorkspacePathUri(targetPath);
+    return this.resolveWorkspaceOnlyUri(targetPath);
   }
 
   public getLabel(uri: vscode.Uri): string {
@@ -789,7 +831,7 @@ export class WorkspaceToolService implements WorkspaceToolAdapter {
       throw new Error('Search path and include cannot be used together. Choose one search scope.');
     }
     if (rawPath?.trim()) {
-      const uri = this.resolveWorkspacePathUri(rawPath);
+      const uri = await this.resolveWorkspacePathUri(rawPath);
       const stat = await vscode.workspace.fs.stat(uri);
       if (stat.type !== vscode.FileType.File && stat.type !== vscode.FileType.Directory) {
         throw new Error('Search path must be a workspace file or directory.');
@@ -826,22 +868,95 @@ export class WorkspaceToolService implements WorkspaceToolAdapter {
     return this.isUriInsideUri(uri, filterUri);
   }
 
-  private resolveWorkspacePathUri(rawPath: string): vscode.Uri {
+  /** 写路径：只允许工作区内目标，不看任何外部读取授权。 */
+  private resolveWorkspaceOnlyUri(rawPath: string): vscode.Uri {
+    const folders = vscode.workspace.workspaceFolders ?? [];
+    if (!folders.length) {
+      throw new Error('Open a workspace before resolving project paths.');
+    }
+
+    const uri = this.resolveWorkspaceFileUriCandidate(rawPath, folders, false);
+    if (!this.isUriInsideWorkspace(uri)) {
+      throw new Error('The requested path must be inside the currently open workspace.');
+    }
+    return uri;
+  }
+
+  private async resolveWorkspacePathUri(rawPath: string): Promise<vscode.Uri> {
     const folders = vscode.workspace.workspaceFolders ?? [];
     if (!folders.length) {
       throw new Error('Open a workspace before reading project files.');
     }
 
     const uri = this.resolveWorkspaceFileUriCandidate(rawPath, folders);
-    if (!this.isUriInsideWorkspace(uri) && !this.authorizedExternalReferenceUris.has(uri.toString()) && this.userReadOnce !== uri.toString()) {
+    if (this.isUriInsideWorkspace(uri) || this.userReadOnce === uri.toString()) {
+      return uri;
+    }
+    // 外部目标只能由用户显式引用派生（R1/R2）：精确文件与目录子树都由这
+    // 一个判定回答，不再按字面前缀放行。
+    if (!await isExternalReadAuthorized(this.getExternalReadGrants(), uri)) {
       throw new Error(
-        'The requested file must be inside the currently open workspace or an explicitly referenced external file.'
+        'The requested file must be inside the currently open workspace, or an external path the user referenced in the input.'
       );
     }
     return uri;
   }
 
-  private resolveWorkspaceFileUriCandidate(rawPath: string, folders: readonly vscode.WorkspaceFolder[]): vscode.Uri {
+  /**
+   * 把 `ext-<alias>/相对路径` 解析成根 URI 加相对路径。
+   *
+   * 解析本身不是授权：调用方仍必须让结果通过 `isExternalReadAuthorized`。
+   * 根集合与文件集合都为空时直接返回 undefined，未注入 roots 的调用方行为不变。
+   */
+  private resolveExternalReadAliasUri(rawPath: string): vscode.Uri | undefined {
+    if (!this.authorizedExternalReadRoots.size && !this.authorizedExternalReferenceUris.size) {
+      return undefined;
+    }
+    const parsed = parseExternalReadAlias(rawPath);
+    if (!parsed) {
+      return undefined;
+    }
+
+    const base = this.findExternalReadUriByAlias(parsed.alias, this.authorizedExternalReadRoots)
+      ?? this.findExternalReadUriByAlias(parsed.alias, this.authorizedExternalReferenceUris);
+    if (!base) {
+      throw new Error(`Unknown external reference alias "${parsed.alias}". Re-reference the external path in the input so the alias can be resolved.`);
+    }
+    if (!parsed.segments.length) {
+      return base;
+    }
+    if (base.scheme !== 'file') {
+      return undefined;
+    }
+    return vscode.Uri.joinPath(base, ...parsed.segments);
+  }
+
+  private findExternalReadUriByAlias(alias: string, values: Iterable<string>): vscode.Uri | undefined {
+    for (const value of values) {
+      try {
+        const uri = vscode.Uri.parse(value);
+        if (getExternalReadAlias(uri) === alias) {
+          return uri;
+        }
+      } catch {
+        // An unparsable grant can never match an alias; skip it.
+      }
+    }
+    return undefined;
+  }
+
+  private resolveWorkspaceFileUriCandidate(
+    rawPath: string,
+    folders: readonly vscode.WorkspaceFolder[],
+    allowExternalAlias = true
+  ): vscode.Uri {
+    if (allowExternalAlias) {
+      const aliased = this.resolveExternalReadAliasUri(rawPath);
+      if (aliased) {
+        return aliased;
+      }
+    }
+
     if (/^file:/iu.test(rawPath) || /^[a-z][a-z\d+.-]*:\/\//iu.test(rawPath)) {
       return vscode.Uri.parse(rawPath);
     }

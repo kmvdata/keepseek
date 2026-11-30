@@ -6,6 +6,13 @@ import { DEFAULT_KEEPSEEK_LANGUAGE, normalizeKeepseekLanguage, type KeepseekLang
 import { getMarkdownFence, getMarkdownLanguage } from '../../shared/markdown';
 import { isReadableTextContent, shouldSkipTextUri } from '../../shared/textFileGuards';
 import { hasUnsafeReferenceTargetCharacters, isInsideMarkdownFence, isStandaloneReferenceLine } from './referenceSyntax';
+import {
+  createExternalReadGrants,
+  getExternalReadAlias,
+  isExternalReadAuthorized,
+  isPathInside,
+  type ExternalReadGrants
+} from './referenceAuthorization';
 
 export { isReadableTextContent };
 
@@ -26,16 +33,30 @@ export interface PromptFileReference {
 
 export interface ExpandFileReferencesOptions {
   authorizedExternalReferenceUris?: Iterable<string>;
+  /**
+   * 用户拖入/选入 input 的外部目录根（uri.toString()），只派生其子树只读。
+   * 不放宽写入、DraftRun cwd 或 DraftEdit 目标。
+   */
+  authorizedExternalReadRoots?: Iterable<string>;
   language?: KeepseekLanguage;
   /**
-   * Characters this message may spend inlining file-reference bodies, derived
-   * from the model's declared window by `resolveReferenceInlineBudget`. The
-   * decision is a budget decision only: no Skill identity, round type,
-   * calibration value or observed runtime state may take part in it. Omitted
-   * means unbounded, which keeps callers that were not migrated on their
-   * previous inline behavior.
+   * 逐条引用与整条消息的内联阈值（字符）。全部由模型声明窗口派生，见
+   * `resolveReferenceInlineLimits`。决策只是预算决策：任何 Skill 身份、轮次类型、
+   * 校准值或历史观测都不得参与。未提供时退回迁移前的旧行为。
    */
-  referenceInlineBudgetChars?: number;
+  referenceInlineLimits?: FileReferenceInlineLimits;
+}
+
+/**
+ * 引用内联的字符阈值。三个值语义互不相同，不得互相代替：
+ * - `smallFileChars`：无行范围引用的直通阈值；
+ * - `perReferenceChars`：单条行范围引用的上限；
+ * - `perMessageChars`：一条消息内所有内联内容的总量。
+ */
+export interface FileReferenceInlineLimits {
+  smallFileChars?: number;
+  perReferenceChars?: number;
+  perMessageChars?: number;
 }
 
 interface ExpandedFileReference {
@@ -51,13 +72,13 @@ export async function expandFileReferencesInPrompt(prompt: string, options: Expa
     return prompt;
   }
 
-  const authorizedExternalReferenceUris = new Set(options.authorizedExternalReferenceUris ?? []);
-  // Read the per-file limit and the inline budget once per message: both stay
-  // constant for the whole pass, so no reference can observe a value that
-  // changed because of the order in which it was visited.
-  const maxFileBytes = getReferenceExpansionMaxBytes();
-  const totalInlineChars = normalizeReferenceInlineBudgetChars(options.referenceInlineBudgetChars);
-  let remainingInlineChars = totalInlineChars;
+  const grants = createExternalReadGrants(options.authorizedExternalReferenceUris, options.authorizedExternalReadRoots);
+  // 阈值与剩余预算都在这一趟固定：T4 要求每条引用的决策在提交时一次完成，
+  // 后面的引用不会因为访问顺序看到变化中的值。
+  const inlineLimits = normalizeFileReferenceInlineLimits(options.referenceInlineLimits);
+  // T3：字符阈值未接入时，沿用旧的字节上限作为迁移期兜底，保证行为不变。
+  const legacyMaxFileBytes = inlineLimits.smallFileChars === undefined ? getReferenceExpansionMaxBytes() : undefined;
+  let remainingInlineChars = inlineLimits.perMessageChars;
   let expandedPrompt = '';
   let cursor = 0;
 
@@ -66,11 +87,13 @@ export async function expandFileReferencesInPrompt(prompt: string, options: Expa
       continue;
     }
 
-    const expansion = await expandPromptFileReference(prompt, reference, authorizedExternalReferenceUris, {
+    const expansion = await expandPromptFileReference(prompt, reference, grants, {
       language,
-      maxFileBytes,
-      remainingInlineChars,
-      totalInlineChars
+      smallFileChars: inlineLimits.smallFileChars,
+      perReferenceChars: inlineLimits.perReferenceChars,
+      perMessageChars: inlineLimits.perMessageChars,
+      legacyMaxFileBytes,
+      remainingInlineChars
     });
     if (expansion.kind === 'skip') {
       continue;
@@ -251,33 +274,39 @@ const SKIP_REFERENCE_EXPANSION: PromptFileReferenceExpansion = { kind: 'skip' };
 
 interface ReferenceExpansionLimits {
   language: KeepseekLanguage;
-  maxFileBytes: number;
+  /** 无行范围引用的直通字符阈值（SMALL_FILE_CHARS）。 */
+  smallFileChars?: number;
+  /** 单条行范围引用的字符上限（PER_REFERENCE_CHARS）。 */
+  perReferenceChars?: number;
+  /** 本消息可内联的总字符数（PER_MESSAGE_CHARS）；未提供表示不设预算。 */
+  perMessageChars?: number;
+  /** 迁移期字节兜底；字符阈值接入后为 undefined。 */
+  legacyMaxFileBytes?: number;
   remainingInlineChars?: number;
-  totalInlineChars?: number;
 }
 
 async function expandPromptFileReference(
   prompt: string,
   reference: PromptFileReference,
-  authorizedExternalReferenceUris: ReadonlySet<string>,
+  grants: ExternalReadGrants,
   limits: ReferenceExpansionLimits
 ): Promise<PromptFileReferenceExpansion> {
-  // Unauthorized external targets are skipped instead of pointed at: the read
-  // tools enforce the same authorization, so a pointer would advertise content
-  // that every follow-up call refuses.
-  if (!canExpandReferenceUri(reference.uri, authorizedExternalReferenceUris)) {
-    return SKIP_REFERENCE_EXPANSION;
-  }
-
   const pointer = (reason: ReferencePointerReason): PromptFileReferenceExpansion => ({
     kind: 'pointer',
     text: formatReferencePointer({
       reference,
       reason,
-      totalInlineChars: limits.totalInlineChars,
+      grants,
+      limits,
       language: limits.language
     })
   });
+
+  // 第一步，授权判定。工作区内直接通过；外部未授权时产出指针而不是跳过：
+  // “这条引用没有被接受”必须让模型看到，但指针不承诺内容可读。
+  if (!await canExpandReferenceUri(reference.uri, grants)) {
+    return pointer(getUnauthorizedReferenceReason(limits.language));
+  }
 
   // A skipped extension is still a real file the agent can reach with other
   // tools, so it degrades to a pointer. Keeping the original line would leave a
@@ -294,8 +323,15 @@ async function expandPromptFileReference(
       return SKIP_REFERENCE_EXPANSION;
     }
 
-    if (reference.startLine <= 0 && stat.size > limits.maxFileBytes) {
-      return pointer(getFileSizeReason(limits.language, limits.maxFileBytes));
+    // 字节只用于无行范围引用的廉价预筛：命中即出指针，不打开文档。
+    if (reference.startLine <= 0) {
+      if (limits.smallFileChars !== undefined) {
+        if (stat.size > limits.smallFileChars * 4) {
+          return pointer(getPassthroughThresholdReason(limits.language, limits.smallFileChars));
+        }
+      } else if (limits.legacyMaxFileBytes !== undefined && stat.size > limits.legacyMaxFileBytes) {
+        return pointer(getFileSizeReason(limits.language, limits.legacyMaxFileBytes));
+      }
     }
 
     const document = await vscode.workspace.openTextDocument(reference.uri);
@@ -303,16 +339,23 @@ async function expandPromptFileReference(
     if (!isReadableTextContent(content)) {
       return pointer(getUnreadableContentReason(limits.language));
     }
-    if (getTextByteLength(content) > limits.maxFileBytes) {
-      return pointer(getFileSizeReason(limits.language, limits.maxFileBytes));
+    if (limits.legacyMaxFileBytes !== undefined && getTextByteLength(content) > limits.legacyMaxFileBytes) {
+      return pointer(getFileSizeReason(limits.language, limits.legacyMaxFileBytes));
     }
 
     // One reference is either inlined in full or described by a pointer. A
     // truncated inline block would ship partial content with no marker saying
     // so, which is worse for the agent than an honest pointer.
     const inlineChars = content.length;
+    if (reference.startLine > 0) {
+      if (limits.perReferenceChars !== undefined && inlineChars > limits.perReferenceChars) {
+        return pointer(getPerReferenceThresholdReason(limits.language, limits.perReferenceChars));
+      }
+    } else if (limits.smallFileChars !== undefined && inlineChars > limits.smallFileChars) {
+      return pointer(getPassthroughThresholdReason(limits.language, limits.smallFileChars));
+    }
     if (limits.remainingInlineChars !== undefined && inlineChars > limits.remainingInlineChars) {
-      return pointer(getInlineBudgetReason(limits.language, limits.remainingInlineChars, limits.totalInlineChars));
+      return pointer(getInlineBudgetReason(limits.language, limits.remainingInlineChars, limits.perMessageChars));
     }
 
     return {
@@ -331,11 +374,15 @@ async function expandPromptFileReference(
   }
 }
 
-function canExpandReferenceUri(uri: vscode.Uri, authorizedExternalReferenceUris: ReadonlySet<string>): boolean {
+/**
+ * 只回答“这条引用能不能读”。workspace 归属短路留在调用方：把 workspace
+ * 判断混进授权函数，会让它在写路径上被误用时变成放行。
+ */
+async function canExpandReferenceUri(uri: vscode.Uri, grants: ExternalReadGrants): Promise<boolean> {
   if (vscode.workspace.getWorkspaceFolder(uri)) {
     return true;
   }
-  return authorizedExternalReferenceUris.has(getFileReferenceAuthorizationKey(uri));
+  return isExternalReadAuthorized(grants, uri);
 }
 
 export function getReferenceDocumentText(document: vscode.TextDocument, rawStartLine: number, rawEndLine: number, rawStartColumn: number, rawEndColumn: number): string {
@@ -380,7 +427,8 @@ interface ReferencePointerReason {
 function formatReferencePointer(input: {
   reference: PromptFileReference;
   reason: ReferencePointerReason;
-  totalInlineChars?: number;
+  grants: ExternalReadGrants;
+  limits: ReferenceExpansionLimits;
   language: KeepseekLanguage;
 }): string {
   const fileName = getUriFileName(input.reference.uri);
@@ -388,23 +436,24 @@ function formatReferencePointer(input: {
     ? formatReferenceLabel(input.reference, input.language)
     : '';
   const heading = lineLabel ? `${fileName} (${lineLabel})` : fileName;
-  // Only a workspace-relative path may be printed. A pointer is persisted in
-  // the session and replayed to every later request, so an absolute path, a
-  // file: URI, a host user name or any other session identifier would leak host
-  // state into text the model reads and the user keeps.
-  const relativePath = getWorkspaceRelativeReferencePath(input.reference.uri);
-  const location = relativePath ? ` — ./${relativePath}` : '';
-  // Every pointer states the budget in force, but a budget reason already names
-  // it; repeating the same number twice would only add noise.
-  const budgetClause = input.totalInlineChars === undefined || input.reason.statesBudget
-    ? ''
-    : input.language === 'en'
-      ? `; inline budget for this message: ${formatInlineCount(input.totalInlineChars)} characters`
-      : `；本轮内联预算 ${formatInlineCount(input.totalInlineChars)} 字符`;
-  const reason = `${input.reason.text}${budgetClause}`;
+  // 只允许打印工作区相对路径或 ext- 别名路径。指针会被持久化进会话并重放给
+  // 之后每一条请求，绝对路径、file: URI、主机用户名或会话标识都会把宿主状态
+  // 泄露进模型读到的文本，并留在用户会话里。
+  const location = getReferenceLocationLabel(input.reference.uri, input.grants);
+  const locationClause = location ? ` — ${location}` : '';
+  // 每条指针都写清本次生效的阈值；预算原因已经自己写了数字，不重复。
+  const thresholdClause = input.reason.statesBudget ? '' : formatThresholdClause(input.limits, input.language);
+  const reason = `${input.reason.text}${thresholdClause}`;
+  // 直接可复制的调用示例：指针存在的意义就是让模型能立刻执行读取。
+  const readExample = location
+    ? `keepseek_read_workspace_file_range({ path: "${location}", startLine: 1, endLine: 200 })`
+    : 'keepseek_read_workspace_file';
+  const browseExample = location
+    ? `keepseek_list_workspace_directory({ path: "${location}", recursive: false, maxFiles: 100 })`
+    : 'keepseek_list_workspace_directory';
   return input.language === 'en'
-    ? `[reference not inlined] ${heading}${location} (reason: ${reason}). Call keepseek_read_workspace_file_range (preferred) or keepseek_search_workspace to read it.`
-    : `[引用未内联] ${heading}${location}（原因：${reason}）。需要内容时调用 keepseek_read_workspace_file_range（优先）或 keepseek_search_workspace 读取。`;
+    ? `[reference not inlined] ${heading}${locationClause} (reason: ${reason}). Read it with ${readExample}; browse a directory with ${browseExample}.`
+    : `[引用未内联] ${heading}${locationClause}（原因：${reason}）。读取示例 ${readExample}；浏览目录示例 ${browseExample}。`;
 }
 
 function formatReferenceLabel(reference: PromptFileReference, language: KeepseekLanguage): string {
@@ -426,6 +475,119 @@ function getWorkspaceRelativeReferencePath(uri: vscode.Uri): string | undefined 
     return undefined;
   }
   return relativePath.split(path.sep).join('/');
+}
+
+/**
+ * 指针里的可执行位置标签：工作区内用相对路径，外部用 `ext-<alias>/相对路径`。
+ */
+function getReferenceLocationLabel(uri: vscode.Uri, grants: ExternalReadGrants): string | undefined {
+  return getWorkspaceRelativeReferencePath(uri) ?? getExternalReferenceAliasPath(uri, grants);
+}
+
+/**
+ * 外部目标的可执行路径标签。这只是展示与解析用的标签，不是授权判定：允许与
+ * 拒绝始终由 isExternalReadAuthorized 回答。
+ */
+function getExternalReferenceAliasPath(uri: vscode.Uri, grants: ExternalReadGrants): string | undefined {
+  if (uri.scheme !== 'file') {
+    return undefined;
+  }
+  const root = findExternalReferenceRoot(uri, grants.roots);
+  if (root) {
+    const relative = path.relative(root.fsPath, uri.fsPath).split(path.sep).join('/');
+    const alias = getExternalReadAlias(root);
+    return relative ? `${alias}/${relative}` : alias;
+  }
+  // 精确授权的文件以自身为根：单独一个别名就能定位到它。
+  return getExternalReadAlias(uri);
+}
+
+function findExternalReferenceRoot(uri: vscode.Uri, roots: ReadonlySet<string>): vscode.Uri | undefined {
+  let best: vscode.Uri | undefined;
+  let bestLength = -1;
+  for (const value of roots) {
+    let root: vscode.Uri;
+    try {
+      root = vscode.Uri.parse(value);
+    } catch {
+      continue;
+    }
+    if (root.scheme !== 'file' || !isPathInside(root.fsPath, uri.fsPath)) {
+      continue;
+    }
+    if (root.fsPath.length > bestLength) {
+      best = root;
+      bestLength = root.fsPath.length;
+    }
+  }
+  return best;
+}
+
+function formatThresholdClause(limits: ReferenceExpansionLimits, language: KeepseekLanguage): string {
+  const parts: string[] = [];
+  if (limits.perReferenceChars !== undefined) {
+    parts.push(language === 'en'
+      ? `per reference ${formatInlineCount(limits.perReferenceChars)}`
+      : `单引用 ${formatInlineCount(limits.perReferenceChars)}`);
+  }
+  if (limits.perMessageChars !== undefined) {
+    parts.push(language === 'en'
+      ? `per message ${formatInlineCount(limits.perMessageChars)}`
+      : `单消息 ${formatInlineCount(limits.perMessageChars)}`);
+  }
+  if (limits.smallFileChars !== undefined) {
+    parts.push(language === 'en'
+      ? `full-file passthrough ${formatInlineCount(limits.smallFileChars)}`
+      : `无行范围直通 ${formatInlineCount(limits.smallFileChars)}`);
+  }
+  if (!parts.length) {
+    return '';
+  }
+  return language === 'en'
+    ? `; thresholds in force: ${parts.join(', ')} characters`
+    : `；本次阈值：${parts.join('、')} 字符`;
+}
+
+function getUnauthorizedReferenceReason(language: KeepseekLanguage): ReferencePointerReason {
+  return {
+    text: language === 'en'
+      ? 'this external path has no read authorization; reference it again in the input first'
+      : '该外部路径没有读取授权，需要重新引用后才能读取',
+    statesBudget: false
+  };
+}
+
+function getPassthroughThresholdReason(language: KeepseekLanguage, limitChars: number): ReferencePointerReason {
+  return {
+    text: language === 'en'
+      ? `no line range and the file exceeds the full-file passthrough threshold of ${formatInlineCount(limitChars)} characters`
+      : `未指定行范围且文件超过直通阈值 ${formatInlineCount(limitChars)} 字符`,
+    statesBudget: false
+  };
+}
+
+function getPerReferenceThresholdReason(language: KeepseekLanguage, limitChars: number): ReferencePointerReason {
+  return {
+    text: language === 'en'
+      ? `the referenced range exceeds the per-reference threshold of ${formatInlineCount(limitChars)} characters`
+      : `引用范围超过单引用阈值 ${formatInlineCount(limitChars)} 字符`,
+    statesBudget: false
+  };
+}
+
+function normalizeFileReferenceInlineLimits(limits: FileReferenceInlineLimits | undefined): FileReferenceInlineLimits {
+  return {
+    smallFileChars: normalizeLimitValue(limits?.smallFileChars),
+    perReferenceChars: normalizeLimitValue(limits?.perReferenceChars),
+    perMessageChars: normalizeLimitValue(limits?.perMessageChars)
+  };
+}
+
+function normalizeLimitValue(value: number | undefined): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return undefined;
+  }
+  return Math.max(0, Math.floor(value));
 }
 
 function getUnsupportedTypeReason(language: KeepseekLanguage): ReferencePointerReason {
@@ -496,13 +658,6 @@ function isLineBreak(value: string): boolean {
 
 function getTextByteLength(content: string): number {
   return new TextEncoder().encode(content).byteLength;
-}
-
-function normalizeReferenceInlineBudgetChars(value: number | undefined): number | undefined {
-  if (typeof value !== 'number' || !Number.isFinite(value)) {
-    return undefined;
-  }
-  return Math.max(0, Math.floor(value));
 }
 
 function getReferenceExpansionMaxBytes(): number {
