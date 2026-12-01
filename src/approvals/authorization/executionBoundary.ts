@@ -82,6 +82,8 @@ export function checkDraftRunApprovalIdentity(draftRun: DraftRun, expectedSpecHa
 export function checkDraftRunApprovalBoundary(draftRun: DraftRun, authorizedExternalReferenceUris: ReadonlySet<string>, expectedSpecHash?: string): void {
   checkDraftRunApprovalIdentity(draftRun, expectedSpecHash);
   const cwdUri = vscode.Uri.parse(draftRun.spec.cwdUri);
+  // 刻意只用精确 URI 匹配，不派生 authorizedExternalReadRoots：目录读取授权绝不
+  // 能推出“外部目录可作为 cwd”，否则 approve-all 就能在外部目录执行命令。
   if (draftRun.spec.externalCwd
     && !authorizedExternalReferenceUris.has(getFileReferenceAuthorizationKey(cwdUri))) {
     throw new Error(`Authorize the exact external working directory before running this DraftRun: ${draftRun.spec.cwdLabel}`);

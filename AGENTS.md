@@ -101,6 +101,8 @@ eval/                  行为评估用例与说明（agent-behavior/）
 - 租约只能被判定为「他人持有」时拒绝；空闲租约不是拒绝理由，写入路径会自行申请。长命令与长验证靠 5 秒心跳续期（TTL 30 秒）存活；只有 TTL 过期**且**记录 pid 已死才可回收。暂停但仍存活的窗口继续持锁——抢占一次进行中的写入比卡住更危险。每次 release/reclaim 递增 `epoch`，过期的迟到操作因 `epoch` 不匹配而失效。
 - 草稿不持锁意味着 base 必然可能过期：Apply 冲突是正常结果，不是异常。`WriteConflictError` 必须带稳定 code（`draft_base_mismatch`/`draft_target_exists`/`draft_target_missing`），只有它可触发一次有界重生成。每个任务每个文件最多重生一次，第二次冲突即置为 blocked 并停止该会话批次；不可重试的拒绝（未信任、审批撤销、保护路径）永不重生。
 - 工作区不信任、外部 URI/cwd 未精确授权、脏编辑器、hash/状态不匹配、取消信号均为硬边界。
+- 外部读取授权（R1–R3）：只有用户把路径放进 input 才产生授权——拖入、选择菜单、`@` 引用、在 composer 里手打或粘贴路径，四者等价；模型、配置项与审批模式都不得扩权。目录授权等于其子树，文件授权只等于该文件，不向上、不横向、不跨符号链接，判定必须在 canonical 路径上完成，字面前缀不算授权。扩展 `globalStorage` 下的 `dropped-file-references` 与图片暂存**永远不能成为授权根**，必须有代码级断言。授权只读：外部条目在任何审批模式下都不可写、不可作 DraftEdit 目标、不可作 DraftRun cwd，写路径永远不读取外部读取授权集合，`executionBoundary` 对外部 cwd 继续用精确 URI 匹配。
+- 内联阈值（T1–T4）：阈值只从模型声明窗口（`contextWindowTokens` + `contextWindowSource`）派生，禁止读取 `learnedEffectiveWindowTokens`、校准值、历史 context-too-long 观测或任务 token 预算配置；来源为 `guessed`/`fallback` 时取各阈值下限，但不得完全禁用内联；决策单位统一为字符（字节只用于廉价预筛与 IPC 体积上限）；每条引用的决策在提交时一次完成并随 `expandedContent` 落盘，不做跨轮重算。指针可执行必须先于默认指针策略：`ext-` 别名的工具侧解析、Provider 侧 roots 传递与持久化先落地并验证，之后才切换默认指针。
 
 ### 3.4 审批与子代理
 
@@ -124,6 +126,7 @@ eval/                  行为评估用例与说明（agent-behavior/）
 - `webview/input/composition.ts` 的 fragment 顺序是运行时契约；样式、模板、行为放各自 fragment。共享编辑器快捷键只放 `richTextShortcuts.ts`。
 - 共享文件只读：`.agents/skills`、`~/.agents/skills`、`CODEX_HOME` 配置/指令；任务作用域冻结，变更仅在受控刷新边界生效，标准策略不扩大权限。`.agents/` 未入 `.gitignore`（项目 Skill 随仓库共享），`.workbuddy-ai/` 已忽略（本地记忆不共享），稳定知识须上移为项目 Skill 或本文件条款。
 - 写入分级：受信任工作区内默认允许 DraftEdit 目标（含 `.agents/**`、`AGENTS.md`、`.env*`），`approve-all` 下与其他文件同权；L2 硬边界为 `.git` 全段、`.npmrc`/`.netrc`/`.pypirc`/`.git-credentials`/`id_rsa*`/`credentials`/`cookies` 与 OS 核心路径，任何模式与来源都不得写入且无人工回退；工作区外仍逐 URI 精确授权。
+- 引用与上下文文件共用一条字符预算链：引用展开的 `smallFileChars`/`perReferenceChars`/`perMessageChars` 与上下文文件的单文件/合计闸都由 `context/references/referenceInlineBudget.ts` 从模型声明窗口派生，只存在一套公式；上下文文件闸判定对象是解码后的字符数，依次短路单文件闸 → 合计闸 → 文件数闸，超限必须拒绝并给出可读提示，不得静默丢弃。`kmvdata.keepseek.maxFileBytes` 只保留 IPC 体积语义（webview 拖入副本与图片），不再作为引用展开或上下文文件的阈值。
 - 新持久化字段必须有当前协议校验与恢复；优先 `writeJsonAtomic()`，业务层不拼 globalStorage 版本路径。
 
 ## 4. 改动路由

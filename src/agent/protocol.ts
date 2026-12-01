@@ -822,7 +822,7 @@ function getRawAgentTools(): DeepSeekFunctionTool[] {
       type: 'function',
       function: {
         name: READ_WORKSPACE_FILE_TOOL_NAME,
-        description: 'Read the complete text content of a small file inside the currently open VS Code workspace. This is read-only and refuses files outside the workspace, oversized files, binary files, images, media, and archives. Prefer keepseek_read_workspace_file_range for large files or targeted inspection.',
+        description: 'Read the complete text content of a small text file. Files inside the open workspace use a workspace-relative path; an external file the user referenced in the input is readable with its ext- alias path exactly as a reference pointer printed it. This is read-only and still refuses oversized files, binary files, images, media, and archives. Prefer keepseek_read_workspace_file_range for large files or targeted inspection.',
         strict: true,
         parameters: {
           type: 'object',
@@ -880,7 +880,7 @@ function getRawAgentTools(): DeepSeekFunctionTool[] {
       type: 'function',
       function: {
         name: READ_WORKSPACE_FILE_RANGE_TOOL_NAME,
-        description: 'Read a 1-based inclusive line range from a text file inside the currently open VS Code workspace. This is read-only and is preferred for large files or targeted inspection.',
+        description: 'Read a 1-based inclusive line range from a text file. Files inside the open workspace use a workspace-relative path; an external file the user referenced in the input is readable with its ext- alias path exactly as a reference pointer printed it. This is read-only and is preferred for large files or targeted inspection.',
         strict: true,
         parameters: {
           type: 'object',

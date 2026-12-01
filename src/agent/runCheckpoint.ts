@@ -472,7 +472,8 @@ export function recoverNoProgressWithUserTurn(cp: RunCheckpoint, request: AgentR
     // frozen policy dimension, so a checkpoint never disagrees about it.
     || request.contextInstructions !== cp.request.contextInstructions
     || JSON.stringify(workspaceFolders) !== JSON.stringify(cp.workspaceFolders)
-    || cp.request.authorizedExternalReferenceUris?.some(uri => !request.authorizedExternalReferenceUris?.includes(uri))) {
+    || cp.request.authorizedExternalReferenceUris?.some(uri => !request.authorizedExternalReferenceUris?.includes(uri))
+    || cp.request.authorizedExternalReadRoots?.some(uri => !request.authorizedExternalReadRoots?.includes(uri))) {
     throw new Error('No-progress recovery context changed; restore the original model, workspace and permissions');
   }
   const copy = checkpointCopy(cp);

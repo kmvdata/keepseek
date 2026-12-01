@@ -158,7 +158,7 @@ import { getAgentRuntimeProfile } from '../shared/modelProfiles';
 import { getErrorMessage } from '../shared/errors';
 import { formatBytes } from '../shared/format';
 import { expandPromptReferencesInPrompt } from '../context/references/promptReferences';
-import { resolveReferenceInlineBudget } from '../context/references/referenceInlineBudget';
+import { resolveReferenceInlineLimits } from '../context/references/referenceInlineBudget';
 import { resolvePluginSkillReferences } from '../context/references/skillReference';
 import { getWorkspaceReferenceResources } from '../context/references/referenceResources';
 import { getHtmlForWebview } from '../webview/html';
@@ -449,6 +449,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   /** 会话冻结的 slim 工具集（首轮确定后跨轮复用，保证 tools schema 前缀稳定） */
   private readonly slimToolNamesBySession = new Map<string, string[]>();
   private readonly authorizedExternalReferenceUris = new Set<string>();
+  private readonly authorizedExternalReadRoots = new Set<string>();
   private readonly views = new Set<vscode.WebviewView>();
   private backgroundAvailableScripts: SafeNpmScript[] = [];
   private modelSources: ModelSource[] = [];
@@ -3369,6 +3370,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     this.authorizedExternalExecutionUris?.clear();
     this.fileContext.clear();
     this.authorizedExternalReferenceUris.clear();
+    this.authorizedExternalReadRoots.clear();
     this.liveContextUsage = undefined;
   }
 
@@ -5745,13 +5747,14 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
-  private collectAuthorizedExternalReferenceUris(references: PromptReferenceInput[] | undefined, inheritExisting = true): Set<string> {
-    const authorized = new Set(inheritExisting ? this.authorizedExternalReferenceUris : []);
-    if (!references?.length) {
-      return authorized;
-    }
+  private async collectAuthorizedExternalReferenceGrants(
+    references: PromptReferenceInput[] | undefined,
+    inheritExisting = true
+  ): Promise<{ files: Set<string>; roots: Set<string> }> {
+    const files = new Set(inheritExisting ? this.authorizedExternalReferenceUris : []);
+    const roots = new Set(inheritExisting ? this.authorizedExternalReadRoots : []);
 
-    for (const reference of references) {
+    for (const reference of references ?? []) {
       if (!reference || typeof reference.path !== 'string') {
         continue;
       }
@@ -5759,12 +5762,44 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       if (!uri || vscode.workspace.getWorkspaceFolder(uri)) {
         continue;
       }
+      // R2：一次 stat 决定条目归属。目录进 roots（只派生子树只读），其他一律
+      // 进 files（只等于本身）；两者都保留，谁也不能代替谁。
       const key = getFileReferenceAuthorizationKey(uri);
+      const type = await this.readReferenceTargetType(uri);
+      if (type === vscode.FileType.Directory) {
+        if (this.isForbiddenExternalReadRoot(uri)) {
+          continue;
+        }
+        this.authorizedExternalReadRoots.add(key);
+        roots.add(key);
+        continue;
+      }
       this.authorizedExternalReferenceUris.add(key);
-      authorized.add(key);
+      files.add(key);
     }
 
-    return authorized;
+    return { files, roots };
+  }
+
+  private async readReferenceTargetType(uri: vscode.Uri): Promise<vscode.FileType | undefined> {
+    try {
+      return (await vscode.workspace.fs.stat(uri)).type;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * 硬边界：扩展自己的 globalStorage（拖入副本、图片暂存）永远不能成为授权根。
+   * 那些副本不是用户引用的真实文件，把它们当根会把整个存储子树变成可读。
+   * 用 Uri.path（始终是斜杠分隔）比较，不依赖平台分隔符。
+   */
+  private isForbiddenExternalReadRoot(uri: vscode.Uri): boolean {
+    if (uri.scheme !== 'file' || this.globalStorageUri.scheme !== 'file') {
+      return true;
+    }
+    const storage = this.globalStorageUri.path.replace(/\/+$/u, '');
+    return uri.path === storage || uri.path.startsWith(`${storage}/`);
   }
 
   private authorizeExternalReferenceUri(uri: vscode.Uri): void {
@@ -8094,6 +8129,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         this.externalAuthorizationEpoch = (this.externalAuthorizationEpoch ?? 0) + 1;
         this.externalEffectGrants?.clear();
         this.authorizedExternalReferenceUris?.clear();
+        this.authorizedExternalReadRoots.clear();
         this.authorizedExternalExecutionUris?.clear();
         this.changeSets.invalidateHistory(scope);
         this.draftRuns.invalidateHistory(scope);
@@ -8293,8 +8329,9 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
 
     try {
       const promptOnlyRequested = this.promptOnlyTurnRequested(this.sessionStore.getActiveSession(), options?.skillIds);
-      const authorizedExternalReferenceUris = promptOnlyRequested ? new Set<string>()
-        : this.collectAuthorizedExternalReferenceUris(options?.references, !options?.replaceMessageId);
+      const externalReadGrants = promptOnlyRequested
+        ? { files: new Set<string>(), roots: new Set<string>() }
+        : await this.collectAuthorizedExternalReferenceGrants(options?.references, !options?.replaceMessageId);
       this.setAgentActivity({
         base: 'thinking',
         phase: 'expanding_references'
@@ -8305,10 +8342,18 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       // model declares. The budget comes from that declaration alone, so an
       // active Skill, a prompt-only round or any equivalent identity input can
       // never change which references get inlined.
-      const referenceInlineBudget = resolveReferenceInlineBudget({ model });
+      const referenceInlineLimits = resolveReferenceInlineLimits({ model });
+      // 上下文文件闸与引用展开共用同一份窗口派生阈值（T1/T2）：闸门对象是
+      // 解码后的字符数，单文件 → 合计 → 文件数依次短路。
+      this.fileContext.setInlineLimits(referenceInlineLimits);
       const expandedPrompt = await expandPromptReferencesInPrompt(trimmedPrompt, {
-        authorizedExternalReferenceUris,
-        referenceInlineLimits: { perMessageChars: referenceInlineBudget.chars },
+        authorizedExternalReferenceUris: externalReadGrants.files,
+        authorizedExternalReadRoots: externalReadGrants.roots,
+        referenceInlineLimits: {
+          smallFileChars: referenceInlineLimits.smallFileChars,
+          perReferenceChars: referenceInlineLimits.perReferenceChars,
+          perMessageChars: referenceInlineLimits.perMessageChars
+        },
         skillManifests: this.skillStore.getManifests(),
         expandSkillContents: false,
         language: this.language
@@ -8553,7 +8598,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         createdAt: now,
         modelId: model.id,
         usedSkills: toChatMessageSkills(activeSkills),
-        externalHandoffContext: usedExternalHandoffContext({ contextFiles, authorizedExternalReferenceUris: [...authorizedExternalReferenceUris] }),
+        externalHandoffContext: usedExternalHandoffContext({ contextFiles, authorizedExternalReferenceUris: [...externalReadGrants.files] }),
         contextMeta: draftRunTail
           ? {
               ...createProtectedContextMeta('draft_run_result'),
@@ -8585,7 +8630,9 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         truncation.resultRunIds = draftRunTail?.draftRunIds;
         await executeHistoryTruncation(activeSession, truncation, this.historyTruncationHooks(activeSession));
         this.authorizedExternalReferenceUris.clear();
-        for (const uri of authorizedExternalReferenceUris) this.authorizedExternalReferenceUris.add(uri);
+        for (const uri of externalReadGrants.files) this.authorizedExternalReferenceUris.add(uri);
+        this.authorizedExternalReadRoots.clear();
+        for (const uri of externalReadGrants.roots) this.authorizedExternalReadRoots.add(uri);
       } else activeSession.messages.push(userMessage);
       if (draftRunTail && !truncation) {
         this.draftRuns.bindResultsToMessage(draftRunTail.draftRunIds, userMessage.id);
@@ -8693,7 +8740,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         requestProtocolVersion: activeSession.requestProtocol?.version,
         historyArchive: activeSession.historyArchive,
         history: agentHistory,
-        authorizedExternalReferenceUris: [...authorizedExternalReferenceUris],
+        authorizedExternalReferenceUris: [...externalReadGrants.files],
+        authorizedExternalReadRoots: [...externalReadGrants.roots],
         contextCompression: activeSession.contextCompression,
         historyRewriteReason: replaceMessageId ? [...new Set([
           'edit_user_prompt', editToolBoundary, editContextBoundary,

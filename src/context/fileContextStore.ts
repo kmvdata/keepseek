@@ -4,8 +4,7 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { ContextFile } from '../shared/types';
 import { getConfiguredKeepseekLanguage, localize } from '../shared/i18n';
-import { DEFAULT_MAX_FILE_BYTES } from '../shared/config';
-import { formatBytes } from '../shared/format';
+import { resolveReferenceInlineLimits, type ReferenceInlineLimits } from './references/referenceInlineBudget';
 
 const SKIPPED_DIRECTORY_NAMES = new Set([
   '.git',
@@ -20,7 +19,10 @@ const SKIPPED_DIRECTORY_NAMES = new Set([
 const WORKSPACE_GLOB_EXCLUDE = '**/{.git,.vscode-test,build,coverage,dist,node_modules,out}/**';
 
 export interface ContextLimits {
-  maxFileBytes: number;
+  /** 单个上下文文件的字符上限（由模型声明窗口派生）。 */
+  fileChars: number;
+  /** 全部上下文文件合计的字符上限。 */
+  totalChars: number;
   maxContextFiles: number;
 }
 
@@ -31,6 +33,13 @@ export class FileContextStore {
   private readonly decoder = new TextDecoder('utf-8', { fatal: false });
 
   public constructor(private readonly readLimits: ContextLimitsProvider = getConfiguredContextLimits) {}
+
+  /** 窗口派生阈值；未注入时退回非可信来源的下限（不静默放宽）。 */
+  private inlineLimits?: ReferenceInlineLimits;
+
+  public setInlineLimits(limits: ReferenceInlineLimits | undefined): void {
+    this.inlineLimits = limits;
+  }
 
   public getAll(): ContextFile[] {
     return Array.from(this.files.values());
@@ -53,13 +62,13 @@ export class FileContextStore {
       try {
         const stat = await vscode.workspace.fs.stat(uri);
         const limits = this.getLimits();
-        if (stat.type !== vscode.FileType.File || stat.size > limits.maxFileBytes) {
+        if (stat.type !== vscode.FileType.File || stat.size > limits.fileChars) {
           this.files.delete(value);
           changed = true;
           continue;
         }
         const bytes = await vscode.workspace.fs.readFile(uri);
-        if (bytes.byteLength > limits.maxFileBytes) {
+        if (bytes.byteLength > limits.fileChars) {
           this.files.delete(value);
           changed = true;
           continue;
@@ -86,7 +95,8 @@ export class FileContextStore {
 
     const document = editor.document;
     const content = document.getText();
-    this.ensureTextWithinLimit(content, document.uri);
+    this.ensureFileWithinLimit(content, document.uri);
+    this.ensureTotalWithinLimit(content, document.uri);
 
     const contextFile = this.createContextFile(document.uri, content, document.languageId);
     this.files.set(contextFile.uri, contextFile);
@@ -156,21 +166,18 @@ export class FileContextStore {
   }
 
   public async addUri(uri: vscode.Uri): Promise<ContextFile> {
-    this.ensureContextHasRoom();
-
     const stat = await vscode.workspace.fs.stat(uri);
     if (stat.type !== vscode.FileType.File) {
       throw new Error(t('notRegularFile', { path: uri.fsPath }));
     }
 
-    const limits = this.getLimits();
-    if (stat.size > limits.maxFileBytes) {
-      throw new Error(t('largerThanLimit', { label: this.getLabel(uri), limit: formatBytes(limits.maxFileBytes) }));
-    }
-
     const bytes = await vscode.workspace.fs.readFile(uri);
     const content = this.decodeText(bytes, uri);
     const languageId = await this.detectLanguageId(uri);
+    // 依次短路：单文件闸 → 合计闸 → 文件数闸。判定对象是解码后的字符数 (T3)。
+    this.ensureFileWithinLimit(content, uri);
+    this.ensureTotalWithinLimit(content, uri);
+    this.ensureContextHasRoom();
     const contextFile = this.createContextFile(uri, content, languageId);
     this.files.set(contextFile.uri, contextFile);
     return contextFile;
@@ -239,11 +246,31 @@ export class FileContextStore {
     return this.decoder.decode(bytes);
   }
 
-  private ensureTextWithinLimit(content: string, uri: vscode.Uri): void {
+  /** 单文件闸：判定对象是解码后的字符数 (T3)，不是字节。 */
+  private ensureFileWithinLimit(content: string, uri: vscode.Uri): void {
     const limits = this.getLimits();
-    const size = new TextEncoder().encode(content).byteLength;
-    if (size > limits.maxFileBytes) {
-      throw new Error(t('largerThanLimit', { label: this.getLabel(uri), limit: formatBytes(limits.maxFileBytes) }));
+    if (content.length > limits.fileChars) {
+      throw new Error(t('largerThanLimit', {
+        label: this.getLabel(uri),
+        limit: `${limits.fileChars.toLocaleString('en-US')} 字符 / chars`
+      }));
+    }
+  }
+
+  /** 合计闸：超限必须拒绝并给出可读提示，不得静默丢弃。 */
+  private ensureTotalWithinLimit(content: string, uri: vscode.Uri): void {
+    const limits = this.getLimits();
+    let total = content.length;
+    for (const file of this.files.values()) {
+      if (file.uri !== uri.toString()) {
+        total += file.content.length;
+      }
+    }
+    if (total > limits.totalChars) {
+      const formatted = limits.totalChars.toLocaleString('en-US');
+      throw new Error(getConfiguredKeepseekLanguage() === 'en'
+        ? `Context files exceed the total limit of ${formatted} characters. Remove some files before adding more.`
+        : `上下文文件合计超过上限 ${formatted} 字符，请先移除部分文件后再添加。`);
     }
   }
 
@@ -281,14 +308,26 @@ export class FileContextStore {
   }
 
   private getLimits(): ContextLimits {
-    return this.readLimits();
+    const base = this.readLimits();
+    if (!this.inlineLimits) {
+      return base;
+    }
+    // 已注入窗口派生阈值时以它为准；文件数仍是配置项。
+    return {
+      fileChars: this.inlineLimits.contextFileChars,
+      totalChars: this.inlineLimits.contextTotalChars,
+      maxContextFiles: base.maxContextFiles
+    };
   }
 }
 
 function getConfiguredContextLimits(): ContextLimits {
   const config = vscode.workspace.getConfiguration(KEEPSEEK_CONFIGURATION_NAMESPACE);
+  // maxFileBytes 只保留 IPC 体积语义（webview 拖入副本与图片），不再是上下文文件的阈值。
+  const defaults = resolveReferenceInlineLimits();
   return {
-    maxFileBytes: config.get('maxFileBytes', DEFAULT_MAX_FILE_BYTES),
+    fileChars: defaults.contextFileChars,
+    totalChars: defaults.contextTotalChars,
     maxContextFiles: config.get('maxContextFiles', 32)
   };
 }
