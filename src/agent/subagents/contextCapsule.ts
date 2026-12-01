@@ -11,6 +11,8 @@ export interface SubagentHostContextV1 {
   workspace: { text: string; hash: string };
   workspaceTrusted: boolean;
   authorizedExternalReferenceUris: string[];
+  /** 用户显式引用产生的外部目录根（uri.toString()），只派生子树只读，与精确文件集合同权。 */
+  authorizedExternalReadRoots: string[];
   hash: string;
 }
 
@@ -35,7 +37,8 @@ export function createSubagentHostContext(request: AgentRequest, workspace: { te
     profiles,
     workspace: { text: workspace.text, hash: workspace.hash },
     workspaceTrusted,
-    authorizedExternalReferenceUris: [...new Set(request.authorizedExternalReferenceUris ?? [])].sort(compare)
+    authorizedExternalReferenceUris: [...new Set(request.authorizedExternalReferenceUris ?? [])].sort(compare),
+    authorizedExternalReadRoots: [...new Set(request.authorizedExternalReadRoots ?? [])].sort(compare)
   };
   const capsule = { ...body, hash: digest(JSON.stringify(body)) };
   if (!normalizeSubagentHostContext(capsule)) throw new Error('Subagent host context is invalid or exceeds the 4 MiB host resource limit.');
@@ -48,11 +51,13 @@ export function normalizeSubagentHostContext(value: unknown): SubagentHostContex
     if (!value || typeof value !== 'object' || Buffer.byteLength(JSON.stringify(value), 'utf8') > MAX_CAPSULE_BYTES) return undefined;
     const raw = value as SubagentHostContextV1;
     if (raw.version !== 1 || !Array.isArray(raw.projectInstructions) || !Array.isArray(raw.profiles)
-      || !Array.isArray(raw.authorizedExternalReferenceUris) || typeof raw.workspace?.text !== 'string'
+      || !Array.isArray(raw.authorizedExternalReferenceUris) || !Array.isArray(raw.authorizedExternalReadRoots)
+      || typeof raw.workspace?.text !== 'string'
       || typeof raw.workspaceTrusted !== 'boolean'
       || raw.workspace.hash !== digest(raw.workspace.text) || typeof raw.hash !== 'string') return undefined;
     if (raw.projectInstructions.some(p => !p || [p.uri, p.workspaceFolder, p.content].some(s => typeof s !== 'string'))
       || raw.authorizedExternalReferenceUris.some(uri => typeof uri !== 'string')
+      || raw.authorizedExternalReadRoots.some(uri => typeof uri !== 'string')
       || raw.profiles.some(p => !p || typeof p.skillId !== 'string' || typeof p.name !== 'string'
         || !validProfile(p.profile) || p.versionHash !== digest(JSON.stringify(projectProfile(p.profile))))) return undefined;
     const body = {
@@ -61,7 +66,8 @@ export function normalizeSubagentHostContext(value: unknown): SubagentHostContex
       profiles: raw.profiles.map(p => ({ skillId: p.skillId, name: p.name, versionHash: p.versionHash, profile: projectProfile(p.profile) })),
       workspace: { text: raw.workspace.text, hash: raw.workspace.hash },
       workspaceTrusted: raw.workspaceTrusted,
-      authorizedExternalReferenceUris: [...raw.authorizedExternalReferenceUris]
+      authorizedExternalReferenceUris: [...raw.authorizedExternalReferenceUris],
+      authorizedExternalReadRoots: [...raw.authorizedExternalReadRoots]
     };
     if (new Set(body.profiles.map(p => p.profile.id)).size !== body.profiles.length
       || digest(JSON.stringify(body)) !== raw.hash) return undefined;
@@ -72,7 +78,8 @@ export function normalizeSubagentHostContext(value: unknown): SubagentHostContex
 export function resolveInheritedSubagentHostContext(request: AgentRequest, workspace: { text: string; hash: string }, workspaceTrusted = true): SubagentHostContextV1 | undefined {
   const capsule = normalizeSubagentHostContext(request.subagentHostContext);
   if (!capsule || capsule.workspace.hash !== workspace.hash || capsule.workspaceTrusted !== workspaceTrusted
-    || JSON.stringify(capsule.authorizedExternalReferenceUris) !== JSON.stringify([...new Set(request.authorizedExternalReferenceUris ?? [])].sort(compare))) return undefined;
+    || JSON.stringify(capsule.authorizedExternalReferenceUris) !== JSON.stringify([...new Set(request.authorizedExternalReferenceUris ?? [])].sort(compare))
+    || JSON.stringify(capsule.authorizedExternalReadRoots) !== JSON.stringify([...new Set(request.authorizedExternalReadRoots ?? [])].sort(compare))) return undefined;
   return capsule;
 }
 

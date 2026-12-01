@@ -98,19 +98,6 @@ export function resolveReferenceInlineLimits(input: ReferenceInlineLimitsInput =
   };
 }
 
-/**
- * Transitional alias kept only while the Provider still asks for a single
- * per-message number. It derives from the same function above, so no second
- * formula exists; it is removed once the Provider passes `ReferenceInlineLimits`.
- */
-export function resolveReferenceInlineBudget(input: ReferenceInlineLimitsInput = {}): {
-  chars: number;
-  source: 'window' | 'conservative';
-} {
-  const limits = resolveReferenceInlineLimits(input);
-  return { chars: limits.perMessageChars, source: limits.source };
-}
-
 function normalizeDeclaredTokens(value: number | undefined): number | undefined {
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
     return undefined;

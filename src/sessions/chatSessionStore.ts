@@ -1496,6 +1496,7 @@ export function normalizeStoredSessions(value: unknown, workspaceScope: Workspac
       approvalMode: normalizeStoredApprovalMode(item.approvalMode),
       pendingHistoryTruncation: normalizePendingHistoryTruncation(item.pendingHistoryTruncation, item.id, normalizeStoredMessage),
       activeSkillIds: normalizeStringArray(item.activeSkillIds),
+      externalReadRoots: normalizeStoredExternalReadRoots(item.externalReadRoots),
       projectScopeUri: normalizeProjectScopeUri(item.projectScopeUri),
       frozenImplicitSkillIds: normalizeStringArray(item.frozenImplicitSkillIds),
       requestProtocol: normalizeSessionRequestProtocol(item.requestProtocol),
@@ -2063,6 +2064,30 @@ function normalizeNonNegativeInteger(value: unknown): number {
 function normalizeOptionalNonNegativeInteger(value: unknown): number | undefined {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return undefined;
   return Math.floor(value);
+}
+
+/**
+ * 外部读取目录根的持久化别名表。
+ *
+ * 只做「当前格式可读」的形状校验：URI 必须带 scheme、去重、有上限；坏值整体降级为
+ * undefined。授权判定不在这里——恢复时仍要逐项复查 scheme 与禁止根（R2）。
+ */
+function normalizeStoredExternalReadRoots(value: unknown): Array<{ alias: string; uri: string }> | undefined {
+  if (!Array.isArray(value)) {
+    return undefined;
+  }
+  const roots: Array<{ alias: string; uri: string }> = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (!isRecord(item)) continue;
+    const uri = typeof item.uri === 'string' ? item.uri.trim() : '';
+    const alias = typeof item.alias === 'string' ? item.alias.trim() : '';
+    if (!uri || !alias || !/^[a-z][a-z0-9+.-]*:/i.test(uri) || seen.has(uri)) continue;
+    seen.add(uri);
+    roots.push({ alias, uri });
+    if (roots.length >= 32) break;
+  }
+  return roots.length ? roots : undefined;
 }
 
 function normalizeStringArray(value: unknown): string[] {

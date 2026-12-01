@@ -34,6 +34,7 @@ import { createRunCheckpoint, inheritTaskBudget, checkpointCopy, endpointHash, g
 import { createHash, randomUUID } from 'node:crypto';
 import * as vscode from 'vscode';
 import { getExplorerFileUris, getFileReferenceAuthorizationKey, resolveFileReferenceUri } from '../context/references/fileReference';
+import { getExternalReadAlias } from '../context/references/referenceAuthorization';
 import { AgentRunAbortedError, AgentRunner } from '../agent/runner';
 import { assertPluginSkillsCurrent } from '../agent/pluginSkillRuntime';
 import { recordLocalPerformance } from '../agent/logging/performanceTrace';
@@ -1486,7 +1487,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     const path = editor.document.uri.fsPath;
 
     await this.reveal();
-    this.authorizeExternalReferenceUri(editor.document.uri);
+    await this.authorizeExternalReferenceUri(editor.document.uri);
     this.postToWebview({ type: 'insertFileReference', path, startLine, endLine, startColumn, endColumn });
   }
 
@@ -1544,7 +1545,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
 
       await this.reveal();
       for (const file of files) {
-        this.authorizeExternalReferenceUri(file);
+        await this.authorizeExternalReferenceUri(file);
         this.postToWebview({
           type: 'insertFileReference',
           path: file.fsPath,
@@ -1580,7 +1581,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
 
       await this.reveal();
       for (const directory of directories) {
-        this.authorizeExternalReferenceUri(directory);
+        await this.authorizeExternalReferenceUri(directory);
         this.postToWebview({
           type: 'insertDirectoryReference',
           path: directory.fsPath
@@ -1653,7 +1654,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         }
 
         if (route.kind === 'directory') {
-          this.authorizeExternalReferenceUri(uri);
+          await this.authorizeExternalReferenceUri(uri);
           this.postToWebview({ type: 'insertDirectoryReference', path: uri.fsPath });
           continue;
         }
@@ -1672,7 +1673,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
           });
           continue;
         }
-        this.authorizeExternalReferenceUri(uri);
+        await this.authorizeExternalReferenceUri(uri);
         this.postToWebview({ type: 'insertFileReference', path: uri.fsPath, startLine: 0, endLine: 0 });
       }
 
@@ -1755,7 +1756,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         await vscode.workspace.fs.createDirectory(fileDir);
         const fileUri = vscode.Uri.joinPath(fileDir, fileName);
         await vscode.workspace.fs.writeFile(fileUri, bytes);
-        this.authorizeExternalReferenceUri(fileUri);
+        await this.authorizeExternalReferenceUri(fileUri);
         this.postToWebview({
           type: 'insertFileReference',
           path: fileUri.fsPath,
@@ -1829,7 +1830,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     await vscode.workspace.fs.writeFile(fileUri, bytes);
 
     await this.reveal();
-    this.authorizeExternalReferenceUri(fileUri);
+    await this.authorizeExternalReferenceUri(fileUri);
     this.postToWebview({
       type: 'insertFileReference',
       path: fileUri.fsPath,
@@ -4514,6 +4515,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     this.assertSessionContextOwner(session, generation);
     await this.measureInteractionStage('history-recovery', session.id, () => this.recoverHistoryTruncation(session));
     this.assertSessionContextOwner(session, generation);
+    // 切换会话后按该会话持久化的根重建；截断恢复会清空内存集合，重建在其后。
+    this.restoreSessionExternalReadRoots(session);
     this.sessionRecoveryReady = true;
     this.postState({ immediate: true, omitMessages: true });
   }
@@ -5802,11 +5805,57 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     return uri.path === storage || uri.path.startsWith(`${storage}/`);
   }
 
-  private authorizeExternalReferenceUri(uri: vscode.Uri): void {
+  /**
+   * 用户显式引用入口（R1）：工作区内直接短路；外部目标先做一次 stat 再归类。
+   *
+   * 目录只进 roots（R2：等于其子树只读），其余进 files（只等于本身）；stat 失败
+   * 按文件处理，保留既有行为。globalStorage 下的副本目录永远不是授权根。
+   */
+  private async authorizeExternalReferenceUri(uri: vscode.Uri): Promise<void> {
     if (vscode.workspace.getWorkspaceFolder(uri)) {
       return;
     }
-    this.authorizedExternalReferenceUris.add(getFileReferenceAuthorizationKey(uri));
+    const key = getFileReferenceAuthorizationKey(uri);
+    if (await this.readReferenceTargetType(uri) === vscode.FileType.Directory && !this.isForbiddenExternalReadRoot(uri)) {
+      this.authorizedExternalReadRoots.add(key);
+      return;
+    }
+    this.authorizedExternalReferenceUris.add(key);
+  }
+
+  /**
+   * 别名表是派生数据：只从当前内存根集合生成，按别名排序使持久化字节稳定。
+   * 别名只是展示与解析标签，不构成授权（R2）。
+   */
+  private serializeExternalReadRoots(): ChatSession['externalReadRoots'] {
+    if (!this.authorizedExternalReadRoots.size) {
+      return undefined;
+    }
+    return [...this.authorizedExternalReadRoots]
+      .map(uri => ({ alias: getExternalReadAlias(uri), uri }))
+      .sort((a, b) => a.alias < b.alias ? -1 : a.alias > b.alias ? 1 : 0);
+  }
+
+  /**
+   * 按会话恢复外部目录根：会话切换与重启后的首次请求前都必须完成。
+   *
+   * 逐项复查禁止根（globalStorage 下的副本不是授权根）与非法 URI，命中即丢弃。
+   * 截断恢复会清空内存集合，因此重建必须发生在它之后。
+   */
+  private restoreSessionExternalReadRoots(session: ChatSession): void {
+    this.authorizedExternalReadRoots.clear();
+    for (const root of session.externalReadRoots ?? []) {
+      let uri: vscode.Uri;
+      try {
+        uri = vscode.Uri.parse(root.uri, true);
+      } catch {
+        continue;
+      }
+      if (uri.scheme !== 'file' || this.isForbiddenExternalReadRoot(uri)) {
+        continue;
+      }
+      this.authorizedExternalReadRoots.add(root.uri);
+    }
   }
 
   private setAgentActivity(
@@ -7817,8 +7866,11 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       if (source.provider !== cp.source.provider || endpointHash(source.baseUrl) !== cp.source.endpointHash
         || this.selectedSourceId !== cp.source.sourceId || this.selectedModelId !== cp.source.modelId) throw new Error(this.t('runRecoverySourceChanged'));
       if (!currentModel || (!cp.outputFailure && JSON.stringify(getAgentRuntimeProfile(currentModel, cp.request.settings)) !== JSON.stringify(getAgentRuntimeProfile(cp.request.model, cp.request.settings)))) throw new Error(this.t('runRecoverySourceChanged'));
-      // Do not revive previous external-file permission grants after restart.
+      // Do not revive previous external-file permission grants after restart. A
+      // checkpoint may resume only while every declared file and directory root is
+      // still authorized in memory; a smaller grant set is refused, not used.
       if (cp.request.authorizedExternalReferenceUris?.some((uri) => !this.authorizedExternalReferenceUris.has(uri))) throw new Error(this.t('runRecoveryWorkspaceChanged'));
+      if (cp.request.authorizedExternalReadRoots?.some((uri) => !this.authorizedExternalReadRoots.has(uri))) throw new Error(this.t('runRecoveryWorkspaceChanged'));
       for (const edit of cp.state?.draftEdits ?? []) {
         const storedFile = this.changeSets.toWebviewState(session.id).flatMap((set) => set.files).find((file) => file.id === edit.id);
         if (storedFile && storedFile.status !== 'pending' && storedFile.status !== 'apply_failed' && storedFile.status !== 'interrupted') {
@@ -8634,6 +8686,9 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         this.authorizedExternalReadRoots.clear();
         for (const uri of externalReadGrants.roots) this.authorizedExternalReadRoots.add(uri);
       } else activeSession.messages.push(userMessage);
+      // 本轮 input 产生的外部目录根随这次提交落盘：重启后指针里的 ext- 别名
+      // 没有根就是死链。别名只是展示与解析标签，恢复时逐项复查。
+      activeSession.externalReadRoots = this.serializeExternalReadRoots();
       if (draftRunTail && !truncation) {
         this.draftRuns.bindResultsToMessage(draftRunTail.draftRunIds, userMessage.id);
       }
@@ -9358,6 +9413,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
           }
         }
         this.approvalDataReady = ready;
+        // 重启后首次请求前重建外部目录根：ext- 别名没有根就无法解析。
+        if (ready) this.restoreSessionExternalReadRoots(this.sessionStore.getActiveSession());
         this.sessionRecoveryReady = ready;
         this.commandSettingsReadiness.approvalMode = ready ? 'ready' : 'error';
         this.postStartupSettingsPatch();
