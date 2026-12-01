@@ -1012,6 +1012,14 @@ export interface CurrentRunContext {
 
 export type ApprovalMode = 'ask' | 'approve-all';
 
+/**
+ * 会话外部读取目录根（`ChatSession.externalReadRoots`）的条数上限。
+ *
+ * 持久化校验（`sessions/chatSessionStore`）与序列化截断（Provider）共用这一个值：
+ * 写侧无上限、读侧截断会让超限会话的别名在重启后整体失效（指针变死链）。
+ */
+export const MAX_STORED_EXTERNAL_READ_ROOTS = 64;
+
 export interface ChatSession {
   /** Host-only automatic naming state; never part of Provider history. */
   autoTitle?: import('../sessions/sessionTitle').SessionTitleMetadata;

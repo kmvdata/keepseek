@@ -28,6 +28,7 @@ import {
   RepairLoopState,
   SessionRequestProtocol,
   WorkspaceSummary,
+  MAX_STORED_EXTERNAL_READ_ROOTS,
 } from '../shared/types';
 import type { ProjectQueueService } from './queue/queueService';
 import { moveToIndex, promoteToFront } from './queue/projectQueue';
@@ -2099,9 +2100,6 @@ function normalizeStoredExternalReadRoots(value: unknown): Array<{ alias: string
 
 /** 外部读取根目录别名：`ext-` 加根 URI sha256 的前 12 位十六进制（同 getExternalReadAlias）。 */
 const EXTERNAL_READ_ALIAS_PATTERN = /^ext-[0-9a-f]{12}$/u;
-
-/** 别名表上限：本仓库只为自己写入的少量根做往返，超出即视为损坏数据。 */
-const MAX_STORED_EXTERNAL_READ_ROOTS = 64;
 
 /** 别名表的 uri 必须是扩展宿主上的本地文件：可被 Uri.parse 且 scheme 为 file。 */
 function isLocalFileUri(value: string): boolean {

@@ -91,7 +91,8 @@ import {
   UsageEvent,
   ValidationAuthorizationRequest,
   ValidationAuthorizationResult,
-  WorkspaceSummary
+  WorkspaceSummary,
+  MAX_STORED_EXTERNAL_READ_ROOTS
 } from '../shared/types';
 import { markTaskPlanReadyForValidation } from '../agent/taskPlan';
 import { getConfiguredKeepseekLanguage, getKeepseekLanguageName, localize, normalizeKeepseekLanguage, type KeepseekLanguage } from '../shared/i18n';
@@ -5831,9 +5832,12 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     if (!this.authorizedExternalReadRoots.size) {
       return undefined;
     }
+    // 与持久化校验共用同一个上限（shared/types）：写侧无上限、读侧截断会让超限
+    // 会话的别名在重启后整体失效。按别名序确定性截断，同一会话字节稳定。
     return [...this.authorizedExternalReadRoots]
       .map(uri => ({ alias: getExternalReadAlias(uri), uri }))
-      .sort((a, b) => a.alias < b.alias ? -1 : a.alias > b.alias ? 1 : 0);
+      .sort((a, b) => a.alias < b.alias ? -1 : a.alias > b.alias ? 1 : 0)
+      .slice(0, MAX_STORED_EXTERNAL_READ_ROOTS);
   }
 
   /**
