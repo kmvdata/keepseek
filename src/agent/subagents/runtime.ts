@@ -603,9 +603,12 @@ export class SubagentRuntime implements SubagentToolAdapter {
       })),
       hostContextHash: input.hostContext.hash,
       projectInstructionsHash: hashText(projectInstructions),
-      authorizationContextHash: hashText(JSON.stringify([
-        ...(input.context.parentRequest.authorizedExternalReferenceUris ?? [])
-      ].sort())),
+      // 授权上下文哈希必须同时覆盖精确文件与目录根：目录根派生整个子树的只读，
+      // 根集合变化时子代理的缓存族与续跑兼容性都必须随之变化。
+      authorizationContextHash: hashText(JSON.stringify({
+        files: [...(input.context.parentRequest.authorizedExternalReferenceUris ?? [])].sort(),
+        roots: [...(input.context.parentRequest.authorizedExternalReadRoots ?? [])].sort()
+      })),
       workspaceContextHash: workspaceContext.hash
     };
     const cacheFamilyKey = createSubagentCacheFamilyKey({
@@ -885,6 +888,10 @@ export class SubagentRuntime implements SubagentToolAdapter {
         history,
         authorizedExternalReferenceUris: input.context.parentRequest.authorizedExternalReferenceUris
           ? [...input.context.parentRequest.authorizedExternalReferenceUris]
+          : undefined,
+        // 子代理按父请求透传目录根：否则父侧渲染出的 ext- 别名在子侧是死链。
+        authorizedExternalReadRoots: input.context.parentRequest.authorizedExternalReadRoots
+          ? [...input.context.parentRequest.authorizedExternalReadRoots]
           : undefined,
         language: input.context.language,
         sessionId: input.parentSessionId,

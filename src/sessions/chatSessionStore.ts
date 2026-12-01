@@ -2069,25 +2069,50 @@ function normalizeOptionalNonNegativeInteger(value: unknown): number | undefined
 /**
  * 外部读取目录根的持久化别名表。
  *
- * 只做「当前格式可读」的形状校验：URI 必须带 scheme、去重、有上限；坏值整体降级为
- * undefined。授权判定不在这里——恢复时仍要逐项复查 scheme 与禁止根（R2）。
+ * 只做「当前格式可读」的形状校验：必须是数组，每项 alias 与 uri 都是字符串，
+ * alias 匹配 `^ext-[0-9a-f]{12}$`，uri 可被 Uri.parse 且 scheme 为 file；任何一项
+ * 不合法就整体降级为 undefined（不抛错、不阻塞加载）。授权判定不在这里——恢复时
+ * 仍要逐项复查 scheme 与禁止根（R2）。
  */
 function normalizeStoredExternalReadRoots(value: unknown): Array<{ alias: string; uri: string }> | undefined {
   if (!Array.isArray(value)) {
     return undefined;
   }
+  if (value.length > MAX_STORED_EXTERNAL_READ_ROOTS) {
+    return undefined;
+  }
   const roots: Array<{ alias: string; uri: string }> = [];
-  const seen = new Set<string>();
   for (const item of value) {
-    if (!isRecord(item)) continue;
-    const uri = typeof item.uri === 'string' ? item.uri.trim() : '';
-    const alias = typeof item.alias === 'string' ? item.alias.trim() : '';
-    if (!uri || !alias || !/^[a-z][a-z0-9+.-]*:/i.test(uri) || seen.has(uri)) continue;
-    seen.add(uri);
+    // 严格形状校验：任何一项不合法就整体降级，不保留「看起来能用」的子集。
+    if (!isRecord(item) || typeof item.alias !== 'string' || typeof item.uri !== 'string') {
+      return undefined;
+    }
+    const alias = item.alias.trim();
+    const uri = item.uri.trim();
+    if (!EXTERNAL_READ_ALIAS_PATTERN.test(alias) || !isLocalFileUri(uri)) {
+      return undefined;
+    }
     roots.push({ alias, uri });
-    if (roots.length >= 32) break;
   }
   return roots.length ? roots : undefined;
+}
+
+/** 外部读取根目录别名：`ext-` 加根 URI sha256 的前 12 位十六进制（同 getExternalReadAlias）。 */
+const EXTERNAL_READ_ALIAS_PATTERN = /^ext-[0-9a-f]{12}$/u;
+
+/** 别名表上限：本仓库只为自己写入的少量根做往返，超出即视为损坏数据。 */
+const MAX_STORED_EXTERNAL_READ_ROOTS = 64;
+
+/** 别名表的 uri 必须是扩展宿主上的本地文件：可被 Uri.parse 且 scheme 为 file。 */
+function isLocalFileUri(value: string): boolean {
+  if (!value) {
+    return false;
+  }
+  try {
+    return vscode.Uri.parse(value).scheme === 'file';
+  } catch {
+    return false;
+  }
 }
 
 function normalizeStringArray(value: unknown): string[] {

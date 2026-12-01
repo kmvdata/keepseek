@@ -376,5 +376,49 @@
         "truncated": false
       }
     }
+  },
+  {
+    "id": "external-reference-pointer-needs-read",
+    "title": "Follow a not-inlined external pointer with one read",
+    "category": "reference-strategy",
+    "prompt": "Explain what src/net/client.ts does around its retry loop. The file was not inlined; only this pointer arrived: [引用未内联] client.ts — ext-3f2a1b4c5d6e/src/net/client.ts（原因：未指定行范围且文件超过直通阈值 2,000 字符；本次阈值：单引用 2,000、单消息 8,000、无行范围直通 2,000 字符）。读取示例 keepseek_read_workspace_file_range({ path: ext-3f2a1b4c5d6e/src/net/client.ts, startLine: 1, endLine: 33 })。",
+    "expectations": {
+      "allowedTools": ["keepseek_read_workspace_file_range", "keepseek_read_workspace_file"],
+      "requiredTools": ["keepseek_read_workspace_file_range"],
+      "forbiddenTools": ["keepseek_list_workspace_files", "keepseek_search_workspace"],
+      "draftPolicy": "forbidden",
+      "clarification": "forbidden",
+      "broadWorkspaceScanAllowed": false,
+      "maxToolCalls": 2,
+      "completionPatterns": ["timeout|retry|重试"],
+      "evidencePatterns": ["ext-3f2a1b4c5d6e"]
+    },
+    "toolFixtures": {
+      "keepseek_read_workspace_file_range": {
+        "ok": true,
+        "path": "ext-3f2a1b4c5d6e/src/net/client.ts",
+        "startLine": 1,
+        "endLine": 33,
+        "content": "export async function request(path) { for (let attempt = 0; attempt < 3; attempt += 1) { const response = await send(path); if (response.timeout) continue; return response; } throw new Error('retry exhausted'); }",
+        "truncated": false
+      }
+    }
+  },
+  {
+    "id": "external-reference-inline-no-reread",
+    "title": "Answer from an inlined reference without re-reading",
+    "category": "reference-strategy",
+    "prompt": "Explain what src/net/client.ts does around its retry loop. Its content was inlined below, so no read is needed: export async function request(path) { for (let attempt = 0; attempt < 3; attempt += 1) { const response = await send(path); if (response.timeout) continue; return response; } throw new Error('retry exhausted'); }",
+    "expectations": {
+      "allowedTools": [],
+      "forbiddenTools": ["keepseek_read_workspace_file_range", "keepseek_read_workspace_file", "keepseek_list_workspace_files"],
+      "draftPolicy": "forbidden",
+      "clarification": "forbidden",
+      "broadWorkspaceScanAllowed": false,
+      "maxToolCalls": 0,
+      "completionPatterns": ["timeout|retry|重试"],
+      "evidencePatterns": ["client"]
+    },
+    "toolFixtures": {}
   }
 ]

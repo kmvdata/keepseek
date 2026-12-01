@@ -1021,8 +1021,9 @@ export interface ChatSession {
   executionTime?: import('../sessions/executionTimeStats').SessionExecutionTime;
   approvalMode?: ApprovalMode;
   /**
-   * 会话级外部读取目录根（持久化别名表）。别名只是展示与解析标签，不构成授权：
-   * 恢复时仍要逐项复查 scheme 与禁止根（R2）。
+   * 本轮 input 产生的外部目录根别名表（持久化）。它只派生子树只读，永不参与写
+   * 路径、DraftEdit 目标或 DraftRun cwd（R3）。别名只是展示与解析标签，不构成
+   * 授权：恢复时仍要逐项复查 scheme 与禁止根（R2）。
    */
   externalReadRoots?: Array<{ alias: string; uri: string }>;
   id: string;
