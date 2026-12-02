@@ -17,12 +17,13 @@ export const conversationsSessionStatusFragment: WebviewFragment = {
   id: 'conversations.session-status',
   source: `
     /**
-     * Creation timestamp with the same total order the Host uses. The history list
-     * is the record of what the user created, so only \`createdAt\` moves a row:
-     * browsing, streaming, saving or favouriting a conversation must never touch
-     * the order. The single exception is the user's 'move to top' click, which
-     * reorders the current list in this Webview's memory only — it writes no
-     * session header, so a reload restores the creation order.
+     * Creation timestamp with the same total order the Host uses. Two orders are
+     * available, and the order switch owns the choice in this Webview's memory:
+     * creation (the default, the record of what the user started) and the last
+     * moment a round finished. Browsing, streaming, saving or favouriting a
+     * conversation must never move a row under either key. The single exception
+     * is the user's 'move to top' click, which outranks both in the current list
+     * only — it writes no session header, so a reload restores creation order.
      */
     function getSessionCreatedTimestamp(session) {
       var timestamp = Date.parse(session.createdAt || session.updatedAt || '');
@@ -31,7 +32,7 @@ export const conversationsSessionStatusFragment: WebviewFragment = {
     }
 
     /** Where the user put this row with 'move to top'. Rows the user never moved
-     * are absent from the list and rank last, so the creation order still decides
+     * are absent from the list and rank last, so the active order still decides
      * for them. */
     function sessionTopRank(sessionId) {
       var rank = sessionMovedToTopIds.indexOf(String(sessionId || ''));
@@ -42,6 +43,27 @@ export const conversationsSessionStatusFragment: WebviewFragment = {
       var byRank = sessionTopRank(a.id) - sessionTopRank(b.id);
       if (byRank) return byRank;
       var delta = getSessionCreatedTimestamp(b) - getSessionCreatedTimestamp(a);
+      if (delta) return delta;
+      var leftId = String(a.id || '');
+      var rightId = String(b.id || '');
+      return leftId < rightId ? -1 : leftId > rightId ? 1 : 0;
+    }
+
+    /** The Host's resting point for a row: its last accepted send or its last
+     * fully finished run. A row without the field sorts as 0, so it lands after
+     * every dated row instead of pretending to be recent. */
+    function getSessionLastCompletedTimestamp(session) {
+      var timestamp = Date.parse(session.lastCompletedAt || '');
+      return Number.isFinite(timestamp) ? timestamp : 0;
+    }
+
+    /** Same rank rule as the creation order, then the resting point newest first.
+     * The id still breaks ties, so equal timestamps never depend on the order the
+     * engine's sort happened to keep. */
+    function compareSessionsByLastCompleted(a, b) {
+      var byRank = sessionTopRank(a.id) - sessionTopRank(b.id);
+      if (byRank) return byRank;
+      var delta = getSessionLastCompletedTimestamp(b) - getSessionLastCompletedTimestamp(a);
       if (delta) return delta;
       var leftId = String(a.id || '');
       var rightId = String(b.id || '');

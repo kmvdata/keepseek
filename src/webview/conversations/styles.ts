@@ -150,6 +150,19 @@ export const conversationsStylesFragment: WebviewFragment = {
       display: block;
     }
 
+    /* The order switch leads the tail group, so it squares itself off exactly
+       like the switches to its right. */
+    .session-menu-order-toggle {
+      display: inline-grid;
+      place-items: center;
+      min-width: 26px;
+      padding: 3px 5px;
+    }
+
+    .session-menu-order-toggle svg {
+      display: block;
+    }
+
     .session-menu-bulk button {
       flex: 1 1 0;
       min-width: 0;

@@ -13,6 +13,10 @@ export const conversationsSessionListFragment: WebviewFragment = {
 
     function openSessionMenu() {
       sessionRangeDays = 1;
+      // The order switch is a view of the open panel only: every open starts from
+      // the creation order, so reopening never surprises the user with a list
+      // sorted by a rule they cannot see.
+      sessionLastCompletedOrder = false;
       sessionMultiSelectMode = false;
       selectedSessionIds.clear();
       editingSessionTitleId = '';
@@ -46,7 +50,8 @@ export const conversationsSessionListFragment: WebviewFragment = {
       // dropped then: syncSessionStatusBadges patches the marker in place instead
       // of rebuilding the row underneath the editor.
       return JSON.stringify([getLanguage(), state.activeSessionId,
-        sessionMultiSelectMode, sessionRangeDays, sessionWithRunOnly, sessionFavoritesOnly, Array.from(selectedSessionIds),
+        sessionMultiSelectMode, sessionRangeDays, sessionWithRunOnly, sessionFavoritesOnly,
+        sessionLastCompletedOrder, Array.from(selectedSessionIds),
         editingSessionTitleId, sessions,
         editingSessionTitleId ? '' : getSessionStatusRenderKey(sessions)]);
     }
@@ -105,11 +110,24 @@ export const conversationsSessionListFragment: WebviewFragment = {
         : '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m3 17 2 2 4-4"/><path d="m3 7 2 2 4-4"/><path d="M13 6h8"/><path d="M13 12h8"/><path d="M13 18h8"/></svg>';
 
       controls.append(rangeSelect);
-      // The date dropdown keeps the leading edge; the switches after it collect
-      // in a tail group pushed to the trailing edge, so the icon-only has-run
-      // switch is right-aligned instead of drifting beside the range select.
+      // The date dropdown keeps the leading edge; the switches collect in a tail
+      // group pushed to the trailing edge, so the icon-only order switch leads
+      // the right-aligned cluster instead of drifting beside the range select.
       var trailingControls = document.createElement('div');
       trailingControls.className = 'session-menu-controls-tail';
+      // The order switch leads the switch group: it shapes the sequence of the
+      // whole list, while the switches to its right narrow which rows appear.
+      // Icon only — the two-way sort glyph reads "in which order", while the
+      // catalogue labels name the order that is currently on.
+      var orderButton = document.createElement('button');
+      orderButton.type = 'button';
+      orderButton.className = 'session-menu-filter session-menu-order-toggle'
+        + (sessionLastCompletedOrder ? ' is-active' : '');
+      orderButton.dataset.sessionAction = 'toggleLastCompletedOrder';
+      orderButton.setAttribute('aria-pressed', sessionLastCompletedOrder ? 'true' : 'false');
+      orderButton.setAttribute('aria-label', t(sessionLastCompletedOrder ? 'sessionOrderByLastCompleted' : 'sessionOrderByCreated'));
+      orderButton.title = t(sessionLastCompletedOrder ? 'sessionOrderByLastCompletedHint' : 'sessionOrderByCreatedHint');
+      orderButton.innerHTML = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M5.5 13.2V3.4"/><path d="M3.2 5.7 5.5 3.4l2.3 2.3"/><path d="M10.5 2.8v9.8"/><path d="M8.2 10.3 10.5 12.6l2.3-2.3"/></svg>';
       // The Host projects a run status for this workspace's rows only, so
       // 'only with a run' filters this project's history and nothing else.
       var withRunOnlyButton = document.createElement('button');
@@ -138,6 +156,7 @@ export const conversationsSessionListFragment: WebviewFragment = {
       favoritesOnlyButton.innerHTML = sessionFavoritesOnly
         ? '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m12 2 3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"/></svg>'
         : '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m12 2 3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"/></svg>';
+      trailingControls.append(orderButton);
       trailingControls.append(withRunOnlyButton);
       trailingControls.append(favoritesOnlyButton);
       trailingControls.append(multiSelectButton);
@@ -295,10 +314,12 @@ export const conversationsSessionListFragment: WebviewFragment = {
       var sessions = Array.isArray(state.sessionSummaries) ? state.sessionSummaries.slice() : [];
       // Favouriting a row is a bookmark, never a move: 'isFavorite' is not a sort
       // key, so the star leaves the row — and the scroll position around it —
-      // exactly where the user clicked it. The one exception is 'move to top': it
-      // reorders this Webview's current list only, so it never writes
-      // 'createdAt'/'updatedAt' and never reaches the session store.
-      sessions.sort(compareSessionsByCreation);
+      // exactly where the user clicked it. The order switch picks between two
+      // keys that both ignore favourites: creation (the default, the record of
+      // what the user started) and the last moment a round finished. 'move to
+      // top' still outranks both, in this Webview's current list only: it writes
+      // no session header, so a reload restores the creation order.
+      sessions.sort(sessionLastCompletedOrder ? compareSessionsByLastCompleted : compareSessionsByCreation);
       return sessions.filter(function(session) {
         // The two switches are switches, not gates: each one admits its own rows
         // and the list shows the union, so turning both on can never hide a row
@@ -434,6 +455,14 @@ export const conversationsSessionListFragment: WebviewFragment = {
       if (action === 'toggleFavoritesOnly') {
         sessionFavoritesOnly = !sessionFavoritesOnly;
         selectedSessionIds.clear();
+        renderSessionMenu();
+        return;
+      }
+
+      if (action === 'toggleLastCompletedOrder') {
+        // Reordering only moves rows: the batch the user already checked stays
+        // checked, so re-sorting never silently drops a selection.
+        sessionLastCompletedOrder = !sessionLastCompletedOrder;
         renderSessionMenu();
         return;
       }

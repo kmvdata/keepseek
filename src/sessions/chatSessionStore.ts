@@ -2,6 +2,7 @@ import { normalizeProviderReplay } from './providerReplayNormalization';
 import { normalizePendingHistoryTruncation } from './historyTruncation';
 import { normalizeUserTaskBudgets } from './userTaskBudget';
 import { normalizeUserTask } from './userTask';
+import { deriveSessionLastCompletedAt } from './sessionActivity';
 import { reconcileExecutionTime } from './executionTimeStats';
 import { normalizeRequestBudget } from '../agent/requestBudget';
 import { normalizeRunDetailsDelegation } from '../agent/logging/subagentDetails';
@@ -1264,7 +1265,10 @@ function toSessionSummary(session: ChatSession, language: KeepseekLanguage): Cha
     workspaceKey: session.workspaceKey,
     workspaceName: session.workspaceName,
     isFavorite: Boolean(session.isFavorite),
-    customTitle: session.customTitle
+    customTitle: session.customTitle,
+    // The one derivation shared with the workspace index: the list's optional
+    // order must never be computed a second way.
+    lastCompletedAt: deriveSessionLastCompletedAt(session) || undefined
   };
 }
 

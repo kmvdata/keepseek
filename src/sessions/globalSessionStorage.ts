@@ -10,6 +10,7 @@ import {
 } from './chatSessionStore';
 import { isRecord } from '../shared/errors';
 import { getHardRetentionCutoff } from './sessionRetention';
+import { deriveSessionLastCompletedAt } from './sessionActivity';
 import { deleteStorageUri, withStorageCoordinator, writeJsonAtomic } from '../shared/atomicStorage';
 import type { StartupPerformanceTrace } from '../shared/startupPerformance';
 import type { ApprovalMode, ChatSession, ChatSessionSummary, WorkspaceSummary } from '../shared/types';
@@ -1033,7 +1034,9 @@ function toSessionSummary(session: ChatSession): ChatSessionSummary {
     workspaceKey: session.workspaceKey,
     workspaceName: session.workspaceName,
     isFavorite: Boolean(session.isFavorite),
-    customTitle: session.customTitle
+    customTitle: session.customTitle,
+    // Same derivation as the session store: one formula, two summary builders.
+    lastCompletedAt: deriveSessionLastCompletedAt(session) || undefined
   };
 }
 
@@ -1047,7 +1050,8 @@ function toPublicSummary(entry: SessionIndexEntry): ChatSessionSummary {
     workspaceKey: entry.workspaceKey,
     workspaceName: entry.workspaceName,
     isFavorite: entry.isFavorite,
-    customTitle: entry.customTitle
+    customTitle: entry.customTitle,
+    lastCompletedAt: entry.lastCompletedAt
   };
 }
 
@@ -1096,11 +1100,17 @@ function normalizeSessionIndexEntry(value: unknown, workspaceKey: string, worksp
   const id = nonEmptyString(value.id);
   if (!id) return undefined;
   const createdAt = isoString(value.createdAt, new Date(0).toISOString());
+  const updatedAt = isoString(value.updatedAt, createdAt);
   return {
     id,
     title: nonEmptyString(value.title) ?? 'New Chat',
     createdAt,
-    updatedAt: isoString(value.updatedAt, createdAt),
+    updatedAt,
+    // Current-format check only: an entry written before this field existed, or
+    // one whose value is not an ISO instant, falls back to `updatedAt` — the
+    // approximate last-touched time the list used to show. The conversation's
+    // next save rewrites the exact value, so no migration pass is needed.
+    lastCompletedAt: isoString(value.lastCompletedAt, updatedAt),
     messageCount: nonNegativeInteger(value.messageCount),
     workspaceKey,
     workspaceName: nonEmptyString(value.workspaceName) ?? workspaceName,

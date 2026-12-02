@@ -1127,6 +1127,13 @@ export interface ChatSessionSummary {
   title: string;
   createdAt: string;
   updatedAt: string;
+  /**
+   * When this conversation last reached a resting point: its last accepted send
+   * or its last fully finished run. Derived by `deriveSessionLastCompletedAt()`,
+   * never the streaming, title or usage churn that moves `updatedAt`. Absence
+   * means the optional history order has no evidence for the row yet.
+   */
+  lastCompletedAt?: string;
   messageCount: number;
   workspaceKey: string;
   workspaceName: string;

@@ -9,6 +9,7 @@ export const conversationsStateFragment: WebviewFragment = {
     let sessionRangeDays = 1;
     let sessionWithRunOnly = false;
     let sessionFavoritesOnly = false;
+    let sessionLastCompletedOrder = false;
     let selectedSessionIds = new Set();
     let editingSessionTitleId = '';
     let sessionMovedToTopIds = [];`.slice(1)
