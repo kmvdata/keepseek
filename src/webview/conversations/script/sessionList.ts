@@ -115,19 +115,26 @@ export const conversationsSessionListFragment: WebviewFragment = {
       // the right-aligned cluster instead of drifting beside the range select.
       var trailingControls = document.createElement('div');
       trailingControls.className = 'session-menu-controls-tail';
-      // The order switch leads the switch group: it shapes the sequence of the
+      // The order button leads the switch group: it shapes the sequence of the
       // whole list, while the switches to its right narrow which rows appear.
-      // Icon only — the two-way sort glyph reads "in which order", while the
-      // catalogue labels name the order that is currently on.
+      // It is an action, not a mode — one click puts the list in "last completed
+      // first" and leaves it there, so there is no pressed state to show and the
+      // glyph never changes. Icon only: the two-way arrows read "in which order".
       var orderButton = document.createElement('button');
       orderButton.type = 'button';
-      orderButton.className = 'session-menu-filter session-menu-order-toggle'
-        + (sessionLastCompletedOrder ? ' is-active' : '');
-      orderButton.dataset.sessionAction = 'toggleLastCompletedOrder';
-      orderButton.setAttribute('aria-pressed', sessionLastCompletedOrder ? 'true' : 'false');
-      orderButton.setAttribute('aria-label', t(sessionLastCompletedOrder ? 'sessionOrderByLastCompleted' : 'sessionOrderByCreated'));
-      orderButton.title = t(sessionLastCompletedOrder ? 'sessionOrderByLastCompletedHint' : 'sessionOrderByCreatedHint');
+      orderButton.className = 'session-menu-filter session-menu-order-toggle';
+      orderButton.dataset.sessionAction = 'sortByLastCompleted';
+      orderButton.setAttribute('aria-label', t('sessionOrderByLastCompleted'));
+      orderButton.title = t('sessionOrderByLastCompletedHint');
       orderButton.innerHTML = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M5.5 13.2V3.4"/><path d="M3.2 5.7 5.5 3.4l2.3 2.3"/><path d="M10.5 2.8v9.8"/><path d="M8.2 10.3 10.5 12.6l2.3-2.3"/></svg>';
+      // The button owns its click the way the row star does: the panel router
+      // stays the general path, but this action must never depend on it.
+      // stopPropagation keeps the two apart, so one click sorts exactly once.
+      orderButton.addEventListener('click', function(event) {
+        event.preventDefault();
+        event.stopPropagation();
+        handleSessionMenuAction(orderButton);
+      });
       // The Host projects a run status for this workspace's rows only, so
       // 'only with a run' filters this project's history and nothing else.
       var withRunOnlyButton = document.createElement('button');
@@ -314,11 +321,12 @@ export const conversationsSessionListFragment: WebviewFragment = {
       var sessions = Array.isArray(state.sessionSummaries) ? state.sessionSummaries.slice() : [];
       // Favouriting a row is a bookmark, never a move: 'isFavorite' is not a sort
       // key, so the star leaves the row — and the scroll position around it —
-      // exactly where the user clicked it. The order switch picks between two
-      // keys that both ignore favourites: creation (the default, the record of
-      // what the user started) and the last moment a round finished. 'move to
-      // top' still outranks both, in this Webview's current list only: it writes
-      // no session header, so a reload restores the creation order.
+      // exactly where the user clicked it. Creation is the default order; one
+      // press of the order button switches this panel to the last moment a full
+      // exchange finished — the send that reached the model, or the point where
+      // the model stopped producing data. 'Move to top' still outranks both, in
+      // this Webview's current list only: it writes no session header, so a
+      // reload restores the creation order.
       sessions.sort(sessionLastCompletedOrder ? compareSessionsByLastCompleted : compareSessionsByCreation);
       return sessions.filter(function(session) {
         // The two switches are switches, not gates: each one admits its own rows
@@ -459,10 +467,11 @@ export const conversationsSessionListFragment: WebviewFragment = {
         return;
       }
 
-      if (action === 'toggleLastCompletedOrder') {
-        // Reordering only moves rows: the batch the user already checked stays
-        // checked, so re-sorting never silently drops a selection.
-        sessionLastCompletedOrder = !sessionLastCompletedOrder;
+      if (action === 'sortByLastCompleted') {
+        // One press is one order, never a second state: the rows are put in
+        // "most recently finished first" and stay there until the panel is
+        // reopened. The selection is kept — this only moves rows.
+        sessionLastCompletedOrder = true;
         renderSessionMenu();
         return;
       }

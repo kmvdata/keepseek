@@ -14,7 +14,6 @@ import * as vscode from './stubs/vscode';
 
 const A = '2024-03-01T00:00:00.000Z';
 const B = '2024-03-01T00:05:00.000Z';
-const C = '2024-03-01T00:20:00.000Z';
 const ENDED = '2024-03-01T00:09:00.000Z';
 
 function sessionWith(messages: unknown[]): ChatSession {
@@ -24,12 +23,13 @@ function sessionWith(messages: unknown[]): ChatSession {
   } as unknown as ChatSession;
 }
 
-/** The order key must come from a finished round, never from streaming churn. */
+/** "A full exchange": the send that reached the model, or the moment the model
+ * stopped producing data. Streaming progress must never move a row. */
 test('last completed only accepts evidence of a finished round', () => {
   assert.equal(deriveSessionLastCompletedAt(sessionWith([
     { id: 'u1', role: 'user', content: 'task', createdAt: A },
     { id: 'a1', role: 'assistant', content: 'done', createdAt: B, runDetails: { endedAt: ENDED } }
-  ])), ENDED, 'runDetails.endedAt is the moment the task really ended');
+  ])), ENDED, 'runDetails.endedAt is the moment the model stopped producing');
 
   assert.equal(deriveSessionLastCompletedAt(sessionWith([
     { id: 'u1', role: 'user', content: 'task', createdAt: A },
@@ -38,7 +38,7 @@ test('last completed only accepts evidence of a finished round', () => {
 
   assert.equal(deriveSessionLastCompletedAt(sessionWith([
     { id: 'u1', role: 'user', content: 'task', createdAt: A },
-    { id: 'a1', role: 'assistant', content: '', createdAt: B, isStreaming: true, runCheckpoint: { status: 'running', updatedAt: C } }
+    { id: 'a1', role: 'assistant', content: '', createdAt: B, isStreaming: true, runCheckpoint: { status: 'running', updatedAt: ENDED } }
   ])), A, 'a streaming turn is skipped, so the row keeps the send that started it');
 
   assert.equal(deriveSessionLastCompletedAt(sessionWith([])), '', 'no evidence invents no time');
@@ -47,28 +47,33 @@ test('last completed only accepts evidence of a finished round', () => {
   ])), B, 'a finished round without an end record falls back to its own timestamp');
 });
 
-/** The switch belongs to the trailing cluster and must not repeat the history clock. */
-test('the order switch sits in the trailing group with a sort glyph', () => {
+/** One click is one sort: the button has no pressed state and never toggles back. */
+test('the order button is a one-shot sort action in the trailing group', () => {
   const script = getScript();
   assert.doesNotThrow(() => new Function(script), 'the generated webview script must compile');
   assert.equal(script.split('function compareSessionsByLastCompleted(').length - 1, 1, 'the second comparator is declared once');
   assert.match(script, /sessions\.sort\(sessionLastCompletedOrder \? compareSessionsByLastCompleted : compareSessionsByCreation\);/u);
   assert.ok(script.includes('controls.append(rangeSelect);'), 'the range dropdown keeps the leading edge alone');
-  assert.ok(!script.includes('controls.append(orderButton, rangeSelect);'), 'the order switch left the leading edge');
+  assert.ok(!script.includes('controls.append(orderButton, rangeSelect);'), 'the order button left the leading edge');
 
   const tail = script.slice(script.indexOf("trailingControls.className = 'session-menu-controls-tail';"), script.indexOf('sessionMenu.append(controls);'));
-  assert.ok(tail.indexOf('trailingControls.append(orderButton);') >= 0, 'the order switch is part of the trailing group');
-  assert.ok(tail.indexOf('trailingControls.append(orderButton);') < tail.indexOf('trailingControls.append(withRunOnlyButton);'), 'the order switch leads the group and precedes the has-run switch');
+  assert.ok(tail.indexOf('trailingControls.append(orderButton);') >= 0, 'the order button is part of the trailing group');
+  assert.ok(tail.indexOf('trailingControls.append(orderButton);') < tail.indexOf('trailingControls.append(withRunOnlyButton);'), 'the order button leads the group and precedes the has-run switch');
 
   const glyphStart = script.indexOf('orderButton.innerHTML');
   const glyph = script.slice(glyphStart, script.indexOf('\n', glyphStart));
   assert.ok(!glyph.includes('<circle'), 'the sort glyph must not reuse the history clock');
   assert.ok(glyph.includes('<path'), 'the sort glyph draws its arrows inline');
-  assert.match(script, /orderButton\.setAttribute\('aria-pressed', sessionLastCompletedOrder \? 'true' : 'false'\);/u);
-  assert.doesNotMatch(script, /orderButton\.textContent/u, 'the switch is icon-only');
 
-  assert.equal(script.split('sessionLastCompletedOrder = false;').length - 1, 1, 'opening the panel resets the order to creation');
-  assert.match(script, /sessionWithRunOnly, sessionFavoritesOnly,\s*sessionLastCompletedOrder, Array\.from\(selectedSessionIds\),/u, 'the order switch is part of the render key');
+  assert.match(script, /orderButton\.className = 'session-menu-filter session-menu-order-toggle';/u, 'the button carries no state class');
+  assert.doesNotMatch(script, /orderButton\.setAttribute\('aria-pressed'/u, 'a one-shot action announces no pressed state');
+  assert.doesNotMatch(script, /orderButton\.textContent/u, 'the button is icon-only');
+  assert.match(script, /orderButton\.dataset\.sessionAction = 'sortByLastCompleted';/u);
+
+  assert.match(script, /if \(action === 'sortByLastCompleted'\) \{[\s\S]*?sessionLastCompletedOrder = true;/u, 'one click sets the order instead of flipping a mode');
+  assert.doesNotMatch(script, /sessionLastCompletedOrder = !sessionLastCompletedOrder/u, 'there is no second state to flip back to');
+  assert.equal(script.split('sessionLastCompletedOrder = false;').length - 1, 1, 'opening the panel starts from the creation order');
+  assert.match(script, /sessionWithRunOnly, sessionFavoritesOnly,\s*sessionLastCompletedOrder, Array\.from\(selectedSessionIds\),/u, 'the order is part of the render key');
 
   assert.ok(script.indexOf('function compareSessionsByLastCompleted(') < script.indexOf('function renderSessionMenu()'), 'the comparator is declared before the render path uses it');
 
@@ -79,7 +84,7 @@ test('the order switch sits in the trailing group with a sort glyph', () => {
   assert.deepEqual([...counts].filter(([, count]) => count > 1), [], 'every module-scope identifier is declared once');
 });
 
-test('the order switch styles sit between the icon toggles and the bulk row', () => {
+test('the order button styles sit between the icon toggles and the bulk row', () => {
   const styles = getStyles();
   const favoritesSvg = styles.indexOf('.session-menu-favorites-toggle svg {');
   const orderRule = styles.indexOf('.session-menu-order-toggle {');
@@ -92,20 +97,18 @@ test('the order switch styles sit between the icon toggles and the bulk row', ()
   assert.ok(!bulk.includes('display: block;'), 'the bulk row is not blocked out');
 });
 
-test('both catalogues name the two orders and keep the empty-state copy', () => {
+test('both catalogues name the action and keep the empty-state copy', () => {
   const zh = WEBVIEW_TRANSLATIONS['zh-CN'];
   const en = WEBVIEW_TRANSLATIONS.en;
   for (const catalog of [zh, en]) {
-    assert.ok(catalog.sessionOrderByLastCompleted, 'the sort-by-completion label exists');
-    assert.ok(catalog.sessionOrderByCreated, 'the sort-by-creation label exists');
-    assert.ok(catalog.sessionOrderByLastCompletedHint, 'the completion tooltip exists');
-    assert.ok(catalog.sessionOrderByCreatedHint, 'the creation tooltip exists');
+    assert.ok(catalog.sessionOrderByLastCompleted, 'the action label exists');
+    assert.ok(catalog.sessionOrderByLastCompletedHint, 'the action tooltip exists');
     assert.ok(catalog.sessionFavoritesOnlyEmpty, 'the favourites empty state survives');
     assert.ok(catalog.sessionFavoritesOrRunOnlyEmpty, 'the union empty state survives');
   }
   assert.equal(zh.sessionFavoritesOrRunOnlyEmpty, '没有关注或有运行记录的会话');
   assert.equal(en.sessionFavoritesOrRunOnlyEmpty, 'No favorite or run sessions');
-  assert.notEqual(zh.sessionOrderByCreatedHint, en.sessionOrderByCreatedHint);
+  assert.notEqual(zh.sessionOrderByLastCompletedHint, en.sessionOrderByLastCompletedHint);
 });
 
 /** The index is the only durable home for the order key. */
@@ -125,6 +128,6 @@ test('the index persists the order key and restores it after a restart', async (
   });
 
   const loaded = await new GlobalSessionStorage(vscode.Uri.file(root)).loadWorkspace(scope);
-  const restored = loaded.sessionSummaries.find(summary => summary.id === 'finished');
+  const restored = (loaded.sessionSummaries ?? []).find(summary => summary.id === 'finished');
   assert.equal(restored?.lastCompletedAt, ENDED, 'the exact completed instant survives the restart');
 });

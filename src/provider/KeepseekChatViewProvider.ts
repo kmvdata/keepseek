@@ -4088,6 +4088,12 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private reportSessionPreparationFailure(sessionId: string, error: unknown): void {
+    // A superseded context is a normal take-over, not a failure: a newer
+    // preparation already owns this session (or the user already moved on to
+    // another one) and converges on its own. Reporting it would show
+    // "Session preparation failed" for an operation that is supposed to be
+    // silently replaced, so the composer must never see it as a blocker.
+    if (isSupersededContextError(error)) return;
     this.interactionFailure = { sessionId, message: (this.language === 'en' ? 'Session preparation failed: ' : '会话准备失败：') + getErrorMessage(error) };
     vscode.window.showErrorMessage(this.interactionFailure.message);
   }
@@ -8246,7 +8252,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     settings?: Partial<AgentSettings>,
     options?: {
       interactionOperation?: InteractionOperation;
-      /** Reports the persisted user message id so the interface retires its echo. */
+      /** Reports the accepted user message id so the interface retires its echo. */
       onSubmissionAccepted?: (userMessageId: string) => void;
       replaceMessageId?: string;
       attachments?: MessageAttachment[];
@@ -8698,8 +8704,12 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       }
       capOversizedFirstUserProviderContent(activeSession);
       activeSession.updatedAt = now;
-      await this.sessionStore.persist();
+      // Report the accepted id before the durable write: the message is already in
+      // this session's array, so the interface retires its optimistic echo before
+      // any snapshot carrying the persisted row arrives. Persisting first let one
+      // render show the same submit twice (echo + snapshot row) indefinitely.
       options?.onSubmissionAccepted?.(userMessage.id);
+      await this.sessionStore.persist();
       try {
         const titleSubmission = captureSessionTitleSubmission(activeSession.id, userMessage);
         if (titleSubmission && !activeSession.customTitle && !activeSession.autoTitle?.stopped
