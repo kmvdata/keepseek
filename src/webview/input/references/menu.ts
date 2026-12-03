@@ -587,6 +587,11 @@ export const referenceMenuImplementationFragment: WebviewFragment = {
         insertReferenceResourceAtIndex(activeReferenceIndex);
       }
 
+      function requestReferenceTargetSave(reference) {
+        if (!reference || reference.kind === 'directory' || !reference.path) { return; }
+        vscode.postMessage({ type: 'saveReferenceTargets', paths: [reference.path] });
+      }
+
       function insertReferenceResourceAtIndex(index) {
         if (!canChangeContext()) { return; }
         var entries = getReferenceMenuEntries();
@@ -623,6 +628,7 @@ export const referenceMenuImplementationFragment: WebviewFragment = {
           fragment.append(document.createTextNode(referenceToPlainText(reference)));
           appendReferenceBoundarySpace(fragment);
           insertFragmentAtRange(range, fragment);
+          requestReferenceTargetSave(reference);
           closeReferenceMenu(true);
           setComposerStatus(reference.kind === 'directory' ? t('insertedDirectoryReference') : t('insertedFileReference'));
           return;
@@ -631,6 +637,7 @@ export const referenceMenuImplementationFragment: WebviewFragment = {
         fragment.append(createReferenceLink(reference));
         appendReferenceBoundarySpace(fragment);
         insertFragmentAtRange(range, fragment);
+        requestReferenceTargetSave(reference);
         closeReferenceMenu(true);
         setComposerStatus(reference.kind === 'directory' ? t('insertedDirectoryReference') : t('insertedFileReference'));
       }

@@ -163,6 +163,7 @@ import { expandPromptReferencesInPrompt } from '../context/references/promptRefe
 import { resolveReferenceInlineLimits } from '../context/references/referenceInlineBudget';
 import { resolvePluginSkillReferences } from '../context/references/skillReference';
 import { getWorkspaceReferenceResources } from '../context/references/referenceResources';
+import { saveDirtyReferenceDocument } from '../context/references/referenceDocumentSave';
 import { getHtmlForWebview } from '../webview/html';
 import type { StartupPerformanceTrace } from '../shared/startupPerformance';
 import { ContextUsageEstimateCache, createContextUsageCacheKey } from '../agent/contextUsageCache';
@@ -266,6 +267,8 @@ const STARTUP_COMPOSER_PROJECTION_TIMEOUT_MS = 600;
 const MAX_DELETE_CONFIRMATION_PATHS = 10;
 /** Session-scoped copies of dropped files that carried no absolute path. */
 const DROPPED_FILE_REFERENCE_STORAGE_DIR = 'dropped-file-references';
+/** A save that hangs may delay, but never block, a reference insert or a send. */
+const REFERENCE_DOCUMENT_SAVE_TIMEOUT_MS = 2_000;
 const SESSION_STORAGE_KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/u;
 /** One preview response materializes at most this many images. */
 const MESSAGE_IMAGE_PREVIEW_BATCH_LIMIT = 64;
@@ -1489,6 +1492,9 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
 
     await this.reveal();
     await this.authorizeExternalReferenceUri(editor.document.uri);
+    // The reference expands from the editor buffer, so persist that buffer before
+    // the chip reaches the composer.
+    await this.saveReferencedDocumentPaths([path]);
     this.postToWebview({ type: 'insertFileReference', path, startLine, endLine, startColumn, endColumn });
   }
 
@@ -1547,6 +1553,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       await this.reveal();
       for (const file of files) {
         await this.authorizeExternalReferenceUri(file);
+        // An Explorer entry can be a dirty editor buffer; save it before inserting.
+        await this.saveReferencedDocumentPaths([file.fsPath]);
         this.postToWebview({
           type: 'insertFileReference',
           path: file.fsPath,
@@ -1674,6 +1682,9 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
           });
           continue;
         }
+        // No save here: this is the external picker, whose paths are authorized as
+        // read-only external references. Only composer entries backed by a workspace
+        // buffer (selection, Explorer, @ menu, submit fallback) save a dirty document.
         await this.authorizeExternalReferenceUri(uri);
         this.postToWebview({ type: 'insertFileReference', path: uri.fsPath, startLine: 0, endLine: 0 });
       }
@@ -1758,6 +1769,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         const fileUri = vscode.Uri.joinPath(fileDir, fileName);
         await vscode.workspace.fs.writeFile(fileUri, bytes);
         await this.authorizeExternalReferenceUri(fileUri);
+        // No save: the host just wrote this copy under globalStorage, so no user
+        // editor buffer stands behind it (and it must never become a save target).
         this.postToWebview({
           type: 'insertFileReference',
           path: fileUri.fsPath,
@@ -1832,12 +1845,42 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
 
     await this.reveal();
     await this.authorizeExternalReferenceUri(fileUri);
+    // No save: this is a host-written snapshot of a terminal/debug/output
+    // selection, not a workspace editor buffer the user can dirty.
     this.postToWebview({
       type: 'insertFileReference',
       path: fileUri.fsPath,
       startLine: 0,
       endLine: 0
     });
+  }
+
+  /**
+   * Saves the open, dirty, in-workspace documents behind composer reference paths.
+   *
+   * A reference inserts once and a submission saves again, because a typed or
+   * pasted path never passes an insert entry. The list is taken as-is: no dedup,
+   * no conflict checks. saveDirtyReferenceDocument owns every condition and
+   * swallows its own failures; nothing here is reported, retried, or escalated.
+   * The deadline only bounds the waiter, so a stuck document.save() can keep
+   * running without holding up the insertion or the send.
+   */
+  private async saveReferencedDocumentPaths(paths: readonly string[]): Promise<void> {
+    const candidates = Array.isArray(paths) ? paths.filter((path): path is string => typeof path === 'string' && path.length > 0) : [];
+    if (!candidates.length) return;
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        (async () => {
+          for (const path of candidates) {
+            try { await saveDirtyReferenceDocument(vscode.Uri.file(path)); } catch { /* silent by contract */ }
+          }
+        })(),
+        new Promise<void>((resolve) => { deadline = setTimeout(resolve, REFERENCE_DOCUMENT_SAVE_TIMEOUT_MS); })
+      ]);
+    } finally {
+      if (deadline) clearTimeout(deadline);
+    }
   }
 
   /**
@@ -2086,6 +2129,13 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     let promptAttachments: MessageAttachment[] | undefined;
     try {
       promptAttachments = await this.intakePromptImages(message.attachments, sessionId);
+      // Fallback save for a typed or pasted reference that never passed an insert
+      // entry. It runs before expansion and never blocks the send.
+      await this.saveReferencedDocumentPaths(
+        (message.references ?? [])
+          .filter((reference) => reference?.kind !== 'directory')
+          .map((reference) => reference.path)
+      );
       await this.sendPrompt(message.prompt, message.sourceId, message.modelId, message.settings, {
         ...(message.type === 'editUserPrompt' ? { replaceMessageId: message.messageId } : {}),
         references: message.references, skillIds: message.skillIds, attachments: promptAttachments,
@@ -2545,6 +2595,11 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         return;
       case 'insertDroppedFileReferences':
         await this.insertDroppedFileReferencesToInput(message.files, message.sessionId);
+        return;
+      case 'saveReferenceTargets':
+        // The @ menu inserts locally in the webview; this one message is the
+        // host's only notice that a workspace buffer is now referenced.
+        await this.saveReferencedDocumentPaths(message.paths);
         return;
       case 'stageComposerImage':
         await this.stageComposerImage(message);
