@@ -6,6 +6,8 @@ export const dragDropDeclarationFragment: WebviewFragment = {
       var dropZone = promptInput.closest('.composer-input-inner') || promptInput;
       var dropArea = promptInput.closest('.composer-input-wrap') || dropZone;
       var dragDepth = 0;
+      // TEMPORARY diagnostic gate for the Windows image-drag investigation.
+      var dragProbeSent = false;
 `.slice(1)
 };
 
@@ -248,6 +250,26 @@ export const dragDropBindingsFragment: WebviewFragment = {
       document.addEventListener('dragenter', function (e) {
         e.preventDefault();
         e.stopPropagation();
+        // TEMPORARY: proves whether an OS drag reaches the webview at all, even
+        // when no drop ever follows. One line per drag session.
+        if (!dragProbeSent) {
+          dragProbeSent = true;
+          var probeTypes = '';
+          try {
+            probeTypes = e.dataTransfer && e.dataTransfer.types
+              ? Array.prototype.join.call(e.dataTransfer.types, ',')
+              : '';
+          } catch (probeError) { probeTypes = 'unreadable'; }
+          vscode.postMessage({
+            type: 'imageDragDiagnostics',
+            phase: 'dragenter',
+            inside: isInsideDropArea(e.target),
+            fileCount: e.dataTransfer && e.dataTransfer.files ? e.dataTransfer.files.length : -1,
+            itemCount: e.dataTransfer && e.dataTransfer.items ? e.dataTransfer.items.length : -1,
+            types: probeTypes,
+            sessionId: state.activeSessionId
+          });
+        }
         if (isInsideDropArea(e.target)) {
           dragDepth += 1;
           setDragOver(true);
@@ -261,6 +283,7 @@ export const dragDropBindingsFragment: WebviewFragment = {
           dragDepth = Math.max(0, dragDepth - 1);
           if (dragDepth === 0 || !isInsideDropArea(e.relatedTarget)) {
             dragDepth = 0;
+            dragProbeSent = false;
             setDragOver(false);
           }
         }
@@ -271,6 +294,26 @@ export const dragDropBindingsFragment: WebviewFragment = {
         e.stopPropagation();
         setDragOver(false);
         dragDepth = 0;
+        dragProbeSent = false;
+        // TEMPORARY diagnostic for the Windows image-drag investigation: report
+        // the drop even when it lands outside the composer, so a missing line
+        // means the event never reached the webview at all.
+        var diagTransfer = e.dataTransfer;
+        var diagTypes = '';
+        try {
+          diagTypes = diagTransfer && diagTransfer.types
+            ? Array.prototype.join.call(diagTransfer.types, ',')
+            : '';
+        } catch (error) { diagTypes = 'unreadable'; }
+        vscode.postMessage({
+          type: 'imageDragDiagnostics',
+          phase: 'drop',
+          inside: isInsideDropArea(e.target),
+          fileCount: diagTransfer && diagTransfer.files ? diagTransfer.files.length : -1,
+          itemCount: diagTransfer && diagTransfer.items ? diagTransfer.items.length : -1,
+          types: diagTypes,
+          sessionId: state.activeSessionId
+        });
 
         if (!isInsideDropArea(e.target)) { return; }
 

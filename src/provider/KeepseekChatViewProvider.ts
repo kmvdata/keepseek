@@ -32,6 +32,8 @@ import { executionSegmentId, taskForSegment, taskGoal, taskUserMessages, type Us
 import { executionTimeView, reconcileExecutionTime, UserTaskClock } from '../sessions/executionTimeStats';
 import { createRunCheckpoint, inheritTaskBudget, checkpointCopy, endpointHash, getCheckpointPluginSnapshot, grantCheckpointToolBudgetSegment, isResumableToolBudgetCheckpoint, recoverNoProgressWithUserTurn, recoveryBlocker, type RunCheckpoint } from '../agent/runCheckpoint';
 import { createHash, randomUUID } from 'node:crypto';
+import { appendFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { getExplorerFileUris, getFileReferenceAuthorizationKey, resolveFileReferenceUri } from '../context/references/fileReference';
@@ -463,7 +465,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   private readonly taskPlansBySession = new Map<string, TaskPlan>();
   private readonly repairLoopsBySession = new Map<string, RepairLoopState>();
   private readonly currentRunContextsBySession = new Map<string, CurrentRunContext>();
-  /** 会话冻结的 slim 工具集（首轮确定后跨轮复用，保证 tools schema 前缀稳定） */
+  /** 会话冻结 slim 工具集（首轮确定后跨轮复用，保证 tools schema 前缀稳定。*/
   private readonly slimToolNamesBySession = new Map<string, string[]>();
   private readonly authorizedExternalReferenceUris = new Set<string>();
   private readonly authorizedExternalReadRoots = new Set<string>();
@@ -597,7 +599,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
    *
    * Display-only, like the rest of this projection: a run the user left in the
    * history list reads as "no conclusion", so the row is idle. Only the projection
-   * is affected — `session.messages` stays append-only and the checkpoint it
+   * is affected  `session.messages` stays append-only and the checkpoint it
    * suppressed is still the recovery state. Live signals (running/waiting) never
    * pass through here, so a new run reappears immediately while a dismissed
    * finished one stays gone after a reload.
@@ -712,14 +714,14 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
    * Stop what one session is running and drop what it still asks the user.
    *
    * Session-scoped on purpose. `abortPrompt()` is the viewed session's Stop and it
-   * revokes project-wide authority — external grants, the validation registry, the
-   * command batch — which would hit sessions running in parallel. Every step here
+   * revokes project-wide authority  external grants, the validation registry, the
+   * command batch  which would hit sessions running in parallel. Every step here
    * is gated on this session owning the facility, so only its own authority is
    * spent. Nothing is applied, executed or written to the workspace: drafts are
    * discarded and commands are rejected, never approved.
    */
   private async stopSessionRunWork(sessionId: string): Promise<void> {
-    // ① Commands. The batch and the executor are host-wide, so the batch may only
+    //  Commands. The batch and the executor are host-wide, so the batch may only
     //    be cancelled when it belongs to this session, and the running command may
     //    only be cancelled when this session owns it.
     if (this.draftRunBatches.state?.sessionId === sessionId) this.draftRunBatches.cancel();
@@ -727,7 +729,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       this.draftRuns.cancel(this.activeDraftRunId);
     }
 
-    // ② Background repair run: the same ownership rule. Its outcome note is
+    //  Background repair run: the same ownership rule. Its outcome note is
     //    append-only history, so it is only added for the session in view.
     const backgroundRun = this.backgroundRunCoordinator.getActiveRun();
     if (backgroundRun?.sessionId === sessionId && backgroundRun.status !== 'completed'
@@ -738,23 +740,23 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       }
     }
 
-    // ③ This session's own agent run. The controller is read from the per-session
+    //  This session's own agent run. The controller is read from the per-session
     //    map: `abortControllerFor()` falls back to the viewed session's controller
     //    for an unknown id, which would abort an unrelated conversation.
     const controller = this.runAbortControllers.get(sessionId);
     if (controller && !controller.signal.aborted) controller.abort();
     this.sessionRuns.forceRelease(sessionId);
 
-    // ④ Pending work still owed to the user. Both stores persist on a debounce, so
+    //  Pending work still owed to the user. Both stores persist on a debounce, so
     //    the flush is what stops the cards coming back after a reload.
     this.changeSets.discardPendingForSession(sessionId);
     this.draftRuns.rejectPendingForSession(sessionId);
     await this.changeSets.flush();
     await this.draftRuns.flush();
 
-    // ⑤ A blocked repair loop is the other source of "waiting", and it is durable,
+    //  A blocked repair loop is the other source of "waiting", and it is durable,
     //    so dropping the drafts is not enough. `stopReason` keeps its existing
-    //    vocabulary — why the row left is the header marker's story, not a new
+    //    vocabulary  why the row left is the header marker's story, not a new
     //    stop reason.
     const session = this.sessionStore.getSessionById(sessionId);
     const repairLoop = this.repairLoopsBySession.get(sessionId) ?? session?.repairLoop;
@@ -857,8 +859,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
    *
    * Synchronous by contract: a side effect must never slip between the check
    * and the operation it guards. It therefore reads the in-memory lease mirror
-   * and never awaits. The asynchronous half — acquiring, renewing and
-   * releasing the durable lease — happens in `writeLeaseRegistry`, and the
+   * and never awaits. The asynchronous half  acquiring, renewing and
+   * releasing the durable lease  happens in `writeLeaseRegistry`, and the
    * mirror is updated before the guarded work starts.
    *
    * Without a loaded lease the gate stays permissive, preserving behaviour for
@@ -1080,7 +1082,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
    *
    * This has to be turn state, not a reading of the history: `lastUserSelectedPrompt`
    * looks only at the last user message, so once a gen-prompt turn was submitted
-   * every later boundary kept believing the session was still inside it — the
+   * every later boundary kept believing the session was still inside it  the
    * receipt outlived the turn, and the drafts prepared before it were vetoed
    * forever. The entry is written when the turn starts and removed when it
    * settles; an unsettled run therefore still blocks writes (the safety property)
@@ -1128,9 +1130,9 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   private deferredContinuationFallback: ReturnType<typeof setTimeout> | undefined;
   private liveContextUsage: ContextUsageEstimate | undefined;
   private liveTurnUsage: TurnUsageStats | undefined;
-  /** 防并发：同一 Provider 同时只允许一个余额刷新流程；限流按来源全局共享。 */
+  /** 防并发：同一 Provider 同时只允许一个余额刷新流程；限流按来源全局共享。*/
   private balanceRefreshPromise: Promise<void> | undefined;
-  /** 来源隔离的全局余额 store：同一来源跨 workspace/window 共享快照与限流。 */
+  /** 来源隔离的全局余额 store：同一来源 workspace/window 共享快照与限流。*/
   private readonly balanceStore: GlobalBalanceStore;
   /**
    * Session that owns the currently running task. Run state (activity, busy, live
@@ -1536,7 +1538,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   public async insertExplorerFileToInput(uri?: vscode.Uri, selectedUris?: vscode.Uri[]): Promise<void> {
     let targetUris = getExplorerFileUris(uri, selectedUris);
     if (!targetUris.length) {
-      // Keybinding invocation — no context-menu arguments. Fall back to the active editor's file,
+      // Keybinding invocation  no context-menu arguments. Fall back to the active editor's file,
       // which matches the Explorer selection when the user single-clicked it (preview mode).
       const editor = vscode.window.activeTextEditor;
       if (editor && editor.document.uri.scheme !== 'output' && editor.document.uri.scheme !== 'debug') {
@@ -1777,9 +1779,31 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
    * magic bytes re-sniffed, then handed over once and staged like a picked
    * image. Nothing is authorized, written to disk, traced or persisted here.
    */
+  /**
+   * TEMPORARY: append one JSON line to a diagnostic file under the OS temp
+   * directory. Extension-host console output never reaches VS Code's log files,
+   * so the Windows image-drag investigation reads this file instead.
+   */
+  private traceImageDrag(event: string, detail: unknown): void {
+    try {
+      appendFileSync(path.join(tmpdir(), 'keepseek-image-drag.log'),
+        JSON.stringify({ at: new Date().toISOString(), event, detail }) + '\n', 'utf8');
+    } catch {
+      // Diagnostics must never change behavior.
+    }
+  }
+
   public async ingestComposerImagePathsToInput(paths: string[], sessionId?: string): Promise<void> {
     const requestedSessionId = typeof sessionId === 'string' ? sessionId.trim() : '';
+    // TEMPORARY diagnostics for the Windows image-drag investigation.
+    this.traceImageDrag('ingest_request', {
+      requestedSessionId,
+      activeSessionId: this.sessionStore.activeSessionId,
+      count: Array.isArray(paths) ? paths.length : -1,
+      paths: Array.isArray(paths) ? paths : []
+    });
     if (!requestedSessionId || requestedSessionId !== this.sessionStore.activeSessionId) {
+      this.traceImageDrag('ingest_session_mismatch', { requestedSessionId });
       return;
     }
     if (!Array.isArray(paths) || !paths.length) {
@@ -1813,6 +1837,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
           uri = vscode.Uri.file(trimmedPath);
         }
         if (!uri) {
+          this.traceImageDrag('ingest_unresolved', { path: trimmedPath });
           unreadable += 1;
           continue;
         }
@@ -1825,11 +1850,13 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         let stat: vscode.FileStat;
         try {
           stat = await vscode.workspace.fs.stat(uri);
-        } catch {
+        } catch (error) {
+          this.traceImageDrag('ingest_stat_failed', { uri: uri.toString(), message: getErrorMessage(error) });
           unreadable += 1;
           continue;
         }
         if (stat.type !== vscode.FileType.File) {
+          this.traceImageDrag('ingest_not_file', { uri: uri.toString() });
           unreadable += 1;
           continue;
         }
@@ -1841,6 +1868,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
           continue;
         }
         if (route.kind !== 'probe_image') {
+          this.traceImageDrag('ingest_route', { route: route.kind, name });
           unreadable += 1;
           continue;
         }
@@ -1848,7 +1876,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         let imageBytes: Uint8Array;
         try {
           imageBytes = await vscode.workspace.fs.readFile(uri);
-        } catch {
+        } catch (error) {
+          this.traceImageDrag('ingest_read_failed', { uri: uri.toString(), message: getErrorMessage(error) });
           unreadable += 1;
           continue;
         }
@@ -1860,9 +1889,11 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         }
         const mimeType = sniffImageMimeType(imageBytes);
         if (!mimeType) {
+          this.traceImageDrag('ingest_not_image', { name });
           unreadable += 1;
           continue;
         }
+        this.traceImageDrag('ingest_post', { name, bytes: imageBytes.byteLength });
         this.postToWebview({
           type: 'insertComposerImage',
           name,
@@ -2186,7 +2217,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
 
   /** Staged copies and dropped-file copies belong to the session, not to the
    * source file: deleting the session reclaims them, deleting the source never
-   * does. Best effort — a deletion flow must not fail on cleanup. */
+   * does. Best effort  a deletion flow must not fail on cleanup. */
   private async forgetSessionAttachments(sessionId: string): Promise<void> {
     await this.composerImageStaging().deleteSession(sessionId);
     const sessionKey = typeof sessionId === 'string' ? sessionId.trim() : '';
@@ -2470,7 +2501,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         return;
       }
       case 'refreshBalance':
-        // 用量统计界面弹出时触发:不 force,遵守 60s 限流,1 分钟内只真正请求一次。
+        // 用量统计界面弹出时触。 force,遵守 60s 限流,1 分钟内只真正请求一次。
         void this.refreshBalance({ force: false });
         return;
       case 'abortPrompt':
@@ -2801,12 +2832,17 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       case 'ingestComposerImagePaths':
         await this.ingestComposerImagePathsToInput(message.paths, message.sessionId);
         return;
+      case 'imageDragDiagnostics':
+        // TEMPORARY diagnostic for the Windows image-drag investigation.
+        this.traceImageDrag('drop_diagnostic', message);
+        return;
       case 'saveReferenceTargets':
         // The @ menu inserts locally in the webview; this one message is the
         // host's only notice that a workspace buffer is now referenced.
         await this.saveReferencedDocumentPaths(message.paths);
         return;
       case 'stageComposerImage':
+        this.traceImageDrag('stage_image', { clientId: message.clientId, sessionId: message.sessionId });
         await this.stageComposerImage(message);
         return;
       case 'requestReferenceResources':
@@ -3753,8 +3789,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
 
   /**
    * “已用”跟随压缩后的下一次请求投影。压缩会在阈值处移出已摘要历史，因此这里只记录
-   * 最近一次观测、不再取历史最大值（取最大值会让百分比在压缩后仍停在 100%）。
-   * 上下文前缀或压缩状态变化时，缓存仍然直接作废（见各项 `contextUsage = undefined`）。
+   * 最近一次观测、不再取历史最大值（取最大值会让百分比在压缩后仍停 100%）。
+   * 上下文前缀或压缩状态变化时，缓存仍然直接作废（见各 `contextUsage = undefined`）。
    */
   private updateActiveSessionContextUsage(usage: ContextUsageEstimate | undefined): void {
     if (!usage) {
@@ -4069,8 +4105,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   /**
-   * 显示口径不变量：只有真实发送给 provider 的字节才算“已用”。未交互会话一个字节都还
-   * 没有发出，因此返回归零的估算（仅保留窗口上限），避免把尚未发送的系统提示词与动态
+   * 显示口径不变量：只有真实发送给 provider 的字节才算“已用”。未交互会话一个字节都
+   * 没有发出，因此返回归零的估算（仅保留窗口上限），避免把尚未发送的系统提示词与动。
    * 上下文前缀显示成已用。
    */
   private contextUsageForSessionDisplay(
@@ -5970,7 +6006,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
 
     const apiKey = source.apiKey.trim();
     if (!apiKey) {
-      // 无 API key：保留当前来源余额快照，只刷新 UI。
+      //  API key：保留当前来源余额快照，只刷 UI。
       if (options.post !== false) {
         this.postState();
       }
@@ -5986,7 +6022,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       scope
     ))) {
       if (options.post !== false) {
-        // 未到期：不请求，但把磁盘上的最新共享记录同步进内存并推给 UI。
+        // 未到期：不请求，但把磁盘上的最新共享记录同步进内存并推 UI。
         this.postState();
       }
       return;
@@ -6032,8 +6068,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       if (!uri || vscode.workspace.getWorkspaceFolder(uri)) {
         continue;
       }
-      // R2：一次 stat 决定条目归属。目录进 roots（只派生子树只读），其他一律
-      // 进 files（只等于本身）；两者都保留，谁也不能代替谁。
+      // R2：一 stat 决定条目归属。目录进 roots（只派生子树只读），其他一。
+      //  files（只等于本身）；两者都保留，谁也不能代替谁。
       const key = getFileReferenceAuthorizationKey(uri);
       const type = await this.readReferenceTargetType(uri);
       if (type === vscode.FileType.Directory) {
@@ -6060,16 +6096,16 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   /**
-   * 硬边界：扩展自己的 globalStorage（拖入副本、图片暂存）永远不能成为授权根。
+   * 硬边界：扩展自己 globalStorage（拖入副本、图片暂存）永远不能成为授权根。
    * 那些副本不是用户引用的真实文件，把它们当根会把整个存储子树变成可读。
-   * 用 Uri.path（始终是斜杠分隔）比较，不依赖平台分隔符。
+   *  Uri.path（始终是斜杠分隔）比较，不依赖平台分隔符。
    */
   private isForbiddenExternalReadRoot(uri: vscode.Uri): boolean {
     if (uri.scheme !== 'file' || this.globalStorageUri.scheme !== 'file') {
       return true;
     }
-    // 盘符大小写不构成不同的路径：Uri.file(fsPath) 归一化会小写化 Windows 盘符，
-    // 而 Uri.parse/历史 URI 可能保留原大小写。边界判定在 Windows 上折叠大小写，
+    // 盘符大小写不构成不同的路径：Uri.file(fsPath) 归一化会小写 Windows 盘符。
+    //  Uri.parse/历史 URI 可能保留原大小写。边界判定在 Windows 上折叠大小写。
     // 其余平台保持精确比较；否则归一化后的目标会绕过 globalStorage 禁止根。
     const fold = (value: string): string => process.platform === 'win32' ? value.toLowerCase() : value;
     const target = fold(uri.path);
@@ -6078,15 +6114,15 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   /**
-   * 用户显式引用入口（R1）：工作区内直接短路；外部目标先做一次 stat 再归类。
+   * 用户显式引用入口（R1）：工作区内直接短路；外部目标先做一 stat 再归类。
    *
-   * 目录只进 roots（R2：等于其子树只读），其余进 files（只等于本身）；stat 失败
+   * 目录只进 roots（R2：等于其子树只读），其余 files（只等于本身）；stat 失败
    * 按文件处理，保留既有行为。globalStorage 下的副本目录永远不是授权根。
    */
   private async authorizeExternalReferenceUri(uri: vscode.Uri): Promise<void> {
-    // 授权键与解析键必须同源构造：file: URI 统一经 Uri.file(fsPath) 重建，
-    // 否则 Windows 盘符大小写/分隔符会让同一条引用在授权集合与解析结果之间
-    // 得到不同的 uri.toString()，把可内联引用降级为「无读取授权」指针。
+    // 授权键与解析键必须同源构造：file: URI 统一 Uri.file(fsPath) 重建。
+    // 否则 Windows 盘符大小。分隔符会让同一条引用在授权集合与解析结果之。
+    // 得到不同 uri.toString()，把可内联引用降级为「无读取授权」指针。
     const normalizedUri = uri.scheme === 'file' ? vscode.Uri.file(uri.fsPath) : uri;
     if (vscode.workspace.getWorkspaceFolder(normalizedUri)) {
       return;
@@ -6108,7 +6144,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     if (!this.authorizedExternalReadRoots.size) {
       return undefined;
     }
-    // 与持久化校验共用同一个上限（shared/types）：写侧无上限、读侧截断会让超限
+    // 与持久化校验共用同一个上限（shared/types）：写侧无上限、读侧截断会让超。
     // 会话的别名在重启后整体失效。按别名序确定性截断，同一会话字节稳定。
     return [...this.authorizedExternalReadRoots]
       .map(uri => ({ alias: getExternalReadAlias(uri), uri }))
@@ -6119,7 +6155,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   /**
    * 按会话恢复外部目录根：会话切换与重启后的首次请求前都必须完成。
    *
-   * 逐项复查禁止根（globalStorage 下的副本不是授权根）与非法 URI，命中即丢弃。
+   * 逐项复查禁止根（globalStorage 下的副本不是授权根）与非 URI，命中即丢弃。
    * 截断恢复会清空内存集合，因此重建必须发生在它之后。
    */
   private restoreSessionExternalReadRoots(session: ChatSession): void {
@@ -6210,7 +6246,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
    *
    * approve-all signs immediately: there is no reviewer and no prompt, matching
    * the mode's contract. ask asks the user with a modal confirmation, which is
-   * the same host-owned surface used for delete confirmation — no new webview
+   * the same host-owned surface used for delete confirmation  no new webview
    * message or fragment is involved. In both modes the decision is bound to the
    * snapshot fingerprint and is single-use. Nothing here applies pending
    * changes: the runner's barrier has already refused to validate in that case.
@@ -6340,7 +6376,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     // The released slot names one session, but the pass it unblocks is
     // project-wide. An inherited operation (plan decision, batch continuation)
     // can finish while the user reads another conversation, so the released
-    // session's own policy and its own pending work decide here — never the
+    // session's own policy and its own pending work decide here  never the
     // composer that happens to be on screen.
     if (!this.sessionStore.getSessionById(event.sessionId) || !this.isApproveAllPolicy()) return;
     // Only schedule when there is something a pass could actually do; otherwise a
@@ -6507,9 +6543,9 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
    * Every exit of a pass must leave each still-writable draft in exactly one of
    * four states: a timer is set, a pass is queued, this pass is still advancing,
    * or the draft has a recorded stop with a manual entry. The exits that used to
-   * rely on an external event — `busy` waiting for the write to finish,
+   * rely on an external event  `busy` waiting for the write to finish,
    * `none_pending` after a draft spent its attempt, a deferral whose release
-   * never arrives — could all end with nothing scheduled, which is the silent
+   * never arrives  could all end with nothing scheduled, which is the silent
    * `pending` this function makes impossible.
    *
    * It chooses one of two outcomes, never both: schedule the continuation, or
@@ -6522,7 +6558,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     if (this.approveAllRerun) return;
     // A workspace precondition is not something a timer can satisfy: retrying
     // would produce the same hard gate forever, and the card already states it.
-    // Trust and truncation are therefore excluded from the backstop — which is
+    // Trust and truncation are therefore excluded from the backstop  which is
     // also what keeps the "no forced apply" rule true for them.
     if (!vscode.workspace.isTrusted) return;
     const pending = this.pendingApproveAllDraftIds();
@@ -6671,7 +6707,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     if (!vscode.workspace.isTrusted) return 'blocked';
     // A concurrent write owns the workspace; its completion is the next boundary.
     if (this.activeChangeActions.size) return 'blocked';
-    // The interaction slot is still held — most often by the very operation that
+    // The interaction slot is still held  most often by the very operation that
     // reported this boundary (a plan decision or a batch continuation that keeps
     // the slot through run finalization). Nothing may start here, but this is a
     // wait, not a block: the release callback schedules the attempt that writes.
@@ -6796,7 +6832,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
    * Project-level approve-all drain.
    *
    * The whole project is one write domain, so one pass serves every session that
-   * has pending drafts — not only the one in view. Sessions are visited in queue
+   * has pending drafts  not only the one in view. Sessions are visited in queue
    * order (the fairness order), and each session's whole batch is completed
    * before the next one starts. That is what makes a session's work coherent: an
    * apply, its validation follow-up and its commands all land as one unit
@@ -6825,7 +6861,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         // Compaction keeps only the newest conversations resident, so a queue
         // entry can name a session whose body is not in memory. Its drafts are
         // still queryable by id, so the boundary is recorded instead of being
-        // mistaken for "nothing to do" — and no history is hydrated just to look.
+        // mistaken for "nothing to do"  and no history is hydrated just to look.
         if (this.changeSets.hasPendingForSession(entry.sessionId)
           || this.draftRuns.hasPendingForSession(entry.sessionId)) {
           pendingWithoutBody.push(entry.sessionId);
@@ -7428,7 +7464,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   /**
-   * Describe, for the model, which pending drafts still block validation — and
+   * Describe, for the model, which pending drafts still block validation  and
    * which ids are not visible in this segment. A draft from another segment or
    * another session must not block a baseline validation forever, so it is
    * reported separately as unknown instead of silently gating the tool.
@@ -7483,7 +7519,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     const scheduled = this.approveAllInFlight || Boolean(this.approveAllTimer) || Boolean(this.approveAllRerun);
     // `scheduled` is the project-wide truth the card reads. It must be exactly the
     // facts that will produce another attempt: a pass, a timer or a queued pass.
-    // Nothing else is inferred here — a "waiting" draft with none of the three is
+    // Nothing else is inferred here  a "waiting" draft with none of the three is
     // the dead end the manual entry exists for.
     // A pending draft is only "waiting" while something can still act on it: a
     // live run owns the slot and its own boundary is the next attempt.
@@ -7500,7 +7536,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       const recorded = stop?.gate ?? entry?.gate;
       // A stalled draft is not waiting for anything: the host already consumed
       // its attempts. Keeping such a draft inside the "live wait" exemption is
-      // what hid the manual entry — the card kept promising a boundary that would
+      // what hid the manual entry  the card kept promising a boundary that would
       // never come, for a draft no pass would try again.
       const stalled = stop?.reason === 'stalled_without_attempt' || stop?.reason === 'wait_exhausted';
       // A deferral is only a "stop" once nothing is scheduled any more: while a
@@ -7528,7 +7564,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         // pending truncation) or a *live* scheduled wait overrides an older,
         // weaker per-draft record, because the button must match what a click
         // would do. A wait with nothing scheduled is not a wait: it is the dead
-        // end this fallback exists for, so it keeps the button — and so does a
+        // end this fallback exists for, so it keeps the button  and so does a
         // stalled draft, which no scheduled pass will serve again.
         manual: !APPROVE_ALL_HARD_GATES.has(gate)
           && (stalled || !(APPROVE_ALL_WAIT_GATES.has(gate) && waitingForBoundary))
@@ -8675,8 +8711,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       // active Skill, a prompt-only round or any equivalent identity input can
       // never change which references get inlined.
       const referenceInlineLimits = resolveReferenceInlineLimits({ model });
-      // 上下文文件闸与引用展开共用同一份窗口派生阈值（T1/T2）：闸门对象是
-      // 解码后的字符数，单文件 → 合计 → 文件数依次短路。
+      // 上下文文件闸与引用展开共用同一份窗口派生阈值（T1/T2）：闸门对象。
+      // 解码后的字符数，单文件、合计、文件数依次短路。
       this.fileContext.setInlineLimits(referenceInlineLimits);
       const expandedPrompt = await expandPromptReferencesInPrompt(trimmedPrompt, {
         authorizedExternalReferenceUris: externalReadGrants.files,
@@ -8966,7 +9002,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         this.authorizedExternalReadRoots.clear();
         for (const uri of externalReadGrants.roots) this.authorizedExternalReadRoots.add(uri);
       } else activeSession.messages.push(userMessage);
-      // 本轮 input 产生的外部目录根随这次提交落盘：重启后指针里的 ext- 别名
+      // 本轮 input 产生的外部目录根随这次提交落盘：重启后指针里 ext- 别名
       // 没有根就是死链。别名只是展示与解析标签，恢复时逐项复查。
       activeSession.externalReadRoots = this.serializeExternalReadRoots();
       if (draftRunTail && !truncation) {
@@ -9769,7 +9805,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
             // pinned the whole window in startup-error and left the composer
             // permanently unsubmittable. Only real read/parse faults are recorded,
             // and a superseded scan defers converging to whoever owns the context
-            // now — that owner always runs its own resolution to a terminal state.
+            // now  that owner always runs its own resolution to a terminal state.
             if (isSupersededContextError(error)) {
               console.info('[KeepSeek] startup_stage', { stage: 'project-context', event: 'superseded' });
             } else {
@@ -9790,7 +9826,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
             // replaced it. Between those two points the window must not sit on a
             // "loading context" phase that no one will ever end: the replacement
             // always re-resolves context (readiness returns to 'loading' itself),
-            // so declaring it deferred here is both safe and truthful — the next
+            // so declaring it deferred here is both safe and truthful  the next
             // accepted send resolves the real instructions.
             this.runContextReadiness = 'deferred';
             this.updateRequestContextReadiness();
