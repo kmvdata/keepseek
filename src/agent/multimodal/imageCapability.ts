@@ -1,18 +1,27 @@
 /**
  * Image lane admission.
  *
- * The stage 0 probe measured exactly one Chat Completions lane live: KeepSeek
- * `provider=deepseek`, that account's configured MaaS endpoint host
- * `token-plan.maas.qwencloudapi.com`, model `deepseek-v4.1-flash-1017` (the model
- * id was not in the account's model list). That is a source + endpoint
- * observation, not a statement about DeepSeek's public API. Qwen-VL and
- * Anthropic Messages were never measured here and stay unverified.
+ * Two Chat Completions lanes are live-measured, both at the MaaS endpoint host
+ * `token-plan.maas.qwencloudapi.com` with model `deepseek-v4.1-flash-1017`:
  *
- * Policy: only the measured lane is `supported`. Every other lane is
- * `unverified` and refuses to *send* this turn's new images; images already in
- * history degrade to placeholder text so a text-only turn still works.
- * `unsupported` marks a lane that cannot carry images at all in v1.
- * v1 adds no configuration switch for this policy.
+ * - stage 0 probe: one account configured as `provider=deepseek` (model id was
+ *   not in the account's model list);
+ * - 2026-12-04 probe: one account configured as `provider=qwencloud` at the same
+ *   endpoint with the same model. A 64x64 PNG plus "只回复 OK" returned HTTP 200,
+ *   the assistant replied `OK`, and usage reported `image_tokens: 184`.
+ *
+ * The measured identity is the wire lane: endpoint host + model. The local
+ * account type only decides which client shape is sent, and both shapes carry
+ * the same image parts; keying admission on the label alone refused a working
+ * lane because of how the account happened to be created. Any other endpoint or
+ * model (Qwen-VL elsewhere, DeepSeek's public API, Anthropic Messages) was never
+ * measured and stays unverified.
+ *
+ * Policy: only a measured lane is `supported`. Every other lane is `unverified`
+ * and refuses to *send* this turn's new images; images already in history
+ * degrade to placeholder text so a text-only turn still works. `unsupported`
+ * marks a lane that cannot carry images at all in v1. v1 adds no configuration
+ * switch for this policy.
  */
 export type ImageLaneCapability = 'supported' | 'unverified' | 'unsupported';
 
@@ -28,16 +37,15 @@ export interface ImageLaneDecision {
   reason: { zh: string; en: string };
 }
 
-/** The single live-measured lane from the stage 0 probe. */
-export const MEASURED_IMAGE_LANE = {
-  provider: 'deepseek',
-  baseUrlHost: 'token-plan.maas.qwencloudapi.com',
-  modelId: 'deepseek-v4.1-flash-1017'
-} as const;
+/** Every live-measured lane, keyed by account type + endpoint host + model. */
+export const MEASURED_IMAGE_LANES = [
+  { provider: 'deepseek', baseUrlHost: 'token-plan.maas.qwencloudapi.com', modelId: 'deepseek-v4.1-flash-1017' },
+  { provider: 'qwencloud', baseUrlHost: 'token-plan.maas.qwencloudapi.com', modelId: 'deepseek-v4.1-flash-1017' }
+] as const;
 
 const MEASURED_REASON = {
-  zh: '该来源与端点是阶段 0 实测过的图片通道。',
-  en: 'This source and endpoint is the lane measured with images in stage 0.'
+  zh: '该来源与端点是实测过的图片通道。',
+  en: 'This source and endpoint is a lane measured with images.'
 };
 
 const UNVERIFIED_REASON = {
@@ -66,9 +74,11 @@ export function resolveImageLaneCapability(input: {
   if (protocol === 'anthropic-messages' || provider === 'anthropic-compatible') {
     return { capability: 'unverified', reasonCode: 'image_lane_unverified', reason: UNVERIFIED_REASON };
   }
-  const measured = provider === MEASURED_IMAGE_LANE.provider
-    && endpointHost(input.baseUrl) === MEASURED_IMAGE_LANE.baseUrlHost
-    && (input.modelId ?? '').trim() === MEASURED_IMAGE_LANE.modelId;
+  const host = endpointHost(input.baseUrl);
+  const modelId = (input.modelId ?? '').trim();
+  const measured = MEASURED_IMAGE_LANES.some((lane) => lane.provider === provider
+    && lane.baseUrlHost === host
+    && lane.modelId === modelId);
   return measured
     ? { capability: 'supported', reasonCode: 'image_lane_measured', reason: MEASURED_REASON }
     : { capability: 'unverified', reasonCode: 'image_lane_unverified', reason: UNVERIFIED_REASON };

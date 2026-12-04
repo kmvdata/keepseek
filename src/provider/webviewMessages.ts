@@ -114,9 +114,11 @@ export type WebviewMessage =
   | { type: 'pickWorkspaceFiles' }
   | { type: 'pickExternalFiles' }
   | { type: 'pickExternalFileReferences' }
+  | { type: 'pickExternalDirectoryReference' }
   | { type: 'requestMessageImagePreviews'; sessionId: string; sha256s: string[] }
   | { type: 'openMessageImage'; sessionId: string; sha256: string }
   | { type: 'insertDroppedFileReferences'; files: DroppedFileReferenceInput[]; sessionId?: string }
+  | { type: 'ingestComposerImagePaths'; paths: string[]; sessionId?: string }
   | { type: 'saveReferenceTargets'; paths: string[] }
   | { type: 'stageComposerImage'; clientId: string; sessionId: string; image: PromptImageInput }
   | { type: 'requestReferenceResources'; requestId: string }

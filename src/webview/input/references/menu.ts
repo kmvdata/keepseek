@@ -327,15 +327,18 @@ export const referenceMenuImplementationFragment: WebviewFragment = {
         if (entry.kind === 'fileOrImagePicker') {
           return createFileOrImagePickerReferenceButton(index);
         }
+        if (entry.kind === 'folderPicker') {
+          return createFolderPickerReferenceButton(index);
+        }
         if (entry.kind === 'skill') {
           return createSkillReferenceButton(entry.skill, index);
         }
         return createReferenceResourceButton(entry.resource, index);
       }
 
-      // One merged action entry: the host opens a single file/folder dialog and
-      // routes each pick by content, so the composer no longer needs a second
-      // row that only images could use.
+      // Action entries: the host opens one dialog per entry. macOS can still
+      // merge files and folders in a single dialog; Windows/Linux cannot, so the
+      // folder entry is added there instead of a combined picker.
       function createFileOrImagePickerReferenceButton(index) {
         var option = document.createElement('button');
         option.type = 'button';
@@ -352,6 +355,27 @@ export const referenceMenuImplementationFragment: WebviewFragment = {
         var pathLabel = document.createElement('span');
         pathLabel.className = 'reference-menu-item-path';
         pathLabel.textContent = t('addFileOrImageDescription');
+
+        option.append(name, pathLabel);
+        return option;
+      }
+
+      function createFolderPickerReferenceButton(index) {
+        var option = document.createElement('button');
+        option.type = 'button';
+        option.id = getReferenceMenuOptionId(index);
+        option.className = 'reference-menu-item reference-menu-action' + (index === activeReferenceIndex ? ' is-active' : '');
+        option.dataset.referenceIndex = String(index + 1);
+        option.setAttribute('role', 'option');
+        option.setAttribute('aria-selected', index === activeReferenceIndex ? 'true' : 'false');
+
+        var name = document.createElement('span');
+        name.className = 'reference-menu-item-name';
+        name.textContent = t('addFolder');
+
+        var pathLabel = document.createElement('span');
+        pathLabel.className = 'reference-menu-item-path';
+        pathLabel.textContent = t('addFolderDescription');
 
         option.append(name, pathLabel);
         return option;
@@ -447,7 +471,11 @@ export const referenceMenuImplementationFragment: WebviewFragment = {
 
       /** Action entries never consume the mention query: they open a picker. */
       function getReferenceMenuActionEntries() {
-        return [createFileOrImagePickerReferenceEntry()];
+        var entries = [createFileOrImagePickerReferenceEntry()];
+        if (!state.canPickFilesAndFoldersTogether) {
+          entries.push(createFolderPickerReferenceEntry());
+        }
+        return entries;
       }
 
       function shouldShowExternalPickerReferenceEntry() {
@@ -462,6 +490,10 @@ export const referenceMenuImplementationFragment: WebviewFragment = {
 
       function createFileOrImagePickerReferenceEntry() {
         return { kind: 'fileOrImagePicker' };
+      }
+
+      function createFolderPickerReferenceEntry() {
+        return { kind: 'folderPicker' };
       }
 
       function normalizeReferenceQuery(value) {
@@ -601,6 +633,10 @@ export const referenceMenuImplementationFragment: WebviewFragment = {
           pickExternalFileReferences();
           return;
         }
+        if (entry.kind === 'folderPicker') {
+          pickExternalDirectoryReference();
+          return;
+        }
         if (entry.kind === 'skill') {
           insertSkillFromReferenceMenu(entry.skill);
           return;
@@ -668,6 +704,12 @@ export const referenceMenuImplementationFragment: WebviewFragment = {
         consumeActiveMentionRangeForPicker();
         closeReferenceMenu(false);
         vscode.postMessage({ type: 'pickExternalFileReferences' });
+      }
+
+      function pickExternalDirectoryReference() {
+        consumeActiveMentionRangeForPicker();
+        closeReferenceMenu(false);
+        vscode.postMessage({ type: 'pickExternalDirectoryReference' });
       }
 
       function consumeActiveMentionRangeForPicker() {

@@ -16,6 +16,16 @@ import {
 
 export { isReadableTextContent };
 
+/**
+ * 文件引用解析的唯一入口。
+ *
+ * 不变式：授权键（`getFileReferenceAuthorizationKey`）与解析键必须由同一个
+ * 构造函数产生。`file:` URI 一律先解析出 fsPath、再用 `vscode.Uri.file()`
+ * 重建；否则 Windows 盘符大小写/分隔符差异会让同一个文件在授权集合与解析
+ * 结果之间得到不同的 `uri.toString()`，把本可内联的引用降级成「无读取授权」
+ * 指针。展开与否只由模型声明窗口与文件/行范围决定，与本模块无关。
+ */
+
 const FILE_REFERENCE_PATTERN = /<([^<>\n]+)>/gu;
 const FILE_REFERENCE_LINE_PATTERN = /^(?<path>.+)#L(?<startLine>\d+)(?:C(?<startColumn>\d+))?(?:-(?:L(?<endLine>\d+))?(?:C(?<endColumn>\d+))?)?$/u;
 
@@ -192,7 +202,14 @@ export function resolveFileReferenceUri(referencePath: string): vscode.Uri | und
   }
 
   try {
-    if (/^file:/iu.test(trimmedPath) || /^[a-z][a-z\d+.-]*:\/\//iu.test(trimmedPath)) {
+    if (/^file:/iu.test(trimmedPath)) {
+      // 先取 fsPath 再用 Uri.file() 重建：授权时记录的键由同一个构造函数产生，
+      // Windows 盘符大小写/分隔符因此不会让同一文件在两个集合里得到不同的
+      // uri.toString()。
+      return vscode.Uri.file(vscode.Uri.parse(trimmedPath).fsPath);
+    }
+    if (/^[a-z][a-z\d+.-]*:\/\//iu.test(trimmedPath)) {
+      // 非本地 file: 的 scheme（http 等）不是可授权的外部读取目标，保持原样。
       return vscode.Uri.parse(trimmedPath);
     }
   } catch {

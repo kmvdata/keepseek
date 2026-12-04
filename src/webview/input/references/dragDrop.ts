@@ -276,25 +276,47 @@ export const dragDropBindingsFragment: WebviewFragment = {
 
         placeCaretFromDropPoint(e);
         var droppedImages = attachmentDroppedImageFiles(e.dataTransfer);
+        var droppedImagePaths = attachmentDroppedImagePaths(e.dataTransfer);
         if (droppedImages.files.length) {
           // One file, one representation: the thumbnail replaces any reference to
           // the same path instead of being added next to it.
           removePromptFileReferences(attachmentDroppedFilePaths(droppedImages.files));
           attachmentAddFiles(droppedImages.files);
         }
-        var references = extractFileReferences(e.dataTransfer, true, droppedImages.names);
+        if (droppedImagePaths.paths.length) {
+          // An image may arrive through both channels (File objects plus a text
+          // path). It is still one file with one representation: paths already
+          // represented by a dropped File are not sent a second time.
+          removePromptFileReferences(droppedImagePaths.paths);
+          var ingestPaths = [];
+          for (var p = 0; p < droppedImagePaths.paths.length; p++) {
+            var pathNameKey = attachmentDropNameKey(droppedImagePaths.paths[p]);
+            if (pathNameKey && droppedImages.names[pathNameKey]) { continue; }
+            ingestPaths.push(droppedImagePaths.paths[p]);
+          }
+          if (ingestPaths.length) {
+            // The host reads the bytes once and stages the image like a picker.
+            vscode.postMessage({
+              type: 'ingestComposerImagePaths',
+              paths: ingestPaths,
+              sessionId: state.activeSessionId
+            });
+          }
+        }
+        var excludedNames = Object.assign(Object.create(null), droppedImages.names, droppedImagePaths.names);
+        var references = extractFileReferences(e.dataTransfer, true, excludedNames);
         if (references.length) {
           insertFileReferences(references);
           return;
         }
 
-        var droppedFiles = extractDroppedFilesWithoutPath(e.dataTransfer, droppedImages.names);
+        var droppedFiles = extractDroppedFilesWithoutPath(e.dataTransfer, excludedNames);
         if (droppedFiles.length) {
           importDroppedFilesWithoutPath(droppedFiles);
           return;
         }
 
-        if (!droppedImages.files.length) {
+        if (!droppedImages.files.length && !droppedImagePaths.paths.length) {
           setComposerStatus(t('noReferencePath'));
         }
       }, true);

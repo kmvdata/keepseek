@@ -135,7 +135,11 @@ export function getScript(): string {
         license: 'MIT'
       },
       language: 'zh-CN',
-      isMac: false
+      isMac: false,
+      canPickFilesAndFoldersTogether: false,
+      // Host-published image lane capability for the selected model, or null
+      // before the first full state snapshot arrives.
+      imageLane: null
       ,startup: {
         phase: 'loading-sessions',
         interactiveReady: false,

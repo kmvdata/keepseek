@@ -35,6 +35,16 @@ export const attachmentCollectionFragment: WebviewFragment = {
         return t('droppedFilesUnreadable');
       }
 
+      /** Send-gate hint only: an image may be attached on any lane, but a lane
+       * the host has not measured with images cannot carry it when the turn is
+       * sent. The host publishes that decision for the selected model; this is
+       * the visible early warning, never an authorization. */
+      function attachmentImageLaneWarning() {
+        var lane = state.imageLane;
+        if (!lane || lane.capability === 'supported') { return ''; }
+        return String(lane.reason || t('imageLaneDegraded'));
+      }
+
       function attachmentEnsureUi() {
         var existing = document.getElementById('composerAttachments');
         if (existing) { return existing; }
@@ -43,7 +53,7 @@ export const attachmentCollectionFragment: WebviewFragment = {
         host.id = 'composerAttachments';
         host.className = 'composer-attachments hidden';
         host.setAttribute('role', 'list');
-        host.title = t('imageLaneDegraded');
+        host.title = attachmentImageLaneWarning();
         promptInput.parentNode.insertBefore(host, promptInput);
         return host;
       }
@@ -164,6 +174,8 @@ export const attachmentCollectionFragment: WebviewFragment = {
       function attachmentRender() {
         var host = attachmentEnsureUi();
         if (!host) { return; }
+        // The lane can change with the selected model; the hint follows it.
+        host.title = attachmentImageLaneWarning();
         while (host.firstChild) { host.removeChild(host.firstChild); }
         var visibleEntries = attachmentSessionEntries();
         if (!visibleEntries.length) {
@@ -207,9 +219,11 @@ export const attachmentCollectionFragment: WebviewFragment = {
         }
         return Promise.all(tasks).then(function(results) {
           var added = 0;
+          var rejected = false;
           for (var k = 0; k < results.length; k++) {
             var result = results[k];
             if (!result || !result.ok) {
+              rejected = true;
               setComposerStatus(t('imageAttachmentRejected', {
                 reason: attachmentStatusReason(result && result.code)
               }));
@@ -238,7 +252,18 @@ export const attachmentCollectionFragment: WebviewFragment = {
             added += 1;
           }
           attachmentRender();
+          // Attached, but the current lane may still refuse to send it: say so
+          // now instead of after the prompt is written. A rejected image keeps
+          // its own message.
+          if (added > 0 && !rejected) {
+            var laneWarning = attachmentImageLaneWarning();
+            if (laneWarning) { setComposerStatus(laneWarning); }
+          }
           return added;
+        }).catch(function() {
+          // A rejection here must not look like an ignored drop: report it.
+          setComposerStatus(t('imageAttachmentRejected', { reason: attachmentStatusReason('') }));
+          return 0;
         });
       }
 
@@ -291,6 +316,67 @@ export const attachmentCollectionFragment: WebviewFragment = {
           files.push(file);
         }
         return { files: files, names: names };
+      }
+
+      /** Dropped image paths: an Explorer drop on Windows often exposes no
+       * File object and only an absolute path in a text channel. Both
+       * channels feed the same one-file/one-chip rule, so paths are deduped and
+       * their basenames are returned for reference exclusion.
+       *
+       * One file can arrive as several spellings: a file URI in the URI list,
+       * a plain Windows path in text/plain, with or without wrapping quotes.
+       * The dedupe key therefore normalises separators and case before
+       * comparing, otherwise the same image becomes two chips. */
+      function attachmentDroppedImagePaths(dataTransfer) {
+        var paths = [];
+        var names = Object.create(null);
+        if (!dataTransfer || !dataTransfer.getData) { return { paths: paths, names: names }; }
+        var seenPaths = Object.create(null);
+        var channels = ['text/uri-list', 'application/vnd.code.uri-list', 'text/plain'];
+        for (var c = 0; c < channels.length; c++) {
+          var value = '';
+          try { value = dataTransfer.getData(channels[c]); } catch (error) { value = ''; }
+          if (!value) { continue; }
+          var lines = splitDragLines(value);
+          for (var i = 0; i < lines.length; i++) {
+            var line = lines[i].trim();
+            // Windows clipboard/plain text may wrap a path with spaces in
+            // matching quotes; the quotes are not part of the path.
+            if (line.length >= 2) {
+              var quote = line.charAt(0);
+              if ((quote === '"' || quote === "'") && line.charAt(line.length - 1) === quote) {
+                line = line.slice(1, -1).trim();
+              }
+            }
+            if (!line || line.charAt(0) === '#') { continue; }
+            var reference = startsWithFileScheme(line)
+              ? fileUriToReference(line)
+              : normalizeDraggedReference(line);
+            if (!reference || !reference.path) { continue; }
+            var split = splitLineReference(reference.path);
+            var pathValue = split.path;
+            if (!pathValue || !isAbsolutePath(pathValue)) { continue; }
+            if (!attachmentPathLooksLikeImage(pathValue)) { continue; }
+            var pathKey = String(pathValue).split(String.fromCharCode(92)).join('/').toLowerCase();
+            if (seenPaths[pathKey]) { continue; }
+            seenPaths[pathKey] = true;
+            var nameKey = attachmentDropNameKey(pathValue);
+            if (nameKey) { names[nameKey] = true; }
+            paths.push(pathValue);
+          }
+        }
+        return { paths: paths, names: names };
+      }
+
+      /** Extension pre-filter only: the host still sniffs every accepted byte,
+       * so a mislabelled text file never becomes an image attachment. */
+      function attachmentPathLooksLikeImage(value) {
+        var text = String(value || '').trim().toLowerCase();
+        var dot = text.lastIndexOf('.');
+        if (dot < 0) { return false; }
+        var extension = text.slice(dot);
+        return extension === '.png' || extension === '.jpg' || extension === '.jpeg'
+          || extension === '.webp' || extension === '.gif';
       }
 
       /** Absolute paths of dropped images: they are what keeps one file to one
@@ -394,7 +480,12 @@ export const attachmentHostMessageFragment: WebviewFragment = {
           return;
         }
         if (!msg || msg.type !== 'insertComposerImage') { return; }
-        if (!canChangeContext()) { return; }
+        if (!canChangeContext()) {
+          // The picker already read and delivered the bytes; dropping them here
+          // silently is exactly the "nothing happened" the user cannot explain.
+          setComposerStatus(t('referenceFileDisabledWhileBusy'));
+          return;
+        }
         var bytes = null;
         try {
           var binary = atob(String(msg.dataBase64 || ''));

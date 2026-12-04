@@ -32,6 +32,7 @@ import { executionSegmentId, taskForSegment, taskGoal, taskUserMessages, type Us
 import { executionTimeView, reconcileExecutionTime, UserTaskClock } from '../sessions/executionTimeStats';
 import { createRunCheckpoint, inheritTaskBudget, checkpointCopy, endpointHash, getCheckpointPluginSnapshot, grantCheckpointToolBudgetSegment, isResumableToolBudgetCheckpoint, recoverNoProgressWithUserTurn, recoveryBlocker, type RunCheckpoint } from '../agent/runCheckpoint';
 import { createHash, randomUUID } from 'node:crypto';
+import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { getExplorerFileUris, getFileReferenceAuthorizationKey, resolveFileReferenceUri } from '../context/references/fileReference';
 import { getExternalReadAlias } from '../context/references/referenceAuthorization';
@@ -56,11 +57,16 @@ import { validationAuthorizationRegistry } from '../agent/tools/toolAuthorizatio
 import { FileContextStore } from '../context/fileContextStore';
 import { AttachmentStore } from '../attachments/attachmentStore';
 import { AttachmentPreviewStore } from '../attachments/attachmentPreviewStore';
-import { routePickedEntry } from '../attachments/attachmentRouting';
+import { IMAGE_FILE_EXTENSIONS, routePickedEntry } from '../attachments/attachmentRouting';
 import { sniffImageMimeType } from '../attachments/imageHeader';
 import { intakeUserImages, MAX_IMAGE_ATTACHMENT_BYTES, MAX_MESSAGE_ATTACHMENTS, type ImageIntakeRejectionCode } from '../attachments/imageIntake';
 import { ComposerImageStagingError, ComposerImageStagingStore } from '../attachments/composerImageStaging';
 import { resolveImageAttachmentMaxEdge } from '../attachments/imageLimits';
+import {
+  resolveImageLaneCapability,
+  type ImageLaneCapability,
+  type ImageLaneReasonCode
+} from '../agent/multimodal/imageCapability';
 import { WEBVIEW_TRANSLATIONS } from '../shared/i18n';
 import { SafeFileEditor, type DelegatedEditApproval } from '../edits/safeFileEditor';
 import {
@@ -239,6 +245,12 @@ import { probeSourceConnection, refreshSourceModelCache } from '../accounts/mode
 type ChangeActionMessage = Extract<WebviewMessage,
   { type: 'applyDraftEdit' | 'discardDraftEdit' | 'applyChangeSet' | 'discardChangeSet' | 'revertDraftEdit' | 'revertChangeSet' }>;
 type ChangeActionFeedbackPhase = 'checking' | 'writing' | 'complete' | 'failed' | 'cancelled' | 'busy' | 'not_found';
+/** Composer-facing image lane hint; the runner's send gate stays authoritative. */
+type ImageLaneStateView = {
+  capability: ImageLaneCapability;
+  reasonCode: ImageLaneReasonCode;
+  reason: string;
+};
 import { createModelCatalog, findModelBySelection, resolveDefaultModel, resolveProjectModel } from '../accounts/modelCatalog';
 import { DefaultModelStore } from '../accounts/defaultModelStore';
 import { ModelSourceService } from '../accounts/modelSourceService';
@@ -1601,6 +1613,59 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
+  /**
+   * The folder half of the "+" menu on Windows/Linux.
+   *
+   * A native dialog there cannot select files and folders at once (Electron
+   * limitation), so the mixed macOS entry is split: this one only accepts
+   * directories. Each pick becomes a directory reference and is authorized as a
+   * read-only external root (its subtree), exactly like a folder chosen in the
+   * macOS mixed dialog or inserted from the Explorer.
+   */
+  public async pickExternalDirectoryToInput(): Promise<void> {
+    try {
+      const picked = await vscode.window.showOpenDialog({
+        canSelectFiles: false,
+        canSelectFolders: true,
+        canSelectMany: true,
+        openLabel: this.t('addFolderDialogLabel')
+      });
+      if (!picked?.length) {
+        return;
+      }
+
+      const directories: vscode.Uri[] = [];
+      let skipped = 0;
+      for (const uri of picked) {
+        try {
+          const stat = await vscode.workspace.fs.stat(uri);
+          if (stat.type === vscode.FileType.Directory) {
+            directories.push(uri);
+          } else {
+            skipped += 1;
+          }
+        } catch {
+          skipped += 1;
+        }
+      }
+
+      if (!directories.length) {
+        vscode.window.showWarningMessage(this.t('canOnlyInsertExplorerDirectories'));
+        return;
+      }
+      if (skipped > 0) {
+        vscode.window.showWarningMessage(this.t('canOnlyInsertExplorerDirectories'));
+      }
+
+      for (const directory of directories) {
+        await this.authorizeExternalReferenceUri(directory);
+        this.postToWebview({ type: 'insertDirectoryReference', path: directory.fsPath });
+      }
+    } catch (error) {
+      vscode.window.showErrorMessage(this.t('cannotAddDirectoryReference', { message: getErrorMessage(error) }));
+    }
+  }
+
   public async pickExternalFilesToContext(): Promise<void> {
     await this.runContextAction(async () => {
       const files = await this.fileContext.pickExternalFiles();
@@ -1704,17 +1769,151 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   /**
-   * Files and folders in one dialog. A host that refuses the mixed selection
-   * throws here; degrading to files-only keeps one menu entry instead of
-   * adding a second one for images.
+   * Dropped image paths join the one-shot image bridge.
+   *
+   * On Windows an Explorer drop often exposes no `File` objects at all and only
+   * absolute paths in the text channels, so the webview forwards those paths
+   * here. They are not references: every accepted path is re-probed and its
+   * magic bytes re-sniffed, then handed over once and staged like a picked
+   * image. Nothing is authorized, written to disk, traced or persisted here.
+   */
+  public async ingestComposerImagePathsToInput(paths: string[], sessionId?: string): Promise<void> {
+    const requestedSessionId = typeof sessionId === 'string' ? sessionId.trim() : '';
+    if (!requestedSessionId || requestedSessionId !== this.sessionStore.activeSessionId) {
+      return;
+    }
+    if (!Array.isArray(paths) || !paths.length) {
+      return;
+    }
+
+    try {
+      const maxImageBytes = MAX_IMAGE_ATTACHMENT_BYTES;
+      // The same file may arrive as `file:///C:/…` and as `C:\…`; one read per
+      // canonical URI keeps it to one staged image.
+      const seenUris = new Set<string>();
+      let oversized = 0;
+      let unreadable = 0;
+      for (const rawPath of paths) {
+        if (typeof rawPath !== 'string') {
+          unreadable += 1;
+          continue;
+        }
+        const trimmedPath = rawPath.trim();
+        let uri: vscode.Uri | undefined;
+        if (/^file:/iu.test(trimmedPath)) {
+          try {
+            const parsed = vscode.Uri.parse(trimmedPath);
+            if (parsed.scheme.toLowerCase() === 'file') {
+              uri = vscode.Uri.file(parsed.fsPath);
+            }
+          } catch {
+            uri = undefined;
+          }
+        } else if (trimmedPath && path.isAbsolute(trimmedPath)) {
+          uri = vscode.Uri.file(trimmedPath);
+        }
+        if (!uri) {
+          unreadable += 1;
+          continue;
+        }
+        const uriKey = uri.toString();
+        if (seenUris.has(uriKey)) {
+          continue;
+        }
+        seenUris.add(uriKey);
+
+        let stat: vscode.FileStat;
+        try {
+          stat = await vscode.workspace.fs.stat(uri);
+        } catch {
+          unreadable += 1;
+          continue;
+        }
+        if (stat.type !== vscode.FileType.File) {
+          unreadable += 1;
+          continue;
+        }
+
+        const name = getUriBaseName(uri);
+        const route = routePickedEntry({ name, isDirectory: false, size: stat.size }, { maxImageBytes });
+        if (route.kind === 'image_too_large') {
+          oversized += 1;
+          continue;
+        }
+        if (route.kind !== 'probe_image') {
+          unreadable += 1;
+          continue;
+        }
+
+        let imageBytes: Uint8Array;
+        try {
+          imageBytes = await vscode.workspace.fs.readFile(uri);
+        } catch {
+          unreadable += 1;
+          continue;
+        }
+        // The read, not the stat, is what the limit and the sniff apply to: a
+        // file that grew in between must not cross the bridge oversized.
+        if (imageBytes.byteLength > maxImageBytes) {
+          oversized += 1;
+          continue;
+        }
+        const mimeType = sniffImageMimeType(imageBytes);
+        if (!mimeType) {
+          unreadable += 1;
+          continue;
+        }
+        this.postToWebview({
+          type: 'insertComposerImage',
+          name,
+          mimeType,
+          dataBase64: Buffer.from(imageBytes).toString('base64')
+        });
+      }
+
+      if (oversized > 0) {
+        vscode.window.showWarningMessage(this.t('imageAttachmentTooLarge', {
+          count: oversized,
+          limit: formatBytes(maxImageBytes)
+        }));
+      }
+      if (unreadable > 0) {
+        vscode.window.showWarningMessage(this.t('skippedUnreadableItems', { count: unreadable }));
+      }
+    } catch (error) {
+      vscode.window.showErrorMessage(this.t('cannotAddExternalFileReference', { message: getErrorMessage(error) }));
+    }
+  }
+
+  /**
+   * Files only on Windows/Linux, files and folders in one dialog on macOS.
+   *
+   * Electron cannot show a native dialog that is both a file picker and a
+   * folder picker: asking for both on Windows silently keeps only the folder
+   * picker. Windows therefore has two menu entries - this one (with image and
+   * all-files filters) and "add folder...", which calls
+   * `pickExternalDirectoryToInput`. macOS keeps its existing single mixed
+   * dialog unchanged. The fallback keeps a host that still refuses the
+   * files-only dialog on one entry instead of none.
    */
   private async showFileOrImagePicker(): Promise<vscode.Uri[] | undefined> {
-    const options: vscode.OpenDialogOptions = {
-      canSelectFiles: true,
-      canSelectFolders: true,
-      canSelectMany: true,
-      openLabel: this.t('addExternalFilesLabel')
-    };
+    const options: vscode.OpenDialogOptions = process.platform === 'darwin'
+      ? {
+          canSelectFiles: true,
+          canSelectFolders: true,
+          canSelectMany: true,
+          openLabel: this.t('addExternalFilesLabel')
+        }
+      : {
+          canSelectFiles: true,
+          canSelectFolders: false,
+          canSelectMany: true,
+          filters: {
+            [this.t('imageFilesFilter')]: IMAGE_FILE_EXTENSIONS.map((extension) => extension.slice(1)),
+            [this.t('allFilesFilter')]: ['*']
+          },
+          openLabel: this.t('addExternalFilesLabel')
+        };
     try {
       return await vscode.window.showOpenDialog(options);
     } catch {
@@ -2587,6 +2786,9 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       case 'pickExternalFileReferences':
         await this.pickFilesOrImagesToInput();
         return;
+      case 'pickExternalDirectoryReference':
+        await this.pickExternalDirectoryToInput();
+        return;
       case 'requestMessageImagePreviews':
         await this.postMessageImagePreviews(message.sessionId, message.sha256s);
         return;
@@ -2595,6 +2797,9 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         return;
       case 'insertDroppedFileReferences':
         await this.insertDroppedFileReferencesToInput(message.files, message.sessionId);
+        return;
+      case 'ingestComposerImagePaths':
+        await this.ingestComposerImagePathsToInput(message.paths, message.sessionId);
         return;
       case 'saveReferenceTargets':
         // The @ menu inserts locally in the webview; this one message is the
@@ -5863,8 +6068,13 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     if (uri.scheme !== 'file' || this.globalStorageUri.scheme !== 'file') {
       return true;
     }
-    const storage = this.globalStorageUri.path.replace(/\/+$/u, '');
-    return uri.path === storage || uri.path.startsWith(`${storage}/`);
+    // 盘符大小写不构成不同的路径：Uri.file(fsPath) 归一化会小写化 Windows 盘符，
+    // 而 Uri.parse/历史 URI 可能保留原大小写。边界判定在 Windows 上折叠大小写，
+    // 其余平台保持精确比较；否则归一化后的目标会绕过 globalStorage 禁止根。
+    const fold = (value: string): string => process.platform === 'win32' ? value.toLowerCase() : value;
+    const target = fold(uri.path);
+    const storage = fold(this.globalStorageUri.path).replace(/\/+$/u, '');
+    return target === storage || target.startsWith(`${storage}/`);
   }
 
   /**
@@ -5874,11 +6084,16 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
    * 按文件处理，保留既有行为。globalStorage 下的副本目录永远不是授权根。
    */
   private async authorizeExternalReferenceUri(uri: vscode.Uri): Promise<void> {
-    if (vscode.workspace.getWorkspaceFolder(uri)) {
+    // 授权键与解析键必须同源构造：file: URI 统一经 Uri.file(fsPath) 重建，
+    // 否则 Windows 盘符大小写/分隔符会让同一条引用在授权集合与解析结果之间
+    // 得到不同的 uri.toString()，把可内联引用降级为「无读取授权」指针。
+    const normalizedUri = uri.scheme === 'file' ? vscode.Uri.file(uri.fsPath) : uri;
+    if (vscode.workspace.getWorkspaceFolder(normalizedUri)) {
       return;
     }
-    const key = getFileReferenceAuthorizationKey(uri);
-    if (await this.readReferenceTargetType(uri) === vscode.FileType.Directory && !this.isForbiddenExternalReadRoot(uri)) {
+    const key = getFileReferenceAuthorizationKey(normalizedUri);
+    if (await this.readReferenceTargetType(normalizedUri) === vscode.FileType.Directory
+      && !this.isForbiddenExternalReadRoot(normalizedUri)) {
       this.authorizedExternalReadRoots.add(key);
       return;
     }
@@ -9714,7 +9929,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         titleRegenerationCapability: this.sessionTitleCapability(),
         isBusy: this.runBelongsToViewed() && this.isBusy && !this.activeDraftRunId,
         startup: this.getStartupState(),
-        backgroundAvailableScripts: this.backgroundAvailableScripts
+        backgroundAvailableScripts: this.backgroundAvailableScripts,
+        imageLane: this.selectedImageLaneState()
       }
     });
     this.recordInteractionPublication(false);
@@ -9731,6 +9947,39 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     if (this.startupTraceStages.has(stage)) return;
     this.startupTraceStages.add(stage);
     this.startupTrace?.mark(stage, details);
+  }
+
+  /**
+   * Image-lane capability for the selected model.
+   *
+   * This only lets the composer warn when an attachment is added on a lane the
+   * host has not measured with images; the runner re-resolves the identical
+   * decision before a turn is sent, so no early hint can authorize a send.
+   */
+  private imageLaneStateFor(model: KeepseekModel, source: ModelSource | undefined): ImageLaneStateView {
+    const decision = resolveImageLaneCapability({
+      provider: source?.provider,
+      protocol: source?.provider,
+      baseUrl: source?.baseUrl,
+      modelId: model.id
+    });
+    return {
+      capability: decision.capability,
+      reasonCode: decision.reasonCode,
+      reason: decision.reason[this.language === 'en' ? 'en' : 'zh']
+    };
+  }
+
+  /** Selected-model lane hint for state payloads that do not resolve a model. */
+  private selectedImageLaneState(): ImageLaneStateView | null {
+    const model = findModelBySelection(this.availableModels, {
+      sourceId: this.selectedSourceId,
+      modelId: this.selectedModelId
+    }) ?? this.availableModels[0];
+    if (!model) {
+      return null;
+    }
+    return this.imageLaneStateFor(model, this.modelSources.find((source) => source.id === model.sourceId));
   }
 
   private postLightweightState(): void {
@@ -9761,7 +10010,10 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         startup: this.getStartupState(),
         language: this.language,
         extensionInfo: this.extensionInfo,
-        isMac: process.platform === 'darwin'
+        isMac: process.platform === 'darwin',
+        // Display capability only: the webview never checks the platform itself.
+        canPickFilesAndFoldersTogether: process.platform === 'darwin',
+        imageLane: this.selectedImageLaneState()
       }
     });
     this.startupStatePostCount += 1;
@@ -10184,7 +10436,10 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         ),
         extensionInfo: this.extensionInfo,
         language: this.language,
-        isMac: process.platform === 'darwin'
+        isMac: process.platform === 'darwin',
+        // Display capability only: the webview never checks the platform itself.
+        canPickFilesAndFoldersTogether: process.platform === 'darwin',
+        imageLane: this.imageLaneStateFor(selectedModel, selectedModelSource)
       }
     });
     this.startupStatePostCount += 1;
