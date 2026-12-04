@@ -3,7 +3,7 @@ import { open } from 'node:fs/promises';
 import * as vscode from 'vscode';
 
 const storageQueues = new Map<string, Promise<void>>();
-const MAX_RENAME_ATTEMPTS = 3;
+const MAX_RENAME_ATTEMPTS = 5;
 
 /** Process-wide keyed coordinator shared by every storage instance. */
 export async function withStorageCoordinator<T>(key: vscode.Uri | string, work: () => Promise<T>): Promise<T> {
@@ -56,7 +56,9 @@ export async function writeBytesAtomic(uri: vscode.Uri, bytes: Uint8Array, optio
           if (!temporaryExists || attempt + 1 >= MAX_RENAME_ATTEMPTS) throw error;
           const code = errorCode(error);
           if (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY') {
-            await new Promise<void>((resolve) => setTimeout(resolve, 2 * (attempt + 1)));
+            // Windows sharing violations last as long as the foreign handle does;
+            // a scanner or an editor can hold one for a few hundred milliseconds.
+            await new Promise<void>((resolve) => setTimeout(resolve, 10 * 2 ** attempt));
           }
         }
       }

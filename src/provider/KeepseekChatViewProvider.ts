@@ -1,4 +1,5 @@
 import { KEEPSEEK_CONFIGURATION_NAMESPACE } from '../shared/identity';
+import { IMAGE_DROP_HINT_DISMISSED_KEY } from '../shared/dataLayout';
 import { withConfigurationRegistrationHelp } from '../shared/configurationRegistration';
 import type { AgentRequest, AgentTaskBudgetAuthority, MessageAttachment } from '../shared/types';
 import { createHistoryCleanupController } from './historyCleanupController';
@@ -32,8 +33,6 @@ import { executionSegmentId, taskForSegment, taskGoal, taskUserMessages, type Us
 import { executionTimeView, reconcileExecutionTime, UserTaskClock } from '../sessions/executionTimeStats';
 import { createRunCheckpoint, inheritTaskBudget, checkpointCopy, endpointHash, getCheckpointPluginSnapshot, grantCheckpointToolBudgetSegment, isResumableToolBudgetCheckpoint, recoverNoProgressWithUserTurn, recoveryBlocker, type RunCheckpoint } from '../agent/runCheckpoint';
 import { createHash, randomUUID } from 'node:crypto';
-import { appendFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { getExplorerFileUris, getFileReferenceAuthorizationKey, resolveFileReferenceUri } from '../context/references/fileReference';
@@ -120,6 +119,7 @@ import {
 } from '../agent/contextUsage';
 import { ChangeSetStore, type PendingDeleteTarget } from '../edits/changeSetStore';
 import { DraftRunStore, type DraftRunStoreEvent, type WebviewDraftRun } from '../runs/draftRunStore';
+import { ProjectExecutionUnavailableError } from '../runs/projectExecutionIsolation';
 import { gitReleaseIntent } from '../runs/gitTaskIntent';
 import { snapshotProjectGitPushDestination } from '../runs/gitReleaseAuthorization';
 import { dominantPromptRequested, dominantPromptSkill, isPromptInspectionTool, lastUserSelectedPrompt } from '../agent/promptGeneration';
@@ -1203,7 +1203,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     private readonly extensionUri: vscode.Uri,
     private readonly sessionStore: ChatSessionStore,
     private readonly globalStorageUri: vscode.Uri,
-    skillState: vscode.Memento,
+    private readonly globalState: vscode.Memento,
     private readonly extensionInfo: KeepseekExtensionInfo,
     private readonly sessionInitialization: Promise<void> = Promise.resolve(),
     private readonly startupTrace?: StartupPerformanceTrace
@@ -1221,9 +1221,9 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     });
     this.usageLedgerStore = new UsageLedgerStore(this.globalStorageUri);
     this.traceLogService = new InteractionTraceLogService(this.globalStorageUri);
-    this.skillStore = new SkillStore(skillState, new SkillDiscovery({ extensionUri }));
+    this.skillStore = new SkillStore(this.globalState, new SkillDiscovery({ extensionUri }));
     this.sourceStore = new ModelSourceStore(this.globalStorageUri);
-    this.defaultModelStore = new DefaultModelStore(skillState, () => this.sourceStore.listSources());
+    this.defaultModelStore = new DefaultModelStore(this.globalState, () => this.sourceStore.listSources());
     this.modelSourceService = new ModelSourceService(this.sourceStore);
     this.subagentSettingsStore = new SubagentSettingsStore(
       this.globalStorageUri,
@@ -1551,33 +1551,92 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     }
 
     try {
-      const files: vscode.Uri[] = [];
+      const entries: Array<{ uri: vscode.Uri; size: number }> = [];
       for (const targetUri of targetUris) {
         const stat = await vscode.workspace.fs.stat(targetUri);
         if (stat.type === vscode.FileType.File) {
-          files.push(targetUri);
+          entries.push({ uri: targetUri, size: stat.size });
         }
       }
 
-      if (!files.length) {
+      if (!entries.length) {
         vscode.window.showWarningMessage(this.t('canOnlyInsertExplorerFiles'));
         return;
       }
 
       await this.reveal();
-      for (const file of files) {
-        await this.authorizeExternalReferenceUri(file);
+      const maxImageBytes = MAX_IMAGE_ATTACHMENT_BYTES;
+      for (const entry of entries) {
+        const name = getUriBaseName(entry.uri);
+        // Images take the same one-shot bridge as the picker: the composer gets
+        // an attachment chip, everything else stays a text reference. This is the
+        // dependable Windows entry point while VS Code swallows plain drops.
+        const route = routePickedEntry({ name, isDirectory: false, size: entry.size }, { maxImageBytes });
+        if (route.kind === 'probe_image') {
+          let imageBytes: Uint8Array | undefined;
+          try {
+            imageBytes = await vscode.workspace.fs.readFile(entry.uri);
+          } catch {
+            imageBytes = undefined;
+          }
+          if (imageBytes && imageBytes.byteLength <= maxImageBytes) {
+            const mimeType = sniffImageMimeType(imageBytes);
+            if (mimeType) {
+              this.postToWebview({
+                type: 'insertComposerImage',
+                name,
+                mimeType,
+                dataBase64: Buffer.from(imageBytes).toString('base64')
+              });
+              continue;
+            }
+          }
+        }
+        await this.authorizeExternalReferenceUri(entry.uri);
         // An Explorer entry can be a dirty editor buffer; save it before inserting.
-        await this.saveReferencedDocumentPaths([file.fsPath]);
+        await this.saveReferencedDocumentPaths([entry.uri.fsPath]);
         this.postToWebview({
           type: 'insertFileReference',
-          path: file.fsPath,
+          path: entry.uri.fsPath,
           startLine: 0,
           endLine: 0
         });
       }
     } catch (error) {
       vscode.window.showErrorMessage(this.t('cannotAddFileReference', { message: getErrorMessage(error) }));
+    }
+  }
+
+  /**
+   * Explicit, user-level opt-out of the platform isolation boundary.
+   *
+   * The policy is machine-scoped on purpose (`getProjectExecutionMode()` reads
+   * only `globalValue`): a workspace must never be able to relax it, so this is
+   * only reachable from a user action - the palette command or the warning that
+   * names the missing boundary. It is never written automatically on open.
+   */
+  public async useHostProjectExecution(): Promise<void> {
+    const useHost = this.t('projectExecutionUseHost');
+    const confirmed = await vscode.window.showWarningMessage(
+      this.t('projectExecutionUseHostConfirm'), { modal: true }, useHost);
+    if (confirmed !== useHost) return;
+    try {
+      await vscode.workspace.getConfiguration(KEEPSEEK_CONFIGURATION_NAMESPACE)
+        .update('projectExecution', 'host', vscode.ConfigurationTarget.Global);
+      vscode.window.showInformationMessage(this.t('projectExecutionUseHostDone'));
+    } catch (error) {
+      vscode.window.showErrorMessage(this.t('projectExecutionSwitchFailed', { message: getErrorMessage(error) }));
+    }
+  }
+
+  private async promptProjectExecutionFallback(detail: string): Promise<void> {
+    const useHost = this.t('projectExecutionUseHost');
+    const configure = this.t('projectExecutionConfigureImage');
+    const choice = await vscode.window.showWarningMessage(detail, useHost, configure);
+    if (choice === useHost) {
+      await this.useHostProjectExecution();
+    } else if (choice === configure) {
+      await vscode.commands.executeCommand('workbench.action.openSettings', 'kmvdata.keepseek.projectExecutionContainerImage');
     }
   }
 
@@ -1779,31 +1838,9 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
    * magic bytes re-sniffed, then handed over once and staged like a picked
    * image. Nothing is authorized, written to disk, traced or persisted here.
    */
-  /**
-   * TEMPORARY: append one JSON line to a diagnostic file under the OS temp
-   * directory. Extension-host console output never reaches VS Code's log files,
-   * so the Windows image-drag investigation reads this file instead.
-   */
-  private traceImageDrag(event: string, detail: unknown): void {
-    try {
-      appendFileSync(path.join(tmpdir(), 'keepseek-image-drag.log'),
-        JSON.stringify({ at: new Date().toISOString(), event, detail }) + '\n', 'utf8');
-    } catch {
-      // Diagnostics must never change behavior.
-    }
-  }
-
   public async ingestComposerImagePathsToInput(paths: string[], sessionId?: string): Promise<void> {
     const requestedSessionId = typeof sessionId === 'string' ? sessionId.trim() : '';
-    // TEMPORARY diagnostics for the Windows image-drag investigation.
-    this.traceImageDrag('ingest_request', {
-      requestedSessionId,
-      activeSessionId: this.sessionStore.activeSessionId,
-      count: Array.isArray(paths) ? paths.length : -1,
-      paths: Array.isArray(paths) ? paths : []
-    });
     if (!requestedSessionId || requestedSessionId !== this.sessionStore.activeSessionId) {
-      this.traceImageDrag('ingest_session_mismatch', { requestedSessionId });
       return;
     }
     if (!Array.isArray(paths) || !paths.length) {
@@ -1837,7 +1874,6 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
           uri = vscode.Uri.file(trimmedPath);
         }
         if (!uri) {
-          this.traceImageDrag('ingest_unresolved', { path: trimmedPath });
           unreadable += 1;
           continue;
         }
@@ -1850,13 +1886,11 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         let stat: vscode.FileStat;
         try {
           stat = await vscode.workspace.fs.stat(uri);
-        } catch (error) {
-          this.traceImageDrag('ingest_stat_failed', { uri: uri.toString(), message: getErrorMessage(error) });
+        } catch {
           unreadable += 1;
           continue;
         }
         if (stat.type !== vscode.FileType.File) {
-          this.traceImageDrag('ingest_not_file', { uri: uri.toString() });
           unreadable += 1;
           continue;
         }
@@ -1868,7 +1902,6 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
           continue;
         }
         if (route.kind !== 'probe_image') {
-          this.traceImageDrag('ingest_route', { route: route.kind, name });
           unreadable += 1;
           continue;
         }
@@ -1876,8 +1909,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         let imageBytes: Uint8Array;
         try {
           imageBytes = await vscode.workspace.fs.readFile(uri);
-        } catch (error) {
-          this.traceImageDrag('ingest_read_failed', { uri: uri.toString(), message: getErrorMessage(error) });
+        } catch {
           unreadable += 1;
           continue;
         }
@@ -1889,11 +1921,9 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         }
         const mimeType = sniffImageMimeType(imageBytes);
         if (!mimeType) {
-          this.traceImageDrag('ingest_not_image', { name });
           unreadable += 1;
           continue;
         }
-        this.traceImageDrag('ingest_post', { name, bytes: imageBytes.byteLength });
         this.postToWebview({
           type: 'insertComposerImage',
           name,
@@ -2428,7 +2458,13 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       if (needsUse) use = await this.sessionStore.acquireSessionUse(useSessionId);
       await this.handleMessageImpl(message, webviewId);
     } catch (error) {
-      vscode.window.showWarningMessage(getErrorMessage(error));
+      if (error instanceof ProjectExecutionUnavailableError) {
+        // The boundary is missing, not the command: offer the two explicit
+        // resolutions instead of only printing the prerequisite text.
+        void this.promptProjectExecutionFallback(getErrorMessage(error));
+      } else {
+        vscode.window.showWarningMessage(getErrorMessage(error));
+      }
       if (isChangeActionMessage(message)) this.postChangeActionFeedback(message, 'failed', getErrorMessage(error));
       if (message.type === 'approveDraftRunBatch') this.postToWebview({ type: 'draftRunBatchFeedback', success: false });
       if (message.type === 'cloneDraftRun') this.postToWebview({ type: 'draftRunCloneFeedback', sourceDraftRunId: message.id, success: false });
@@ -2832,9 +2868,10 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       case 'ingestComposerImagePaths':
         await this.ingestComposerImagePathsToInput(message.paths, message.sessionId);
         return;
-      case 'imageDragDiagnostics':
-        // TEMPORARY diagnostic for the Windows image-drag investigation.
-        this.traceImageDrag('drop_diagnostic', message);
+      case 'dismissImageDropHint':
+        // One-time hint, persisted machine-wide: it must not return on reload.
+        await this.globalState.update(IMAGE_DROP_HINT_DISMISSED_KEY, true);
+        this.postState();
         return;
       case 'saveReferenceTargets':
         // The @ menu inserts locally in the webview; this one message is the
@@ -2842,7 +2879,6 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         await this.saveReferencedDocumentPaths(message.paths);
         return;
       case 'stageComposerImage':
-        this.traceImageDrag('stage_image', { clientId: message.clientId, sessionId: message.sessionId });
         await this.stageComposerImage(message);
         return;
       case 'requestReferenceResources':
@@ -9966,7 +10002,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         isBusy: this.runBelongsToViewed() && this.isBusy && !this.activeDraftRunId,
         startup: this.getStartupState(),
         backgroundAvailableScripts: this.backgroundAvailableScripts,
-        imageLane: this.selectedImageLaneState()
+        imageLane: this.selectedImageLaneState(),
+        imageDropNeedsShift: this.imageDropHintVisible()
       }
     });
     this.recordInteractionPublication(false);
@@ -9983,6 +10020,34 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     if (this.startupTraceStages.has(stage)) return;
     this.startupTraceStages.add(stage);
     this.startupTrace?.mark(stage, details);
+  }
+
+  /**
+   * True when this host swallows plain file drops over webviews and only hands
+   * them to the webview while Shift is held.
+   *
+   * VS Code 1.140 on Windows added a workbench drop target that consumes the
+   * drop over a webview (microsoft/vscode#339036); the composer states that
+   * limitation up front instead of silently doing nothing. macOS is unaffected,
+   * and so are hosts older than 1.140.
+   */
+  private imageDropNeedsShift(): boolean {
+    if (process.platform !== 'win32') {
+      return false;
+    }
+    const parts = vscode.version.split('.');
+    const major = Number.parseInt(parts[0] ?? '', 10);
+    const minor = Number.parseInt(parts[1] ?? '', 10);
+    if (!Number.isFinite(major) || !Number.isFinite(minor)) {
+      return false;
+    }
+    return major > 1 || (major === 1 && minor >= 140);
+  }
+
+  /** The hint is shown once per machine until the user dismisses it. */
+  private imageDropHintVisible(): boolean {
+    return this.imageDropNeedsShift()
+      && this.globalState.get<boolean>(IMAGE_DROP_HINT_DISMISSED_KEY, false) !== true;
   }
 
   /**
@@ -10049,7 +10114,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         isMac: process.platform === 'darwin',
         // Display capability only: the webview never checks the platform itself.
         canPickFilesAndFoldersTogether: process.platform === 'darwin',
-        imageLane: this.selectedImageLaneState()
+        imageLane: this.selectedImageLaneState(),
+        imageDropNeedsShift: this.imageDropHintVisible()
       }
     });
     this.startupStatePostCount += 1;
@@ -10475,7 +10541,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         isMac: process.platform === 'darwin',
         // Display capability only: the webview never checks the platform itself.
         canPickFilesAndFoldersTogether: process.platform === 'darwin',
-        imageLane: this.imageLaneStateFor(selectedModel, selectedModelSource)
+        imageLane: this.imageLaneStateFor(selectedModel, selectedModelSource),
+        imageDropNeedsShift: this.imageDropHintVisible()
       }
     });
     this.startupStatePostCount += 1;

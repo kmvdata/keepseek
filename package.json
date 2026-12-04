@@ -69,11 +69,15 @@
       },
       {
         "command": "keepseek.addExplorerFileToContext",
-        "title": "KeepSeek: Add File to Context"
+        "title": "KeepSeek: Add File or Image to Chat"
       },
       {
         "command": "keepseek.addExplorerDirectoryToContext",
         "title": "KeepSeek: Add Explorer Folder to Chat"
+      },
+      {
+        "command": "keepseek.useHostProjectExecution",
+        "title": "KeepSeek: Use Host Execution for Project Commands (This Machine)"
       },
       {
         "command": "keepseek.collectSessionObjects",

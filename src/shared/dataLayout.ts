@@ -39,8 +39,10 @@ export const DATA_RESET_LOCK_FILE = 'reset-lock.json';
 export const DATA_RESET_LOCK_TTL_MS = 30_000;
 /** Global Memento keys that survive a reset. */
 export const DATA_RESET_PRESERVED_GLOBAL_STATE_KEYS: readonly string[] = [GLOBAL_DEFAULT_MODEL_KEY];
+/** Memento key: the Windows "hold Shift to drop" hint was dismissed. */
+export const IMAGE_DROP_HINT_DISMISSED_KEY = 'keepseek.imageDropHintDismissed.v1';
 /** Global Memento keys cleared by a reset (`skills/skillStore.ts` SKILL_STATE_KEY). */
-export const DATA_RESET_PURGED_GLOBAL_STATE_KEYS: readonly string[] = ['keepseek.skillState.v1'];
+export const DATA_RESET_PURGED_GLOBAL_STATE_KEYS: readonly string[] = ['keepseek.skillState.v1', IMAGE_DROP_HINT_DISMISSED_KEY];
 
 export type DataLayoutPolicy = 'preserve' | 'preserve-filtered' | 'purge' | 'transient';
 

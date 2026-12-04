@@ -554,7 +554,15 @@ export class SafeFileEditor {
       if (beforeRename.sha256 !== patch.base.sha256 || beforeRename.sizeBytes !== patch.base.sizeBytes) {
         throw new Error('Patch base changed immediately before atomic replacement.');
       }
-      await fs.rename(temporaryPath, targetPath);
+      // Drop our own read handle before replacing: Windows only allows the
+      // rename when every open handle shares delete, and this is the one we own.
+      await source.close().catch(() => undefined);
+      await renameWithRetry(temporaryPath, targetPath, async () => {
+        const again = await hashLocalFile(targetPath);
+        if (again.sha256 !== patch.base.sha256 || again.sizeBytes !== patch.base.sizeBytes) {
+          throw new Error('Patch base changed immediately before atomic replacement.');
+        }
+      });
       await fsyncDirectory(path.dirname(targetPath));
     } finally {
       await temporary?.close().catch(() => undefined);
@@ -593,7 +601,7 @@ export class SafeFileEditor {
               throw new Error('Full-text DraftEdit base changed immediately before atomic replacement.');
             }
           }
-          await fs.rename(temporaryPath, uri.fsPath);
+          await renameWithRetry(temporaryPath, uri.fsPath);
         }
         await fsyncDirectory(path.dirname(uri.fsPath));
       } finally {
@@ -703,6 +711,36 @@ async function hashLocalFile(filePath: string, observed?: { stat: string; sizeBy
     await handle.close();
   }
   return { sha256: hash.digest('hex'), sizeBytes };
+}
+
+/**
+ * Windows atomic replacement can fail transiently: another program (an editor,
+ * a scanner, an indexer) may hold the destination without FILE_SHARE_DELETE,
+ * which surfaces as EPERM on rename. The base and the replacement bytes were
+ * already verified, so a bounded retry is safe: it only waits for the foreign
+ * handle to close. `verify` re-asserts the base between attempts.
+ */
+const RENAME_RETRY_DELAYS_MS = [15, 30, 60, 120, 250, 500] as const;
+
+function isTransientReplaceError(code: string | undefined): boolean {
+  return code === 'EPERM' || code === 'EACCES' || code === 'EBUSY' || code === 'ENOTEMPTY';
+}
+
+async function renameWithRetry(from: string, to: string, verify?: () => Promise<void>): Promise<void> {
+  for (let attempt = 0; ; attempt += 1) {
+    if (attempt > 0) await verify?.();
+    try {
+      await fs.rename(from, to);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (!isTransientReplaceError(code)) throw error;
+      if (attempt >= RENAME_RETRY_DELAYS_MS.length) {
+        throw new Error(`${to} is locked by another program (${code}). Close it and apply the change again.`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, RENAME_RETRY_DELAYS_MS[attempt]));
+    }
+  }
 }
 
 async function copyFileRange(

@@ -127,6 +127,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       'keepseek.addExplorerDirectoryToContext',
       (uri?: vscode.Uri, selectedUris?: vscode.Uri[]) => provider.insertExplorerDirectoryToInput(uri, selectedUris)
     ),
+    vscode.commands.registerCommand(
+      'keepseek.useHostProjectExecution',
+      () => provider.useHostProjectExecution()
+    ),
     vscode.workspace.onDidChangeConfiguration((event) => {
       if (event.affectsConfiguration(KEEPSEEK_CONFIGURATION_NAMESPACE)) {
         provider.refreshConfiguration();

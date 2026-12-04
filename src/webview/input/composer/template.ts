@@ -23,6 +23,14 @@ export const composerTemplateFragment: WebviewFragment = {
             <span id="composerModelStatusText"></span>
             <button id="composerModelCancelPending" type="button" class="command-model-cancel" data-i18n="cancelPendingModel">取消待切换</button>
           </div>
+          <!-- Windows only, and only until the user dismisses it: VS Code 1.140+
+               swallows a plain file drop over a webview, so the composer states
+               the Shift requirement and offers a direct picker instead. -->
+          <div id="composerDropHint" class="composer-drop-hint hidden" role="note">
+            <span id="composerDropHintText" class="composer-drop-hint-text"></span>
+            <button id="composerDropHintAdd" type="button" class="composer-drop-hint-action" data-i18n="imageDropAddFileOrImage">添加图片或文件</button>
+            <button id="composerDropHintDismiss" type="button" class="composer-drop-hint-dismiss" aria-label="不再提示" data-i18n-aria-label="imageDropHintDismiss">×</button>
+          </div>
           <div class="composer-toolbar" aria-label="Chat input toolbar" data-i18n-aria-label="chatInputToolbar">
             <div class="composer-toolbar-left">
               <button

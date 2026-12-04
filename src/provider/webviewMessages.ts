@@ -119,8 +119,7 @@ export type WebviewMessage =
   | { type: 'openMessageImage'; sessionId: string; sha256: string }
   | { type: 'insertDroppedFileReferences'; files: DroppedFileReferenceInput[]; sessionId?: string }
   | { type: 'ingestComposerImagePaths'; paths: string[]; sessionId?: string }
-  // TEMPORARY diagnostic for the Windows image-drag investigation.
-  | { type: 'imageDragDiagnostics'; phase: string; inside: boolean; fileCount: number; itemCount: number; types: string; sessionId: string }
+  | { type: 'dismissImageDropHint' }
   | { type: 'saveReferenceTargets'; paths: string[] }
   | { type: 'stageComposerImage'; clientId: string; sessionId: string; image: PromptImageInput }
   | { type: 'requestReferenceResources'; requestId: string }

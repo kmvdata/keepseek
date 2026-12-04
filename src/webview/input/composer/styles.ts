@@ -82,6 +82,57 @@ export const composerControlsStylesFragment: WebviewFragment = {
       white-space: nowrap;
     }
 
+    /* One-line, non-blocking environment hint: VS Code 1.140+ on Windows only
+       hands a webview the drop when the user holds Shift. */
+    .composer-drop-hint {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin: 0 4px 3px;
+      padding: 2px 6px;
+      color: var(--vscode-descriptionForeground);
+      font-size: 11px;
+      line-height: 1.35;
+    }
+
+    .composer-drop-hint.hidden {
+      display: none;
+    }
+
+    .composer-drop-hint-text {
+      flex: 0 1 auto;
+      min-width: 0;
+    }
+
+    .composer-drop-hint-action {
+      flex: 0 0 auto;
+      border: none;
+      background: transparent;
+      padding: 0;
+      color: var(--vscode-textLink-foreground);
+      font-size: 11px;
+      font-family: inherit;
+      cursor: pointer;
+      text-decoration: underline;
+    }
+
+    .composer-drop-hint-action:hover {
+      color: var(--vscode-textLink-activeForeground);
+    }
+
+    .composer-drop-hint-dismiss {
+      flex: 0 0 auto;
+      margin-left: auto;
+      border: none;
+      background: transparent;
+      padding: 0 2px;
+      color: var(--vscode-descriptionForeground);
+      font-size: 12px;
+      line-height: 1;
+      font-family: inherit;
+      cursor: pointer;
+    }
+
     .composer-toolbar-left {
       display: flex;
       align-items: center;

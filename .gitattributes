@@ -1,0 +1,21 @@
+# Line endings are LF in the repository and in every checkout on every OS.
+# This file, not core.autocrlf or an editor default, decides line endings.
+# Rules for AI agents and scripts: see AGENTS.md section 5.
+
+* text=auto eol=lf
+
+# Windows-only launchers must keep CRLF to stay usable by cmd.exe / PowerShell.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Binary assets are never converted or diffed.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.vsix binary
+*.zip binary
+*.gz binary

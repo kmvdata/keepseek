@@ -1,4 +1,5 @@
 {
+    "files.eol": "\n",
     "kmvdata.keepseek.thinkingEnabled": true,
     "kmvdata.keepseek.reasoningEffort": "max",
     "kmvdata.keepseek.compressionThreshold": "balanced",

@@ -98,10 +98,37 @@ export const composerRenderFragment: WebviewFragment = {
           renderReferenceMenu();
         }
         renderSendButton();
+        renderComposerDropHint();
         setApiKeyVisible(apiKeyVisible, false);
         if (settingsOverlay && !settingsOverlay.classList.contains('hidden')) {
           renderAccountSettings();
         }
+      }
+
+      /** One-time hint only: on Windows with VS Code 1.140+ a plain file drop is
+       * consumed by the workbench and never reaches this webview. There is no
+       * drag event to react to, so the limitation is stated up front and the
+       * hint offers the picker that does work. Dismissal is persisted host-side. */
+      function renderComposerDropHint() {
+        var hint = document.getElementById('composerDropHint');
+        var text = document.getElementById('composerDropHintText');
+        var add = document.getElementById('composerDropHintAdd');
+        var dismiss = document.getElementById('composerDropHintDismiss');
+        if (!hint || !text || !add || !dismiss) { return; }
+        var needsShift = state.imageDropNeedsShift === true;
+        hint.classList.toggle('hidden', !needsShift);
+        if (!needsShift) { return; }
+        text.textContent = t('imageDropNeedsShiftHint');
+        add.textContent = t('imageDropAddFileOrImage');
+        dismiss.title = t('imageDropHintDismiss');
+        dismiss.setAttribute('aria-label', t('imageDropHintDismiss'));
+        add.onclick = function() {
+          vscode.postMessage({ type: 'pickExternalFileReferences' });
+        };
+        dismiss.onclick = function() {
+          hint.classList.add('hidden');
+          vscode.postMessage({ type: 'dismissImageDropHint' });
+        };
       }
 
       function renderReferenceMenuButton() {
