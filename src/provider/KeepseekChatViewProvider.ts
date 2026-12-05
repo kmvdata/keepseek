@@ -5325,8 +5325,31 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     const store = this.subagentSettingsStore as SubagentSettingsStore & {
       loadAll?: () => Promise<SubagentModelSettingsSnapshot>;
     };
-    if (typeof store.loadAll === 'function') return await store.loadAll();
-    return { version: 2, default: await store.load(), profiles: {} };
+    const snapshot = typeof store.loadAll === 'function'
+      ? await store.loadAll()
+      : { version: 2 as const, default: await store.load(), profiles: {} };
+    // The main model is the single effective choice. Legacy fixed defaults and
+    // per-profile overrides stay on disk but must not pin any scenario.
+    return {
+      version: 2,
+      default: {
+        version: 1,
+        mode: 'follow-main',
+        updatedAt: snapshot.default?.updatedAt ?? new Date(0).toISOString()
+      },
+      profiles: {}
+    };
+  }
+
+  /** Re-persist follow-main so default and every profile track the main model. */
+  private async syncSubagentModelSettingsToMainModel(): Promise<void> {
+    try {
+      await this.subagentSettingsStore.save({ mode: 'follow-main' });
+      this.subagentModelSettings = await this.loadSubagentModelSettings();
+      this.subagentModelSetting = this.subagentModelSettings.default;
+    } catch (error) {
+      console.warn('[KeepSeek] Failed to persist follow-main subagent settings:', getErrorMessage(error));
+    }
   }
 
   private async waitForBalanceRefresh(): Promise<void> {
@@ -5817,6 +5840,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     const activeSession = this.sessionStore.getActiveSession();
+    await this.syncSubagentModelSettingsToMainModel();
     activeSession.contextUsage = impact.targetContextUsage;
     this.liveContextUsage = undefined;
     this.balanceStore.selectSource(this.getBalanceSourceScope(sourceConfig.sourceId));

@@ -59,7 +59,6 @@ export const commandMenuReadonlyStylesFragment: WebviewFragment = {
     }
 
     .command-menu.is-readonly.allows-model-selection #commandModelSwitch:not(:disabled),
-    .command-menu.is-readonly.allows-model-selection #commandSubagentModelSwitch:not(:disabled),
     .command-menu.is-readonly.allows-model-selection .command-model-option:not(:disabled),
     .command-menu.is-readonly.allows-model-selection .command-subagent-profile-model-button:not(:disabled),
     .command-menu.is-readonly.allows-approval-selection #commandApprovalModeSwitch:not(:disabled),
@@ -69,8 +68,6 @@ export const commandMenuReadonlyStylesFragment: WebviewFragment = {
 
     .command-menu.is-readonly.allows-model-selection #commandModelSwitch:not(:disabled):hover,
     .command-menu.is-readonly.allows-model-selection #commandModelSwitch:not(:disabled):focus-visible,
-    .command-menu.is-readonly.allows-model-selection #commandSubagentModelSwitch:not(:disabled):hover,
-    .command-menu.is-readonly.allows-model-selection #commandSubagentModelSwitch:not(:disabled):focus-visible,
     .command-menu.is-readonly.allows-model-selection .command-model-option:not(:disabled):hover,
     .command-menu.is-readonly.allows-model-selection .command-model-option:not(:disabled):focus-visible,
     .command-menu.is-readonly.allows-model-selection .command-model-option.is-pending:not(:disabled),

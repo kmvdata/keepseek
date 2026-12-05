@@ -39,7 +39,6 @@ export const commandSkillsBindingsFragment: WebviewFragment = {
           commandSkillListOpen = !commandSkillListOpen;
           if (commandSkillListOpen) {
             commandModelListOpen = false;
-            commandSubagentModelListOpen = false;
             vscode.postMessage({ type: 'requestSkills' });
           }
           renderCommandMenu();

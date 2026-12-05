@@ -168,7 +168,7 @@ eval/                  行为评估用例与说明（agent-behavior/）
 - 只有用户明确要求，或改动直接关联一个已知失败时才补用例；不要为“以后”预留测试，也不要把一次性断言留成新套件。
 - `scripts/verify-*`、`scripts/check-*`、`scripts/benchmark-*`、`scripts/field-acceptance-*` 是宿主侧手工核查或基准，不在 `bun run test` 内，也不属于固定验证；需要时先读脚本确认副作用。
 - `test/registerVscodeStub.ts` 与 `test/stubs/vscode.ts` 是 `scripts/benchmark-*`、`verify-*`、`check-*`、`field-acceptance-*` 共用的 VS Code API stub，必须保留；不要随用例一起删除。
-- 保留原文件行尾：仓库为 mixed CRLF/LF——`tsconfig*.json`、`.vscodeignore`、`.gitignore`、`eval/agent-behavior/README.md` 为 CRLF；`AGENTS.md`、`SUBAGENTS.md`、`test/runTests.ts` 为 LF。局部修改沿用相邻行行尾，禁止整文件重写制造全量 diff。
+- **行尾统一为 LF（强制）**：`.gitattributes` 的 `* text=auto eol=lf` 是唯一权威，Windows 与 macOS 相同；所有被 Git 跟踪的文本文件（TS/JS/JSON/MD/CSS/HTML/YAML/lock 等）在工作区与索引中都必须为 LF，只有 `*.bat`/`*.cmd`/`*.ps1` 允许 CRLF。禁止写入 CRLF，也不得以“沿用相邻行行尾”为由保留 CRLF；Windows 上建议 `git config --global core.autocrlf false`，但不要依赖它。出现 `warning: ... CRLF will be replaced by LF` 时，执行 `git add --renormalize .` 归一化索引，再让工作区按索引重新检出（stat 未失效时先删除或更新文件 mtime，再 `git checkout-index -f -a`），然后提交；提交后用 `git add --all .` 验证无任何行尾警告，`git ls-files --eol` 中除 `.bat/.cmd/.ps1` 外只应出现 `i/lf w/lf`。禁止整文件重写制造无关 diff。
 
 ## 6. 按需阅读
 

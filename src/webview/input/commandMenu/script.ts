@@ -86,8 +86,6 @@ export const commandMenuImplementationFragment: WebviewFragment = {
         if (!commandMenu || !commandMenuButton) { return; }
         commandMenuOpen = false;
         commandModelListOpen = false;
-        commandSubagentModelListOpen = false;
-        commandSubagentModelProfile = '';
         commandApprovalModeListOpen = false;
         commandSkillListOpen = false;
         commandMenu.classList.add('hidden');
@@ -122,20 +120,6 @@ export const commandMenuImplementationFragment: WebviewFragment = {
             openCommandModelListAndFocus();
             return;
           }
-          if (target === commandSubagentModelSwitch) {
-            event.preventDefault();
-            openCommandSubagentModelListAndFocus();
-            return;
-          }
-          var subagentProfileButton = target.closest('button[data-subagent-profile]');
-          if (subagentProfileButton && commandSubagentModelList && commandSubagentModelList.contains(subagentProfileButton)) {
-            event.preventDefault();
-            commandSubagentModelProfile = subagentProfileButton.dataset.subagentProfile || '';
-            renderCommandMenu();
-            var subagentModelOptions = document.getElementById('commandSubagentModelOptions-' + commandSubagentModelProfile);
-            focusFirstCommandMenuControl(subagentModelOptions);
-            return;
-          }
           if (target === commandApprovalModeSwitch) {
             event.preventDefault();
             openCommandApprovalModeListAndFocus();
@@ -154,24 +138,6 @@ export const commandMenuImplementationFragment: WebviewFragment = {
             commandModelListOpen = false;
             renderCommandMenu();
             if (commandModelSwitch) { commandModelSwitch.focus(); }
-            return;
-          }
-          if (commandSubagentModelListOpen && commandSubagentModelList && (commandSubagentModelList.contains(target) || target === commandSubagentModelSwitch)) {
-            event.preventDefault();
-            if (commandSubagentModelProfile && commandSubagentModelList.contains(target)) {
-              var activeSubagentProfile = commandSubagentModelProfile;
-              commandSubagentModelProfile = '';
-              renderCommandMenu();
-              var activeSubagentProfileButton = commandSubagentModelList.querySelector('button[data-subagent-profile="' + activeSubagentProfile + '"]');
-              if (activeSubagentProfileButton instanceof HTMLElement) {
-                activeSubagentProfileButton.focus();
-              }
-              return;
-            }
-            commandSubagentModelListOpen = false;
-            commandSubagentModelProfile = '';
-            renderCommandMenu();
-            if (commandSubagentModelSwitch) { commandSubagentModelSwitch.focus(); }
             return;
           }
           if (commandApprovalModeListOpen && commandApprovalModeList && (commandApprovalModeList.contains(target) || target === commandApprovalModeSwitch)) {
@@ -222,31 +188,16 @@ export const commandMenuImplementationFragment: WebviewFragment = {
       function openCommandModelListAndFocus() {
         if (!commandModelSwitch || isModelSelectionLocked()) { return; }
         commandModelListOpen = true;
-        commandSubagentModelListOpen = false;
         commandApprovalModeListOpen = false;
         commandSkillListOpen = false;
         renderCommandMenu();
         focusFirstCommandMenuControl(commandModelList);
       }
 
-      function openCommandSubagentModelListAndFocus() {
-        if (!commandSubagentModelSwitch || isSubagentModelSelectionLocked()) { return; }
-        commandSubagentModelListOpen = true;
-        commandSubagentModelProfile = '';
-        commandModelListOpen = false;
-        commandApprovalModeListOpen = false;
-        commandSkillListOpen = false;
-        renderCommandMenu();
-        focusFirstCommandMenuControl(commandSubagentModelList);
-      }
-
-
       function openCommandApprovalModeListAndFocus() {
         if (!commandApprovalModeSwitch || isApprovalModeSelectionLocked()) { return; }
         commandApprovalModeListOpen = true;
         commandModelListOpen = false;
-        commandSubagentModelListOpen = false;
-        commandSubagentModelProfile = '';
         commandSkillListOpen = false;
         renderCommandMenu();
         focusFirstCommandMenuControl(commandApprovalModeList);
@@ -256,7 +207,6 @@ export const commandMenuImplementationFragment: WebviewFragment = {
         if ((!commandSkillsMainButton && !commandSkillsButton) || !canChangeContext()) { return; }
         commandSkillListOpen = true;
         commandModelListOpen = false;
-        commandSubagentModelListOpen = false;
         commandApprovalModeListOpen = false;
         vscode.postMessage({ type: 'requestSkills' });
         renderCommandMenu();
@@ -336,7 +286,6 @@ export const commandMenuRenderFragment: WebviewFragment = {
         commandMenu.classList.toggle('allows-model-selection', Boolean(state.isBusy && !isModelSelectionLocked()));
         commandMenu.classList.toggle('allows-approval-selection', Boolean(state.isBusy && !isApprovalModeSelectionLocked()));
         renderCommandModel();
-        renderCommandSubagentModel();
         renderCommandApprovalMode();
         renderCompressionThreshold();
         renderCommandSkillFilter();

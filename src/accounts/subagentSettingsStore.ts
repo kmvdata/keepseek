@@ -40,7 +40,14 @@ export class SubagentSettingsStore {
   public async loadAll(): Promise<SubagentModelSettingsSnapshot> {
     try {
       const bytes = await vscode.workspace.fs.readFile(this.uri);
-      return normalizeSubagentModelSettingsSnapshot(JSON.parse(this.decoder.decode(bytes)));
+      const snapshot = normalizeSubagentModelSettingsSnapshot(JSON.parse(this.decoder.decode(bytes)));
+      // Follow-main is the only effective setting: legacy fixed defaults and
+      // per-profile selections must not pin child or session-title models.
+      return {
+        version: 2,
+        default: { version: 1, mode: 'follow-main', updatedAt: snapshot.default.updatedAt },
+        profiles: {}
+      };
     } catch {
       return createDefaultSubagentModelSettingsSnapshot();
     }

@@ -31,7 +31,6 @@ export const approvalBindingsFragment: WebviewFragment = {
           commandApprovalModeListOpen = !commandApprovalModeListOpen;
           if (commandApprovalModeListOpen) {
             commandModelListOpen = false;
-            commandSubagentModelListOpen = false;
             commandSkillListOpen = false;
           }
           renderCommandMenu();
