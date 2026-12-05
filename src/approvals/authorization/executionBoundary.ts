@@ -7,6 +7,7 @@ import { getFileReferenceAuthorizationKey } from '../../context/references/fileR
 import { findCanonicalWorkspaceFolder } from './pathScope';
 import { inspectGitCommandReplan, type GitCommandReplan } from './commandSemantics';
 import type { CommandScope } from './commandScope';
+import { HostExecutionConsentRequiredError } from '../../runs/executionBackend';
 
 export class CommandCapabilityError extends Error {
   public constructor(public readonly diagnostic: CommandCapabilityDiagnostic) {
@@ -44,6 +45,11 @@ export async function validateDraftRunBeforeApproval(
   // Approve all is a straight-through mode: it neither verifies the launch
   // profile nor waits for an external-directory authorization.
   if (mode !== 'approve-all') checkDraftRunApprovalBoundary(draftRun, authorizedExternalReferenceUris);
+  // Windows auto without an isolation backend: a write command never falls
+  // through to host execution; the provider asks for one explicit consent.
+  if (scope?.hostExecutionConsentRequired && mode !== 'approve-all') {
+    throw new HostExecutionConsentRequiredError(scope.projectExecutionUnavailable);
+  }
   if (!scope) {
     const cwdUri = vscode.Uri.parse(draftRun.spec.cwdUri);
     const stat = await vscode.workspace.fs.stat(cwdUri);

@@ -639,6 +639,7 @@ export function getScript(): string {
     const settingsMenu = document.getElementById('settingsMenu');
     const settingsApiKeyMenuItem = document.getElementById('settingsApiKeyMenuItem');
     const settingsHistoryMenuItem = document.getElementById('settingsHistoryMenuItem');
+    const settingsExecutionBackendMenuItem = document.getElementById('settingsExecutionBackendMenuItem');
     const settingsRequestTimeoutValue = document.getElementById('settingsRequestTimeoutValue');
     let pendingModelRequestTimeoutSeconds = null;
     let pendingModelRequestTimeoutFocus = false;
@@ -1258,6 +1259,15 @@ ${conversationsStateFragment.source}
         event.stopPropagation();
         closeSettingsMenu();
         vscode.postMessage({ type: 'openHistorySettings' });
+      });
+    }
+
+    if (settingsExecutionBackendMenuItem) {
+      settingsExecutionBackendMenuItem.addEventListener('click', function(event) {
+        event.preventDefault();
+        event.stopPropagation();
+        closeSettingsMenu();
+        vscode.postMessage({ type: 'configureExecutionBackend' });
       });
     }
 
@@ -3445,15 +3455,15 @@ ${conversationsSessionListFragment.source}
       appendDraftRunField(fields, t('draftRunCommand'), formatShellCommand(spec.executable, spec.args, spec.env), true, true);
       var dispatch = draftRun.dispatch;
       if (dispatch) {
-        var boundaryKey = 'draftRunBoundary_' + dispatch.boundary;
-        if (t(boundaryKey) !== boundaryKey) appendDraftRunField(fields, t('draftRunExecutionBoundary'), t(boundaryKey), false);
-        if (dispatch.containerImage) appendDraftRunField(fields, t('draftRunContainerImage'), dispatch.containerImage, true);
+        appendDraftRunBoundary(fields, dispatch);
         var launchArgs = dispatch.args || spec.args;
         if (dispatch.executable && Array.isArray(launchArgs)
           && (dispatch.boundary === 'git_transport' || dispatch.executable !== spec.executable)) {
           var launchKey = dispatch.boundary === 'git_transport' ? 'draftRunTransportCommand' : 'draftRunVerifiedCommand';
           appendDraftRunField(fields, t(launchKey), formatShellCommand(dispatch.executable, launchArgs, []), true);
         }
+      } else if (spec.executionBoundary) {
+        appendDraftRunBoundary(fields, spec.executionBoundary);
       }
       var cwdDisplay = String(spec.cwdLabel || '');
       var cwdUri = String(spec.cwdUri || '');
@@ -3737,6 +3747,24 @@ ${conversationsSessionListFragment.source}
         row.append(createDraftRunCopyButton(String(value)));
       }
       container.append(row);
+    }
+
+    // Boundary facts are host-resolved. A missing i18n key is never shown as a
+    // raw key, and the read-only host fallback never implies a sandbox.
+    function appendDraftRunBoundary(container, record) {
+      if (!record) return;
+      if (record.requiresConsent === true) {
+        appendDraftRunField(container, t('draftRunExecutionBoundary'), t('draftRunBoundaryConsentRequired'), false);
+        return;
+      }
+      var boundaryKey = record.boundarySource === 'readonly_no_backend'
+        ? 'draftRunBoundary_readonly_no_backend'
+        : 'draftRunBoundary_' + record.boundary;
+      if (t(boundaryKey) !== boundaryKey) appendDraftRunField(container, t('draftRunExecutionBoundary'), t(boundaryKey), false);
+      if (record.enforcement) {
+        var enforcementKey = 'draftRunEnforcement_' + record.enforcement;
+        if (t(enforcementKey) !== enforcementKey) appendDraftRunField(container, t('draftRunEnforcement'), t(enforcementKey), false);
+      }
     }
 
     function createDraftRunCopyButton(text) {

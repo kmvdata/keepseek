@@ -8,7 +8,8 @@ import { isPathInside } from '../../approvals/authorization/pathScope';
 import { createBoundedReviewText, hashApprovalText, hashApprovalValue } from '../../approvals/approvalReviewHash';
 import { findSensitiveEvidence, redactSensitiveReviewText } from '../../approvals/sensitiveText';
 import { createControlledEnvironment } from '../../runs/executionEnvironment';
-import { getProjectExecutionMode, inspectProjectExecution } from '../../runs/projectExecutionIsolation';
+import { resolveExecutionBackendPlan } from '../../runs/executionBackend';
+import { inspectProjectExecution } from '../../runs/projectExecutionIsolation';
 import type { ApprovalMode, SafeNpmScript } from '../../shared/types';
 import { hasValidationBlockingRisk } from './validationRisk';
 
@@ -66,18 +67,15 @@ export async function inspectValidationSnapshot(folder: vscode.WorkspaceFolder, 
   if (!selected?.trim()) throw new ValidationUnavailableError('script_missing');
   const names = ['pre' + script, script, 'post' + script];
   const entries = names.flatMap(name => typeof scripts?.[name] === 'string' ? [[name, scripts[name] as string] as const] : []);
-  const isolated = approvalMode === 'ask' && getProjectExecutionMode() === 'isolated';
+  const plan = approvalMode === 'ask' ? resolveExecutionBackendPlan() : undefined;
+  const isolated = plan !== undefined && plan.kind !== 'host';
   if (entries.some(([, definition]) => findSensitiveEvidence(definition) || (!isolated && hasValidationBlockingRisk(definition)))) {
     throw new Error('A validation or lifecycle script has a prohibited effect or contains sensitive material. / 验证或生命周期脚本包含受禁止的操作或敏感内容。');
   }
   const env = createControlledEnvironment([]);
-  const useImageNpm = isolated && process.platform === 'win32';
-  const { executable, argv, identity } = useImageNpm ? {
-    executable: 'npm', argv: ['--userconfig=/dev/null', '--globalconfig=/dev/.keepseek-empty-npmrc', '--workspaces=false', 'run', script],
-    identity: { runtime: 'container-npm', cliIdentity: undefined }
-  } : await resolveHostNpmLaunch(cwd, script, env);
+  const { executable, argv, identity } = await resolveHostNpmLaunch(cwd, script, env);
   const projectExecution = approvalMode === 'ask'
-    ? await inspectProjectExecution(cwd, cwd, executable, useImageNpm ? { containerCommand: 'npm' } : undefined)
+    ? await inspectProjectExecution(cwd, cwd, executable)
     : undefined;
   if (projectExecution && isolated !== (projectExecution.kind !== 'host')) {
     throw new Error('Validation execution settings changed. / 验证执行设置已变化。');

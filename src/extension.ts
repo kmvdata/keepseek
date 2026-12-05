@@ -131,6 +131,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       'keepseek.useHostProjectExecution',
       () => provider.useHostProjectExecution()
     ),
+    vscode.commands.registerCommand(
+      'keepseek.configureExecutionBackend',
+      () => provider.configureExecutionBackend()
+    ),
     vscode.workspace.onDidChangeConfiguration((event) => {
       if (event.affectsConfiguration(KEEPSEEK_CONFIGURATION_NAMESPACE)) {
         provider.refreshConfiguration();

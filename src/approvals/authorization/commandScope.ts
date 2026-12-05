@@ -7,14 +7,15 @@ import { fileURLToPath } from 'node:url';
 import * as vscode from 'vscode';
 import type { ApprovalMode, DraftRun } from '../../shared/types';
 import { createControlledEnvironment } from '../../runs/executionEnvironment';
-import { getProjectExecutionMode, inspectProjectExecution, isProjectExecutionEnvNameSupported,
-  type ProjectExecutionBoundary } from '../../runs/projectExecutionIsolation';
+import { inspectProjectExecution, isProjectExecutionEnvNameSupported,
+  ProjectExecutionBackendUnavailableError, type ProjectExecutionBoundary } from '../../runs/projectExecutionIsolation';
+import { ACL_BACKEND_NOT_READY_MESSAGE, resolveExecutionBackendPlan } from '../../runs/executionBackend';
 import { findSensitiveEvidence } from '../sensitiveText';
 import { assertOperationPath, isGitProjectSkillPath, isProtectedOperationPath } from './protectedTargets';
 import type { GitRemoteScope } from './gitRemoteScope';
 import { inspectLocalGitScope, type GitTagSnapshot } from './localGitScope';
 import { inspectPackageLaunch, parseLiteralLifecycleArgv } from './packageLaunch';
-import { analyzeCommand, isGitReleaseRef, type CommandSemantics } from './commandSemantics';
+import { analyzeCommand, isGitReleaseRef, isReadOnlyCommandSemantics, type CommandSemantics } from './commandSemantics';
 import { isNodeProgram, isPythonProgram } from './projectLaunchArguments';
 import { fileIdentity, hashRegularFile, inspectProjectExecutable, inspectPythonVenv, installedBunPath, installedInterpreter, installedLaunchPath,
   isNativeExecutable, type ResolvedExecutable } from './projectLaunchIdentity';
@@ -40,6 +41,11 @@ export interface CommandScope {
   environmentNames?: string[];
   projectExecution?: ProjectExecutionBoundary;
   projectExecutionUnavailable?: string;
+  /** Windows auto without a backend: a write command needs explicit host consent. */
+  hostExecutionConsentRequired?: boolean;
+  executionBoundaryFailure?: 'host_consent_required' | 'acl_not_ready';
+  /** Static grammar found only read effects; also recorded on the DraftRun. */
+  readonlyCommand?: boolean;
   /** The launcher and visible scope are bound to an active, user-selected execution profile. */
   verifiedProjectCommand?: boolean;
   /** The interpreter, on-disk entry and explicit argv paths were verified. */
@@ -68,7 +74,8 @@ export async function inspectDraftRunScope(run: Pick<DraftRun, 'spec'>, inspectR
   const delegate = inspection === 'ask';
   const parsed = analyzeCommand(run.spec);
   const usesProjectExecution = delegate && !parsed.gitRemote && !run.spec.restricted;
-  const isolated = usesProjectExecution && getProjectExecutionMode() !== 'host';
+  const backendPlan = usesProjectExecution ? resolveExecutionBackendPlan() : undefined;
+  const isolated = usesProjectExecution && backendPlan?.kind !== 'host';
   const diagnostics = [...parsed.reasons];
   const roots = await Promise.all((vscode.workspace.workspaceFolders ?? []).filter(f => f.uri.scheme === 'file')
     .map(f => canonicalPath(f.uri.fsPath)));
@@ -202,11 +209,7 @@ export async function inspectDraftRunScope(run: Pick<DraftRun, 'spec'>, inspectR
   }
   const env = createControlledEnvironment(run.spec.env);
   const executable = await resolveExecutable(run.spec.executable, cwd, env);
-  // The pinned Linux image owns PATH on Windows. A bare command may be
-  // present there even when the Windows host only has a .cmd shim or no tool.
-  const containerCommand = isolated && process.platform === 'win32' && !executable
-    && /^[A-Za-z0-9][A-Za-z0-9_.+-]*$/u.test(run.spec.executable) ? run.spec.executable : undefined;
-  const requestedLauncher = executable?.launchPath ?? containerCommand;
+  const requestedLauncher = executable?.launchPath;
   if (executable && vscode.workspace.textDocuments?.some(document => document.isDirty && document.uri.scheme === 'file'
     && [executable.path, executable.launchPath].includes(path.resolve(document.uri.fsPath)))) {
     throw new Error('The launcher has unsaved changes. Nothing executed. / 启动程序有未保存的修改，尚未执行。');
@@ -308,6 +311,12 @@ export async function inspectDraftRunScope(run: Pick<DraftRun, 'spec'>, inspectR
   const gitRuntime = diagnostics.findIndex(item => item.code === 'git_runtime');
   const boundedGitOptions = gitCommand && (delegate || ['status', 'diff', 'log', 'show'].includes(gitCommand.value));
   const exactStatusPager = delegate && parsed.gitReplan?.code === 'git_status_pager_override';
+  // Only these exact argv can render a diff and run a textconv helper. Index-only
+  // queries must not inherit Git for Windows' system-level helper defaults.
+  const diffProducingOption = Boolean(gitCommand && parsed.arguments.some(argument =>
+    argument.index > gitCommand.index && argument.role === 'option'
+    && ['-p', '-u', '--patch', '--stat', '--numstat', '--shortstat', '--name-only', '--name-status',
+      '--raw', '--summary', '--check', '--binary'].includes(argument.value)));
   if (executable && installed && gitCommand && gitRuntime >= 0
     && diagnostics.every(item => ['git_runtime', 'git_commit_argv', 'git_ref_mutation', 'missing_option_value'].includes(item.code)
       || (boundedGitOptions && item.code === 'unsupported_option') || (exactStatusPager && item.code === 'git_configuration'))
@@ -316,6 +325,7 @@ export async function inspectDraftRunScope(run: Pick<DraftRun, 'spec'>, inspectR
       roots: delegate && selectedProjectRoot ? [selectedProjectRoot] : roots, cwdChanges: gitCommand.cwdChanges,
       subcommand: gitCommand.value, env, commitAll: parsed.gitCommit?.all,
       refMutation: parsed.gitRefMutation, remote: parsed.gitRemote, remoteMetadataOnly: inspectRemote === 'metadata',
+      producesDiff: gitCommand.value === 'diff' || gitCommand.value === 'show' || diffProducingOption,
       tagSnapshotRef: tagSnapshot?.ref.startsWith('refs/tags/') && isGitReleaseRef(tagSnapshot.ref) ? tagSnapshot.ref : undefined,
       signal: tagSnapshot?.signal,
       noOptionalLocks: parsed.arguments.some(argument => argument.index < gitCommand.index && argument.value === '--no-optional-locks'),
@@ -364,30 +374,45 @@ export async function inspectDraftRunScope(run: Pick<DraftRun, 'spec'>, inspectR
   const externalUris = [...external].sort();
   let projectExecution: ProjectExecutionBoundary | undefined;
   let projectExecutionUnavailable: string | undefined;
-  if (usesProjectExecution && requestedLauncher) {
+  let hostExecutionConsentRequired = false;
+  let executionBoundaryFailure: CommandScope['executionBoundaryFailure'];
+  let readonlyCommand = false;
+  if (usesProjectExecution && backendPlan?.kind === 'acl' && !projectExecutionUnavailable) {
+    // The phase-2 ACL backend is not implemented; an explicit ACL selection
+    // fails closed instead of falling back to another backend.
+    projectExecutionUnavailable = ACL_BACKEND_NOT_READY_MESSAGE;
+    executionBoundaryFailure = 'acl_not_ready';
+  }
+  if (usesProjectExecution && requestedLauncher && !projectExecutionUnavailable) {
     const projectCwd = selectedProjectRoot && isPathInside(selectedProjectRoot, cwd);
     const executionRoot = projectCwd ? selectedProjectRoot : isolated ? undefined : cwd;
     const unsupportedEnv = isolated && run.spec.env.find(entry => !isProjectExecutionEnvNameSupported(entry.name));
+    const mightWrite = parsed.effects.some(effect => !['workspace_read', 'long_running'].includes(effect))
+      || diagnostics.some(item => ['unsupported_program', 'unsupported_option', 'unsupported_pathspec', 'git_configuration', 'external_helper'].includes(item.code));
+    readonlyCommand = !mightWrite && isReadOnlyCommandSemantics(parsed);
     if (!executionRoot || isolated && externalUris.length) {
       projectExecutionUnavailable = 'The current execution profile cannot cover the command\'s project paths. / 当前执行环境无法覆盖命令的工程路径。';
     } else if (unsupportedEnv) {
       projectExecutionUnavailable = `This isolation profile cannot pass the requested environment variable: ${unsupportedEnv.name}. / 当前隔离环境无法传递所请求的环境变量：${unsupportedEnv.name}。`;
     } else {
-      const mightWrite = parsed.effects.some(effect => !['workspace_read', 'long_running'].includes(effect))
-        || diagnostics.some(item => ['unsupported_program', 'unsupported_option', 'unsupported_pathspec', 'git_configuration', 'external_helper'].includes(item.code));
       if (mightWrite && vscode.workspace.textDocuments?.some(document => document.isDirty && document.uri.scheme === 'file'
         && isPathInside(executionRoot, document.uri.fsPath))) {
         throw new Error('Save the project\'s dirty editors before running a command with possible writes. / 命令可能写入文件，请先保存当前工程中的未保存编辑器。');
       }
-      try { projectExecution = await inspectProjectExecution(executionRoot, cwd, requestedLauncher); }
-      catch (error) {
+      try {
+        projectExecution = await inspectProjectExecution(executionRoot, cwd, requestedLauncher, { allowReadOnlyHost: readonlyCommand });
+      } catch (error) {
         projectExecutionUnavailable = error instanceof Error ? error.message
           : 'Project execution boundary could not be verified. / 无法核实工程执行边界。';
+        if (error instanceof ProjectExecutionBackendUnavailableError) {
+          executionBoundaryFailure = error.reason;
+          hostExecutionConsentRequired = error.reason === 'host_consent_required';
+        }
       }
     }
   }
   const verifiedProjectCommand = Boolean(projectExecution && selectedProjectRoot && !externalUris.length);
-  const boundLauncher = executable?.launchPath ?? (projectExecution?.kind === 'container' ? projectExecution.executable : undefined);
+  const boundLauncher = executable?.launchPath;
   const trustedProjectScript = Boolean(interpreterVerified && localScript && !externalUris.length
     && !parsed.networkTargets?.length && !parsed.effects.includes('network')
     && diagnostics.every(item => item.code === 'script_execution' || item.code === 'environment_override'
@@ -400,9 +425,10 @@ export async function inspectDraftRunScope(run: Pick<DraftRun, 'spec'>, inspectR
     throw new Error('Executable cannot be resolved. Nothing executed. / 无法解析实际程序，尚未执行。');
   }
   const factsFingerprint = createHash('sha256').update(JSON.stringify({
-    version: 2, executable, env, roots, selectedProjectRoot, venv: venv?.fingerprint, packageRuntime: packageLaunch?.runtime, custom,
+    version: 3, executable, env, roots, selectedProjectRoot, venv: venv?.fingerprint, packageRuntime: packageLaunch?.runtime, custom,
     paths, pathIdentities, gitFingerprint, gitCwd, externalUris, diagnostics, trustedProjectScript,
-    argv: projectLaunch ? run.spec.args : undefined, networkTargets: parsed.networkTargets
+    argv: projectLaunch ? run.spec.args : undefined, networkTargets: parsed.networkTargets,
+    executionBoundary: backendPlan && { kind: backendPlan.kind, source: backendPlan.boundarySource, readonlyCommand }
   })).digest('hex');
   const fingerprint = projectExecution || projectExecutionUnavailable
     ? createHash('sha256').update(JSON.stringify([factsFingerprint, projectExecution?.fingerprint, projectExecutionUnavailable])).digest('hex')
@@ -411,7 +437,8 @@ export async function inspectDraftRunScope(run: Pick<DraftRun, 'spec'>, inspectR
     gitCwd, gitBranchRef, gitRemote, gitRepositoryIdentity, gitTagSnapshot,
     executable: executable?.path ?? boundLauncher, verifiedLauncher: installed || venv || packageLaunch || custom ? executable?.launchPath : undefined,
     boundLauncher, environment: env, environmentNames: Object.keys(env).sort(),
-    projectExecution, projectExecutionUnavailable, verifiedProjectCommand,
+    projectExecution, projectExecutionUnavailable, hostExecutionConsentRequired, executionBoundaryFailure, readonlyCommand,
+    verifiedProjectCommand,
     trustedProjectScript, projectScriptLaunchPath, projectScriptEntryUri: scriptEntry ? vscode.Uri.file(scriptEntry).toString() : undefined,
     projectScriptEntryIdentity, projectScriptEntryStat,
     uncertain: diagnostics.length > 0, diagnostics,

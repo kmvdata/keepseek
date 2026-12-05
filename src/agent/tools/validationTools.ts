@@ -2,7 +2,8 @@ import { redactSensitiveReviewText } from '../../approvals/sensitiveText';
 import { acquireWriteLease } from '../../sessions/queue/writeLeaseRegistry';
 import { spawn } from 'node:child_process';
 import { terminateProcessTree } from '../../runs/draftRunExecutor';
-import { getProjectExecutionMode, prepareProjectExecution, ProjectExecutionUnavailableError } from '../../runs/projectExecutionIsolation';
+import { prepareProjectExecution, ProjectExecutionBackendUnavailableError, ProjectExecutionUnavailableError } from '../../runs/projectExecutionIsolation';
+import { resolveExecutionBackendPlan } from '../../runs/executionBackend';
 import { inspectValidationSnapshot, ValidationUnavailableError, type ValidationSnapshot } from './validationSnapshot';
 import * as vscode from 'vscode';
 import {
@@ -215,7 +216,7 @@ export async function getAvailableSafeValidationScripts(approvalMode?: ApprovalM
     return [];
   }
   const scripts = await readNpmScripts(workspaceFolder);
-  const isolated = approvalMode === 'ask' && getProjectExecutionMode() === 'isolated';
+  const isolated = approvalMode === 'ask' && resolveExecutionBackendPlan().kind !== 'host';
   const definitions = SAFE_NPM_SCRIPT_ORDER.map((script) => ({ script, definition: scripts?.[script] }));
   return definitions
     .filter((entry): entry is { script: SafeNpmScript; definition: string } =>
@@ -277,8 +278,14 @@ export async function preflightSafeValidation(input: {
     if (error instanceof ValidationUnavailableError) {
       return { status: 'unavailable', script: input.script, error: unavailableValidationMessage(input.language, input.script, error) };
     }
+    const hostConsentHint = error instanceof ProjectExecutionBackendUnavailableError
+      && error.reason === 'host_consent_required'
+      ? (input.language === 'en'
+        ? ' Fixed validation writes to the workspace, so it needs an explicit host choice: run "KeepSeek: Use Host Execution for Project Commands (This Machine)" and retry.'
+        : ' 固定验证会写入工作区，需要显式选择宿主权限：请运行 “KeepSeek: Use Host Execution for Project Commands (This Machine)” 后重试。')
+      : '';
     return { status: 'blocked', failureCode: error instanceof ProjectExecutionUnavailableError ? 'insufficient_launch_evidence' : undefined,
-      error: error instanceof Error ? error.message : String(error) };
+      error: (error instanceof Error ? error.message : String(error)) + hostConsentHint };
   }
 }
 
@@ -428,7 +435,7 @@ Promise<{ exitCode?: number; timedOut: boolean; aborted: boolean; output?: strin
   if (signal?.aborted) return { timedOut: false, aborted: true };
   const deadline = Date.now() + timeoutMs;
   const prepared = snapshot.projectExecution
-    ? await prepareProjectExecution(snapshot.projectExecution, snapshot.executable, snapshot.argv, snapshot.env, signal, timeoutMs)
+    ? await prepareProjectExecution(snapshot.projectExecution, snapshot.executable, snapshot.argv, snapshot.env, signal)
     : undefined;
   try {
     if (signal?.aborted) return { timedOut: false, aborted: true };

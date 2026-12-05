@@ -100,7 +100,7 @@ function inspectProjectRunEligibility(run: DraftRun, scope: CommandScope, semant
       return { code: 'hard_blocked', reason: reason
         || 'This Git command needs an isolated execution profile. / 此 Git 命令需要隔离执行环境。' };
     }
-    const readsRepository = semantics.gitLocalQuery || ['show', 'diff', 'log', 'status', 'ls-files'].includes(git.value);
+    const readsRepository = semantics.gitLocalQuery || ['show', 'diff', 'log', 'status', 'ls-files', 'stash', 'remote'].includes(git.value);
     const noIndex = git.value === 'diff' && semantics.arguments.some(item => item.role === 'option' && item.value === '--no-index');
     if (readsRepository && !noIndex && !scope.gitCwd) return { code: 'insufficient_launch_evidence', reason: reason
       || 'The exact Git repository could not be verified. / 无法核实 Git 仓库。' };

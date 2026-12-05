@@ -80,6 +80,7 @@ export type WebviewMessage =
   | { type: 'stopBackgroundRun' }
   | { type: 'openApiSettings' }
   | { type: 'openHistorySettings' }
+  | { type: 'configureExecutionBackend' }
   | { type: 'previewHistoryCleanup'; requestId: string; scope: 'current' | 'all'; mode: 'olderThan' | 'all'; days?: number }
   | { type: 'requestHistoryCleanup'; requestId: string; previewToken: string }
   | { type: 'dismissHistoryCleanupPreview'; requestId: string }

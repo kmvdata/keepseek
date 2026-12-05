@@ -58,6 +58,9 @@ export async function inspectLocalGitScope(input: {
   remoteTargetOnly?: boolean;
   refMutation?: { name: string; action: 'create' | 'delete' | 'force' };
   tagSnapshotRef?: string;
+  /** Whether the exact argv can render a diff (and therefore run textconv).
+   * Defaults by subcommand: diff/show yes, log only with a patch option. */
+  producesDiff?: boolean;
   signal?: AbortSignal;
 }): Promise<GitScopeResult> {
   try {
@@ -147,6 +150,17 @@ export async function inspectLocalGitScope(input: {
       configEntries.push([key, separator < 0 ? '' : field.slice(separator + 1)]);
     }
     const effective = new Map(configEntries);
+    // A helper is only relevant when this exact subcommand can invoke it.
+    // `git ls-files` never renders a diff or converts worktree contents, so
+    // Git for Windows' system-level `diff.astextplain.textconv` and
+    // `filter.lfs.*` defaults must not block an index-only query.
+    const diffCapable = input.producesDiff ?? (input.subcommand === 'diff' || input.subcommand === 'show');
+    const filterCapable = input.subcommand === 'add' || input.subcommand === 'commit'
+      || input.subcommand === 'diff' || input.subcommand === 'status';
+    const prettyCapable = input.subcommand === 'log' || input.subcommand === 'show';
+    const diffConfig = /^(?:diff\.external|diff\..*\.(?:command|textconv))$/u;
+    const filterConfig = /^filter\..*\.(?:clean|process)$/u;
+    const prettyConfig = /^pretty\./u;
     for (const [key, value] of effective) {
       if (key === 'core.worktree') {
         const target = await canonicalPath(joinUnresolvedPath(metadata, value));
@@ -155,10 +169,13 @@ export async function inspectLocalGitScope(input: {
       }
       if (/^include(?:if)?\./u.test(key)
         || /^extensions\.(?:partialclone|worktreeconfig)$/u.test(key) || /^remote\..*\.promisor$/u.test(key)
-        || /^submodule\./u.test(key) || /^filter\..*\.(?:clean|process)$/u.test(key)
-        || /^(?:diff\.external|diff\..*\.(?:command|textconv)|pretty\..*|gc\.recentobjectshook)$/u.test(key)
-        || (key === 'format.pretty' && /%G/u.test(value))
-        || (key === 'log.showsignature' && !isDisabled(value))
+        || /^submodule\./u.test(key)
+        || filterConfig.test(key) && filterCapable
+        || diffConfig.test(key) && diffCapable
+        || prettyConfig.test(key) && prettyCapable
+        || (key === 'format.pretty' && prettyCapable && /%G/u.test(value))
+        || (key === 'log.showsignature' && prettyCapable && !isDisabled(value))
+        || (key === 'gc.recentobjectshook' && !isDisabled(value))
         || (key === 'core.fsmonitor' && !isDisabled(value))
         || (key === 'core.splitindex' && !isDisabled(value))
         || (input.subcommand === 'commit' && key === 'commit.gpgsign' && !isDisabled(value))

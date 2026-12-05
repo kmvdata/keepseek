@@ -105,6 +105,8 @@ export function analyzeCommandCapability(spec: DraftRunSpec, semantics = analyze
       'git rev-parse --verify [--quiet] [--end-of-options] <revision>'
     ],
     'git/rev-list': ['git rev-list --count revision|A..B'],
+    'git/stash': ['git stash list'],
+    'git/remote': ['git remote [-v|--verbose] (URL userinfo is redacted)'],
     head: ['head [-n N] [--] path...'], cat: ['cat [--] path...']
   };
   return { version: COMMAND_CAPABILITY_VERSION, semantics,

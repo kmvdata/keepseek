@@ -48,6 +48,11 @@ export const DEFAULT_AGENT_MAX_TREE_UPSTREAM_TOKENS = 0;
 export const DEFAULT_SUBAGENT_MAX_UPSTREAM_TOKENS = 500_000;
 export const DEFAULT_DRAFT_RUN_TIMEOUT_MS = 120_000;
 export const DEFAULT_DRAFT_RUN_MAX_TRANSCRIPT_BYTES = 131_072;
+
+/** Machine-scoped execution selections. `projectExecution=host` wins over the backend. */
+export type ProjectExecutionSelection = 'isolated' | 'host';
+export type ExecutionBackendSelection = 'auto' | 'acl';
+export const DEFAULT_EXECUTION_BACKEND: ExecutionBackendSelection = 'auto';
 export const DEFAULT_REQUEST_RETRY_BASE_MS = 1_000;
 export const DEFAULT_MODEL_REQUEST_TIMEOUT_SECONDS = 3_600;
 export const MODEL_REQUEST_TIMEOUT_PRESETS = [
@@ -321,6 +326,20 @@ export function getConfiguredDraftRunTimeoutMs(): number {
     .getConfiguration(KEEPSEEK_CONFIGURATION_NAMESPACE)
     .get<number>('draftRun.timeoutMs', DEFAULT_DRAFT_RUN_TIMEOUT_MS);
   return normalizeIntegerInRange(configured, 1_000, 1_800_000, DEFAULT_DRAFT_RUN_TIMEOUT_MS);
+}
+
+/** User (machine) setting only: inspect globalValue so a workspace value can
+ * never relax execution, matching the machine scope in package.json. */
+export function getConfiguredProjectExecution(): ProjectExecutionSelection {
+  return vscode.workspace.getConfiguration(KEEPSEEK_CONFIGURATION_NAMESPACE)
+    .inspect?.('projectExecution')?.globalValue === 'host' ? 'host' : 'isolated';
+}
+
+/** User (machine) setting only. Unknown or missing values stay `auto`. */
+export function getConfiguredExecutionBackend(): ExecutionBackendSelection {
+  const configured = vscode.workspace.getConfiguration(KEEPSEEK_CONFIGURATION_NAMESPACE)
+    .inspect?.('executionBackend')?.globalValue;
+  return configured === 'acl' ? configured : DEFAULT_EXECUTION_BACKEND;
 }
 
 export function getConfiguredDraftRunMaxTranscriptBytes(): number {

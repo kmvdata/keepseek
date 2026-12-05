@@ -31,6 +31,12 @@ export function createSettingsMenuFragment(versionLabel: string): WebviewTemplat
           <span class="command-row-description" data-i18n="settingsHistoryMenuDescription">默认显示范围与 60 天清理</span>
         </span>
       </button>
+      <button id="settingsExecutionBackendMenuItem" type="button" class="command-row settings-menu-row">
+        <span class="command-row-main">
+          <span class="command-row-title" data-i18n="settingsExecutionBackendTitle">执行后端</span>
+          <span class="command-row-description" data-i18n="settingsExecutionBackendDescription">自动 / ACL / 容器（仅本机）</span>
+        </span>
+      </button>
       <div class="settings-debug-item">
         <button id="settingsDebugMenuItem" type="button" class="command-row settings-menu-row" aria-haspopup="menu" aria-expanded="false">
           <span class="command-row-main">

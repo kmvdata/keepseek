@@ -13,6 +13,7 @@ import type {
 import { analyzeCommandCapability } from '../approvals/authorization/commandCapability';
 import { analyzeDraftRunEffects } from '../approvals/authorization/commandEffects';
 import { findCanonicalWorkspaceFolder } from '../approvals/authorization/pathScope';
+import { pendingBoundaryDecision } from './executionBackend';
 
 export interface DraftRunProposalInput {
   executable: string;
@@ -65,6 +66,7 @@ export async function createDraftRunProposal(input: DraftRunProposalInput, mode?
     env,
     ...normalizeDraftRunPlan(input)
   };
+  spec.executionBoundary = pendingBoundaryDecision(spec);
   return {
     id: randomUUID(),
     spec,

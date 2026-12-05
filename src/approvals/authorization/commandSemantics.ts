@@ -23,6 +23,8 @@ export interface CommandSemantics {
   gitLocalQuery?: GitLocalQuery;
   gitTagCreate?: { ref: string; target?: string };
   gitRemote?: GitRemoteCommand;
+  /** `remote` name listing; verbose output is redacted before it leaves the run. */
+  gitRemoteList?: 'names' | 'verbose';
   gitCommit?: { all: boolean; messages: string[] };
   gitRefMutation?: { name: string; action: 'create' | 'delete' | 'force' };
   gitReplan?: GitCommandReplan;
@@ -301,16 +303,28 @@ export function analyzeCommand(spec: DraftRunSpec): CommandSemantics {
         '修改已有本地引用需要结合当前任务审查。');
     }
     const viewing = ['show', 'diff', 'log'].includes(subcommand);
+    // Index/ref/config-only queries that never mutate and never enter the
+    // network. Verbose remote listings are retained, but their output is
+    // credential-redacted before it leaves the DraftRun.
+    const stashList = subcommand === 'stash' && operands.length === 1 && operands[0] === 'list';
+    const remoteListVerbose = subcommand === 'remote' && operands.length === 1
+      && ['-v', '--verbose'].includes(operands[0]);
+    const remoteListNames = subcommand === 'remote' && operands.length === 0;
+    const remoteList = remoteListNames || remoteListVerbose;
+    if (remoteList) result.gitRemoteList = remoteListVerbose ? 'verbose' : 'names';
     if (['add', 'apply', 'am', 'branch', 'checkout', 'clean', 'clone', 'commit', 'fetch', 'gc', 'init', 'merge', 'mv',
       'pull', 'push', 'rebase', 'remote', 'reset', 'restore', 'revert', 'rm', 'stash', 'switch', 'tag', 'worktree'].includes(subcommand)
-      && !listingTags && !result.gitTagQueryNeedsSort) effects.add('git_mutation');
+      && !listingTags && !result.gitTagQueryNeedsSort && !stashList && !remoteList) effects.add('git_mutation');
     if (['clone', 'fetch', 'pull', 'push', 'ls-remote'].includes(subcommand)) effects.add('network');
     const staging = subcommand === 'add';
     const committing = subcommand === 'commit';
     const status = subcommand === 'status';
     const listFiles = subcommand === 'ls-files';
     const localQuery = ['merge-base', 'rev-parse', 'rev-list'].includes(subcommand);
-    if (!viewing && !staging && !committing && !status && !listFiles && !listingTags && !boundedRef && !result.gitRemote && !localQuery) unsupported(subcommand ?? 'missing Git subcommand', subcommand ? subcommandIndex : undefined);
+    if (!viewing && !staging && !committing && !status && !listFiles && !listingTags && !boundedRef
+      && !result.gitRemote && !localQuery && !stashList && !remoteList) {
+      unsupported(subcommand ?? 'missing Git subcommand', subcommand ? subcommandIndex : undefined);
+    }
     let query: GitLocalQuery | undefined;
     if (subcommand === 'rev-parse') {
       const verify = operands[0] === '--verify';
@@ -426,6 +440,10 @@ export function analyzeCommand(spec: DraftRunSpec): CommandSemantics {
         } else {
           arg(i, 'option'); unsupported(token, i);
         }
+      } else if (stashList && token === 'list') {
+        arg(i, 'text', token);
+      } else if (remoteListVerbose && ['-v', '--verbose'].includes(token)) {
+        arg(i, 'option');
       } else if (paths) {
         arg(i, 'read_path');
         if (token.startsWith(':') || /[*?[]/u.test(token)) reason('unsupported_pathspec', token,
@@ -658,4 +676,13 @@ export function analyzeCommand(spec: DraftRunSpec): CommandSemantics {
     'Environment overrides can change execution or configuration lookup.', '环境变量覆盖可能改变执行行为或配置查找。');
   result.effects = [...effects];
   return result;
+}
+
+/** Reuse the bounded argv grammar to classify a command as read-only.
+ * `git_runtime` only asks for live repository verification before automatic
+ * approval; it is not a write effect. Unknown programs/options stay outside
+ * this classification so they never receive the read-only host channel. */
+export function isReadOnlyCommandSemantics(semantics: CommandSemantics): boolean {
+  if (semantics.effects.some(effect => effect !== 'workspace_read' && effect !== 'long_running')) return false;
+  return semantics.reasons.every(reason => reason.code === 'git_runtime');
 }

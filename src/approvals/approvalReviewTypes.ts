@@ -4,15 +4,14 @@ import { isGitReleaseRef } from './authorization/commandSemantics';
 export const MAX_APPROVAL_TARGETS = 32;
 
 export type VerifiedProjectOperation = 'file_change' | 'script_launch' | 'project_process' | 'fixed_validation';
-export type ApprovalExecutionIsolation = 'none' | 'seatbelt' | 'bubblewrap' | 'container';
-export interface ApprovalContainerRuntime { image: string; command: string }
+export type ApprovalExecutionIsolation = 'none' | 'seatbelt' | 'bubblewrap';
 
 export type ApprovalBusinessAuthorization =
   | { kind: 'git_push'; authority: 'task' | 'project'; targets: string[]; refs: string[]; sourceCommit?: string }
   | { kind: 'confirmed_action'; authority: 'user_confirmation'; targets: string[]; receiptId: string };
 
 export function normalizeApprovalExecutionIsolation(value: unknown): ApprovalExecutionIsolation | undefined {
-  return (['none', 'seatbelt', 'bubblewrap', 'container'] as const).find(kind => kind === value);
+  return (['none', 'seatbelt', 'bubblewrap'] as const).find(kind => kind === value);
 }
 
 export function normalizeBusinessAuthorization(value: unknown): ApprovalBusinessAuthorization | undefined {
@@ -62,7 +61,7 @@ export type ApprovalReviewExactAction =
       script: SafeNpmScript;
       workspaceRootId: string;
       launch?: { cwdUri: string; executable: string; argv: string[]; envNames: string[]; scripts: BoundedReviewText;
-        osIsolation?: ApprovalExecutionIsolation; containerRuntime?: ApprovalContainerRuntime };
+        osIsolation?: ApprovalExecutionIsolation };
     }
   | {
       kind: 'draft_edit_apply' | 'draft_delete_apply';
@@ -93,7 +92,7 @@ export type ApprovalReviewExactAction =
         executionArgv?: string[];
         sourceRefs?: Array<{ ref: string; object: string }>;
         transport?: { destination: string; protocol: string };
-        osIsolation?: ApprovalExecutionIsolation; projectRootUri?: string; containerRuntime?: ApprovalContainerRuntime;
+        osIsolation?: ApprovalExecutionIsolation; projectRootUri?: string;
         paths: Array<{ uri: string; role: string; external: boolean }> };
       restricted?: {
         kind: 'python_ast_v1';

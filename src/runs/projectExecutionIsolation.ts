@@ -1,18 +1,15 @@
-import { execFile, spawn } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { constants, type Stats } from 'node:fs';
 import { access, mkdtemp, open, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import * as path from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
-import { promisify } from 'node:util';
-import * as vscode from 'vscode';
 import { isPathInside } from '../approvals/authorization/pathScope';
 import { isProtectedOperationPath } from '../approvals/authorization/protectedTargets';
-import { KEEPSEEK_CONFIGURATION_NAMESPACE } from '../shared/identity';
+import { getConfiguredProjectExecution } from '../shared/config';
 import { getNativeStoragePath } from '../shared/storageRoot';
+import { ACL_BACKEND_NOT_READY_MESSAGE, HOST_EXECUTION_CONSENT_MESSAGE, resolveExecutionBackendPlan } from './executionBackend';
 
-const exec = promisify(execFile);
 const linuxToolRoots = [
   '/bin', '/sbin', '/lib', '/lib32', '/lib64', '/usr/bin', '/usr/sbin', '/usr/lib', '/usr/lib32', '/usr/lib64',
   '/usr/libexec', '/usr/share', '/usr/include', '/usr/local/bin', '/usr/local/sbin', '/usr/local/lib',
@@ -33,11 +30,7 @@ const macSystemFiles = ['/dev/null', '/dev/random', '/dev/urandom', '/private/et
   '/private/etc/passwd', '/private/etc/group', '/private/etc/shells', '/private/var/db/xcode_select_link'];
 const safeEnvKeys = ['LANG', 'LC_ALL', 'LC_CTYPE', 'TERM', 'COLORTERM', 'CI', 'NO_COLOR', 'NODE_ENV',
   'PYTHONDONTWRITEBYTECODE'];
-const containerRoot = '/keepseek/project';
-const dockerHost = 'npipe:////./pipe/dockerDesktopLinuxEngine';
 const wrapperProbeTimeoutMs = 5_000;
-const dockerRemovalRetryMs = 125;
-const dockerRemovalWaitMs = 3_000;
 
 export type ProjectExecutionMode = 'isolated' | 'host';
 
@@ -50,9 +43,8 @@ interface ProjectExecutionIdentity {
 }
 
 export type ProjectExecutionBoundary = ProjectExecutionIdentity & (
-  | { kind: 'host' }
+  | { kind: 'host'; readonlyFallback?: boolean }
   | PosixExecutionBoundary
-  | { kind: 'container'; wrapper: string; image: string; containerCommand: string; containerCommandOverride?: string }
 );
 
 interface PosixExecutionBoundary {
@@ -80,12 +72,18 @@ export class ProjectExecutionUnavailableError extends Error {
   }
 }
 
-function globalSetting(name: string): unknown {
-  return vscode.workspace.getConfiguration(KEEPSEEK_CONFIGURATION_NAMESPACE).inspect?.(name)?.globalValue;
+/** A concrete backend failure. `host_consent_required` is the Windows auto
+ * fallback's write path: the host must ask before running with host permissions. */
+export class ProjectExecutionBackendUnavailableError extends ProjectExecutionUnavailableError {
+  public constructor(message: string,
+    public readonly reason: 'host_consent_required' | 'acl_not_ready') {
+    super(message);
+    this.name = 'ProjectExecutionBackendUnavailableError';
+  }
 }
 
 export function getProjectExecutionMode(): ProjectExecutionMode {
-  return globalSetting('projectExecution') === 'host' ? 'host' : 'isolated';
+  return getConfiguredProjectExecution();
 }
 
 export function isProjectExecutionEnvNameSupported(name: string): boolean {
@@ -177,7 +175,7 @@ function toolRootsFor(executable: string, root: string, home = homedir()): strin
 }
 
 export async function inspectProjectExecution(root: string, cwd: string, executable: string,
-  options: { containerCommand?: string } = {}): Promise<ProjectExecutionBoundary> {
+  options: { allowReadOnlyHost?: boolean } = {}): Promise<ProjectExecutionBoundary> {
   if (!isUsablePath(root) || !isUsablePath(cwd)) throw new ProjectExecutionUnavailableError(
     'Project execution requires local absolute paths. / 工程执行需要本地绝对路径。');
   const [projectRoot, canonicalCwd] = await Promise.all([realpath(root), realpath(cwd)]);
@@ -197,24 +195,37 @@ export async function inspectProjectExecution(root: string, cwd: string, executa
   }
   const location = [projectRoot, rootInfo.dev, rootInfo.ino, canonicalCwd, cwdInfo.dev, cwdInfo.ino];
   const base = { root: projectRoot, cwd: canonicalCwd, executable };
-  if (getProjectExecutionMode() === 'host') {
+  const plan = resolveExecutionBackendPlan();
+  if (plan.kind === 'host') {
+    if (!plan.explicitHost && options.allowReadOnlyHost !== true) {
+      // Windows auto without the ACL backend: a write command never runs on the
+      // host without the user's explicit choice.
+      throw new ProjectExecutionBackendUnavailableError(
+        HOST_EXECUTION_CONSENT_MESSAGE, 'host_consent_required');
+    }
     const executableRealPath = isUsablePath(executable) ? await realpath(executable) : '';
     if (!executableRealPath) throw new ProjectExecutionUnavailableError('Host execution needs an exact executable. / 宿主执行需要确切的启动器。');
-    return { ...base, kind: 'host', fingerprint: binding('host', location, executable, executableRealPath,
-      identity(await stat(executableRealPath))) };
+    const executableIdentity = identity(await stat(executableRealPath));
+    return plan.explicitHost
+      ? { ...base, kind: 'host', fingerprint: binding('host', location, executable, executableRealPath, executableIdentity) }
+      : { ...base, kind: 'host', readonlyFallback: true,
+        fingerprint: binding('host-readonly', location, executable, executableRealPath, executableIdentity) };
   }
-
-  if (process.platform === 'win32') return await inspectContainer(base, location, options.containerCommand);
+  if (plan.kind === 'acl') {
+    // The phase-2 Windows ACL backend is design-only. It never falls back to
+    // another backend because the user explicitly selected it.
+    throw new ProjectExecutionBackendUnavailableError(ACL_BACKEND_NOT_READY_MESSAGE, 'acl_not_ready');
+  }
   if (!isUsablePath(executable)) throw new ProjectExecutionUnavailableError(
     'Isolated execution needs an exact executable. / 隔离执行需要确切的启动器。');
   const executableRealPath = await realpath(executable);
   const executableInfo = await stat(executableRealPath);
   if (!executableInfo.isFile()) throw new ProjectExecutionUnavailableError('Invalid execution entry. / 执行入口无效。');
   const toolRoots = toolRootsFor(executableRealPath, projectRoot, home);
-  const kind = process.platform === 'darwin' ? 'seatbelt' : process.platform === 'linux' ? 'bubblewrap' : undefined;
+  const kind = plan.kind;
   const wrapper = await findWrapper(kind === 'seatbelt' ? ['/usr/bin/sandbox-exec']
-    : kind === 'bubblewrap' ? ['/usr/bin/bwrap', '/bin/bwrap'] : []);
-  if (!kind || !wrapper) throw new ProjectExecutionUnavailableError(
+    : ['/usr/bin/bwrap', '/bin/bwrap']);
+  if (!wrapper) throw new ProjectExecutionUnavailableError(
     'The platform isolation backend is unavailable. / 当前平台的工程隔离后端不可用。');
   if (kind === 'bubblewrap') {
     if (!['x64', 'arm64'].includes(process.arch)) throw new ProjectExecutionUnavailableError(
@@ -225,52 +236,6 @@ export async function inspectProjectExecution(root: string, cwd: string, executa
   await checkWrapper(wrapperKey, () => probePosixBoundary(kind, wrapper.file));
   return { ...base, kind, wrapper: wrapper.file, toolRoots, executableRealPath,
     fingerprint: binding(wrapperKey, location, executable, executableRealPath, identity(executableInfo), toolRoots) };
-}
-
-function containerPath(root: string, value: string): string {
-  return path.posix.join(containerRoot, path.relative(root, value).split(path.sep).join('/'));
-}
-
-function dockerEnvironment(config: string): NodeJS.ProcessEnv {
-  const { SystemRoot, WINDIR } = process.env;
-  return { SystemRoot, WINDIR, DOCKER_CONFIG: config };
-}
-
-async function inspectContainer(base: Omit<ProjectExecutionIdentity, 'fingerprint'>, location: unknown,
-  override?: string): Promise<ProjectExecutionBoundary> {
-  const image = globalSetting('projectExecutionContainerImage');
-  if (typeof image !== 'string' || !/^sha256:[a-f0-9]{64}$/u.test(image)) throw new ProjectExecutionUnavailableError(
-    'Configure an installed Docker Desktop Linux image by immutable sha256 ID. / 请配置 Docker Desktop 中已安装的 Linux 镜像 sha256 ID。');
-  if (!/^[A-Za-z]:[\\/]/u.test(base.root) || /[",]/u.test(base.root)) throw new ProjectExecutionUnavailableError(
-    'Docker isolation requires a local drive path without a comma or quote. / Docker 隔离需要不含逗号或引号的本地盘符路径。');
-  const programFiles = process.env.ProgramFiles;
-  const wrapper = await findWrapper(programFiles ? [path.join(programFiles, 'Docker', 'Docker', 'resources', 'bin', 'docker.exe')] : []);
-  if (!wrapper || !programFiles || !isPathInside(await realpath(programFiles), wrapper.file)) throw new ProjectExecutionUnavailableError(
-    'Docker Desktop could not be verified. / 无法核实 Docker Desktop。');
-  const projectExecutable = isUsablePath(base.executable) && isPathInside(base.root, base.executable);
-  const resolvedEntry = projectExecutable ? await realpath(base.executable) : undefined;
-  if (resolvedEntry && !isPathInside(base.root, resolvedEntry)) throw new ProjectExecutionUnavailableError(
-    'The project entry resolves outside the mounted project. / 工程入口解析到挂载工程之外。');
-  const entryIdentity = resolvedEntry ? identity(await stat(resolvedEntry)) : undefined;
-  const command = override ?? (projectExecutable ? containerPath(base.root, base.executable)
-    : path.basename(base.executable).replace(/\.(?:exe|cmd|bat)$/iu, ''));
-  if (command.includes('=') || ((!projectExecutable || override) && !/^[A-Za-z0-9][A-Za-z0-9_.+-]*$/u.test(command))) {
-    throw new ProjectExecutionUnavailableError('The container command could not be bound. / 无法绑定容器执行命令。');
-  }
-  const wrapperKey = binding('container', wrapper.file, identity(wrapper.info), image);
-  await checkWrapper(wrapperKey, async () => {
-    const config = await mkdtemp(path.join(tmpdir(), 'keepseek-docker-'));
-    try {
-      const result = await exec(wrapper.file, ['--host', dockerHost, 'image', 'inspect', '--format', '{{.Id}} {{.Os}}', image], {
-        env: dockerEnvironment(config), timeout: wrapperProbeTimeoutMs, windowsHide: true, maxBuffer: 4_096
-      });
-      if (result.stdout.trim() !== `${image} linux`) throw new Error('Image identity or platform differs.');
-    } catch { throw new ProjectExecutionUnavailableError(
-      'The pinned Linux image is unavailable on the local Docker Desktop engine. / 本机 Docker Desktop 引擎中没有指定的 Linux 镜像。'); }
-    finally { await rm(config, { recursive: true, force: true }); }
-  });
-  return { ...base, kind: 'container', wrapper: wrapper.file, image, containerCommand: command, containerCommandOverride: override,
-    fingerprint: binding(wrapperKey, location, base.executable, command, resolvedEntry, entryIdentity) };
 }
 
 function isolatedEnvironment(env: NodeJS.ProcessEnv, temporary: string, toolRoots: readonly string[],
@@ -421,86 +386,19 @@ async function runPosixProbe(launch: PreparedProjectExecution): Promise<void> {
   });
 }
 
-async function prepareContainer(boundary: Extract<ProjectExecutionBoundary, { kind: 'container' }>, args: readonly string[],
-  env: NodeJS.ProcessEnv, timeoutMs: number, signal?: AbortSignal): Promise<PreparedProjectExecution> {
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > Number.MAX_SAFE_INTEGER) {
-    throw new ProjectExecutionUnavailableError('The container needs a finite execution deadline. / 容器执行需要有限的截止时间。');
-  }
-  const name = `keepseek-${randomUUID()}`;
-  const config = await mkdtemp(path.join(tmpdir(), 'keepseek-docker-'));
-  const dockerEnv = dockerEnvironment(config);
-  const commandEnv = {
-    ...isolatedEnvironment(env, '/tmp', ['/usr/local/bin', '/usr/bin', '/bin']),
-    GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'safe.directory', GIT_CONFIG_VALUE_0: containerRoot
-  };
-  const fixed = { env: dockerEnv, timeout: 10_000, windowsHide: true, maxBuffer: 4_096 };
-  let container = name;
-  let removal: Promise<void> | undefined;
-  const removeContainer = async () => {
-    const deadline = Date.now() + dockerRemovalWaitMs;
-    for (;;) {
-      try {
-        await exec(boundary.wrapper, ['--host', dockerHost, 'container', 'rm', '--force', container], fixed);
-        return;
-      } catch (error) {
-        const stderr = (error as { stderr?: string }).stderr ?? '';
-        if (/No such container/iu.test(stderr)) return;
-        // The daemon may already be auto-removing the container after exit.
-        if (!/removal of container .* is already in progress/iu.test(stderr) || Date.now() >= deadline) {
-          throw new ProjectExecutionUnavailableError('The isolated container could not be removed. / 无法清理隔离容器。');
-        }
-        await delay(dockerRemovalRetryMs);
-      }
-    }
-  };
-  const cleanup = () => removal ??= removeContainer().finally(() => rm(config, { recursive: true, force: true }));
-  try {
-    const result = await exec(boundary.wrapper, ['--host', dockerHost, 'container', 'create', '--pull=never', '--rm',
-      '--name', name, '--network=none', '--ipc=none', '--cgroupns=private', '--init', '--read-only', '--cap-drop=ALL', '--log-driver=none',
-      '--security-opt=no-new-privileges', '--pids-limit=512', '--user=1000:1000', '--no-healthcheck', '--stop-timeout=1',
-      '--tmpfs', '/tmp:rw,nosuid,nodev,mode=1777,size=512m',
-      '--mount', `type=bind,source=${boundary.root},target=${containerRoot},bind-recursive=disabled`,
-      '--workdir', containerPath(boundary.root, boundary.cwd), '--entrypoint=/usr/bin/env', boundary.image, '-i', '--',
-      ...Object.entries(commandEnv).map(([key, value]) => `${key}=${value}`),
-      '/usr/bin/timeout', '--signal=TERM', '--kill-after=2s', '--', `${(Math.ceil(timeoutMs) / 1000).toFixed(3)}s`,
-      boundary.containerCommand, ...args
-    ], fixed);
-    if (!/^[a-f0-9]{64}$/u.test(result.stdout.trim())) throw new Error('Docker returned no exact container identity.');
-    container = result.stdout.trim();
-    signal?.throwIfAborted();
-  } catch (error) {
-    await cleanup();
-    if (signal?.aborted) throw error;
-    throw new ProjectExecutionUnavailableError('Docker could not prepare the isolated process. / Docker 无法准备隔离进程。');
-  }
-  return { executable: boundary.wrapper, args: ['--host', dockerHost, 'container', 'start', '--attach', container],
-    cwd: boundary.cwd, env: dockerEnv, cleanup };
-}
-
 /** Revalidate the reviewed environment before constructing the exact literal launch. */
 export async function prepareProjectExecution(boundary: ProjectExecutionBoundary, executable: string, args: readonly string[],
-  env: NodeJS.ProcessEnv, signal?: AbortSignal, timeoutMs = 120_000): Promise<PreparedProjectExecution> {
+  env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<PreparedProjectExecution> {
   signal?.throwIfAborted();
-  if ((boundary.kind === 'host') !== (getProjectExecutionMode() === 'host')) throw new ProjectExecutionUnavailableError(
-    'The reviewed execution mode changed. / 已审批的执行模式发生变化。');
-  const live = await inspectProjectExecution(boundary.root, boundary.cwd, executable,
-    { containerCommand: boundary.kind === 'container' ? boundary.containerCommandOverride : undefined });
+  // The backend plan is resolved again here. A changed setting changes the live
+  // kind/fingerprint, so a reviewed boundary can never silently dispatch through
+  // a different backend. The read-only host fallback is the only host boundary
+  // that is allowed while projectExecution still says `isolated`.
+  const allowReadOnlyHost = boundary.kind === 'host' && boundary.readonlyFallback === true;
+  const live = await inspectProjectExecution(boundary.root, boundary.cwd, executable, { allowReadOnlyHost });
   if (live.fingerprint !== boundary.fingerprint || live.executable !== boundary.executable) throw new ProjectExecutionUnavailableError(
     'The reviewed execution environment changed. / 已审批的执行环境发生变化。');
   signal?.throwIfAborted();
   if (live.kind === 'host') return { executable, args, cwd: live.cwd, env };
-  if (live.kind === 'container') {
-    const launch = await prepareContainer(live, args, env, timeoutMs, signal);
-    try {
-      const after = await inspectProjectExecution(live.root, live.cwd, executable, { containerCommand: live.containerCommandOverride });
-      if (after.fingerprint !== live.fingerprint) throw new ProjectExecutionUnavailableError(
-        'The reviewed container mount or runtime changed. / 已审批的容器挂载或运行时发生变化。');
-      signal?.throwIfAborted();
-      return launch;
-    } catch (error) {
-      await launch.cleanup?.();
-      throw error;
-    }
-  }
   return live.kind === 'bubblewrap' ? await prepareBubblewrap(live, args, env) : await prepareSeatbelt(live, args, env);
 }

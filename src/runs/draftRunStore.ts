@@ -1,6 +1,7 @@
 import { analyzeCommandCapability, normalizeCommandCapabilityDiagnostic } from '../approvals/authorization/commandCapability';
 import { CommandCapabilityError } from '../approvals/authorization/executionBoundary';
 import { hashDraftRunSpec, normalizeDraftRunPlan } from './draftRunProposal';
+import { describeExecutionBoundaryFacts, pendingBoundaryDecision } from './executionBackend';
 import { normalizeCommandRecoveryResponse } from './commandRecovery';
 import { inspectDraftRunDependencies, inspectDraftRunDependencyFacts, inspectGitAncestorPrerequisite } from './draftRunDependencies';
 import { isSuccessfulDraftRunOutcome, normalizeGitQueryResult } from './gitQueryResult';
@@ -17,6 +18,7 @@ import type {
   DraftRunApprovalHold,
   DraftRunBatchDisplay,
   DraftRunBatchState,
+  DraftRunBoundaryDecision,
   DraftRunProposal,
   DraftRunStatus
 } from '../shared/types';
@@ -732,6 +734,9 @@ export class DraftRunStore {
     }
     try {
       draftRun.autoContinueRequested = options.autoContinue === true || undefined;
+      // A pending refusal note or an interrupted-approval reason is historical
+      // once a new approval decision begins; a real failure is written again below.
+      draftRun.error = undefined;
       const assertAuthorized = () => {
         if (options.signal?.aborted || (options.userApproval && !options.userApproval())) {
           throw new Error('DraftRun approval was cancelled or revoked.');
@@ -775,13 +780,21 @@ export class DraftRunStore {
         assertAuthorized();
         const transport = approvedScope.verifiedRemoteLaunch;
         const profile = approvedScope.scope?.projectExecution;
+        const boundary = transport ? 'git_transport'
+          : approvedScope.restrictedLaunch ? 'restricted_python' : profile?.kind ?? 'host';
+        const boundaryFacts = describeExecutionBoundaryFacts(boundary, {
+          readonlyFallback: profile?.kind === 'host' && profile.readonlyFallback === true,
+          readonly: approvedScope.scope?.readonlyCommand === true
+        });
         draftRun.dispatch = normalizeDraftRunDispatch(transport ? {
-          boundary: 'git_transport', executable: transport.executable, args: transport.args
+          boundary: 'git_transport', executable: transport.executable, args: transport.args,
+          enforcement: boundaryFacts.enforcement, boundarySource: boundaryFacts.boundarySource
         } : {
-          boundary: approvedScope.restrictedLaunch ? 'restricted_python' : profile?.kind ?? 'host',
-          executable: approvedScope.restrictedLaunch?.executable
-            ?? (profile?.kind === 'container' ? profile.containerCommand : approvedScope.scope?.boundLauncher),
-          containerImage: profile?.kind === 'container' ? profile.image : undefined
+          boundary,
+          executable: approvedScope.restrictedLaunch?.executable ?? approvedScope.scope?.boundLauncher,
+          enforcement: boundaryFacts.enforcement,
+          boundarySource: boundaryFacts.boundarySource,
+          readonly: boundaryFacts.readonly
         });
         draftRun.status = 'approved';
         draftRun.authorizationSource = 'user_click';
@@ -921,6 +934,19 @@ export class DraftRunStore {
     return true;
   }
 
+  /** Retain a host-side refusal on a still-pending draft. It changes no approval
+   * state and authorizes nothing; a later approval clears it before dispatch. */
+  public recordPendingRefusal(id: string, expectedSpecHash: string, reason: string): boolean {
+    const draftRun = this.draftRuns.get(id);
+    if (!draftRun || isHistoryInactive(draftRun) || draftRun.status !== 'pending'
+      || !hasNeverDispatched(draftRun) || draftRun.specHash !== expectedSpecHash || this.approving.has(id)) return false;
+    draftRun.error = redactSensitiveReviewText(reason, 2_000);
+    draftRun.updatedAt = new Date().toISOString();
+    this.emitState(draftRun);
+    this.schedulePersist();
+    return true;
+  }
+
   public cancel(id: string): boolean {
     const draftRun = this.draftRuns.get(id);
     if (!draftRun || (draftRun.status !== 'approved' && draftRun.status !== 'running')) {
@@ -955,8 +981,8 @@ export class DraftRunStore {
   private createPendingCopy(source: DraftRun): DraftRun {
     const now = new Date().toISOString();
     return {
-      ...cloneProposal({ id: randomUUID(), spec: source.spec, specHash: source.specHash,
-        effectAssessment: source.effectAssessment, capabilityDiagnostic: source.capabilityDiagnostic }),
+      ...cloneProposal({ id: randomUUID(), spec: { ...source.spec, executionBoundary: pendingBoundaryDecision(source.spec) },
+        specHash: source.specHash, effectAssessment: source.effectAssessment, capabilityDiagnostic: source.capabilityDiagnostic }),
       sessionId: source.sessionId, agentRunId: source.agentRunId, messageId: source.messageId,
       status: 'pending',
       executionStarted: false, executionPhase: 'not_dispatched',
@@ -1374,6 +1400,7 @@ function cloneProposal(proposal: DraftRunProposal): DraftRunProposal {
       ...proposal.spec,
       args: [...proposal.spec.args],
       env: proposal.spec.env.map((entry) => ({ ...entry })),
+      executionBoundary: normalizeDraftRunBoundaryDecision(proposal.spec.executionBoundary),
       ...normalizeDraftRunPlan(proposal.spec),
       ...(proposal.spec.restricted ? { restricted: { ...proposal.spec.restricted } } : {})
     },
@@ -1403,14 +1430,42 @@ function cloneDraftRun(draftRun: DraftRun): DraftRun {
 
 function normalizeDraftRunDispatch(value: unknown): DraftRun['dispatch'] {
   if (!value || typeof value !== 'object') return undefined;
-  const { boundary, executable, args, containerImage } = value as NonNullable<DraftRun['dispatch']>;
-  if (!['host', 'seatbelt', 'bubblewrap', 'container', 'git_transport', 'restricted_python'].includes(boundary)) return undefined;
+  const { boundary, executable, args, enforcement, boundarySource, readonly } =
+    value as NonNullable<DraftRun['dispatch']>;
+  if (!['host', 'seatbelt', 'bubblewrap', 'acl', 'git_transport', 'restricted_python'].includes(boundary)) return undefined;
+  const validEnforcement = ['full', 'partial', 'none'].includes(String(enforcement)) ? enforcement : undefined;
+  const validSource = ['project_execution_host', 'execution_backend_auto', 'execution_backend_acl',
+    'readonly_no_backend', 'git_transport', 'restricted_python'].includes(String(boundarySource)) ? boundarySource : undefined;
   return { boundary,
     executable: typeof executable === 'string' ? redactSensitiveReviewText(executable, 4096) : undefined,
     args: Array.isArray(args) && args.length <= 256 && args.every(arg => typeof arg === 'string')
       ? args.map(arg => redactSensitiveReviewText(arg, 4096)) : undefined,
-    containerImage: boundary === 'container' && typeof containerImage === 'string' && /^sha256:[a-f0-9]{64}$/u.test(containerImage)
-      ? containerImage : undefined };
+    enforcement: validEnforcement,
+    boundarySource: validSource,
+    readonly: readonly === true && boundary === 'host' && validSource === 'readonly_no_backend' ? true : undefined };
+}
+
+function normalizeDraftRunBoundaryDecision(value: unknown): DraftRunBoundaryDecision | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const record = value as DraftRunBoundaryDecision;
+  if (record.version !== 1
+    || !['host', 'seatbelt', 'bubblewrap', 'acl'].includes(record.boundary)
+    || !['full', 'partial', 'none'].includes(record.enforcement)
+    || !['project_execution_host', 'execution_backend_auto', 'execution_backend_acl',
+      'readonly_no_backend'].includes(record.boundarySource)) return undefined;
+  const decision: DraftRunBoundaryDecision = {
+    version: 1,
+    boundary: record.boundary,
+    enforcement: record.enforcement,
+    boundarySource: record.boundarySource
+  };
+  if (record.readonlyOnly === true && decision.boundary === 'host' && decision.boundarySource === 'readonly_no_backend') {
+    decision.readonlyOnly = true;
+  }
+  if (record.requiresConsent === true && decision.boundary === 'host' && decision.boundarySource === 'readonly_no_backend') {
+    decision.requiresConsent = true;
+  }
+  return decision;
 }
 
 type DraftRunReplacementInvalidReason = 'missing' | 'history' | 'session' | 'task' | 'identity' | 'spec_drift'

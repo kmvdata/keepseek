@@ -120,6 +120,7 @@ import {
 import { ChangeSetStore, type PendingDeleteTarget } from '../edits/changeSetStore';
 import { DraftRunStore, type DraftRunStoreEvent, type WebviewDraftRun } from '../runs/draftRunStore';
 import { ProjectExecutionUnavailableError } from '../runs/projectExecutionIsolation';
+import { needsHostExecutionConsent } from '../runs/executionBackend';
 import { gitReleaseIntent } from '../runs/gitTaskIntent';
 import { snapshotProjectGitPushDestination } from '../runs/gitReleaseAuthorization';
 import { dominantPromptRequested, dominantPromptSkill, isPromptInspectionTool, lastUserSelectedPrompt } from '../agent/promptGeneration';
@@ -149,6 +150,7 @@ import {
   getConfiguredBackgroundMaxRounds,
   getConfiguredBackgroundMaxToolCalls,
   getConfiguredDebugMode,
+  getConfiguredExecutionBackend,
   getConfiguredHistoryRetentionDays,
   getConfiguredModelRequestTimeoutMs,
   getConfiguredMaxFileBytes,
@@ -162,7 +164,8 @@ import {
   MAX_HISTORY_RETENTION_DAYS,
   MIN_HISTORY_RETENTION_DAYS,
   normalizeAgentSettings,
-  normalizeIntegerInRange
+  normalizeIntegerInRange,
+  type ExecutionBackendSelection
 } from '../shared/config';
 import { getAgentRuntimeProfile } from '../shared/modelProfiles';
 import { getErrorMessage } from '../shared/errors';
@@ -1615,15 +1618,58 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
    * only reachable from a user action - the palette command or the warning that
    * names the missing boundary. It is never written automatically on open.
    */
-  public async useHostProjectExecution(): Promise<void> {
+  public async useHostProjectExecution(): Promise<boolean> {
     const useHost = this.t('projectExecutionUseHost');
     const confirmed = await vscode.window.showWarningMessage(
       this.t('projectExecutionUseHostConfirm'), { modal: true }, useHost);
-    if (confirmed !== useHost) return;
+    if (confirmed !== useHost) return false;
     try {
       await vscode.workspace.getConfiguration(KEEPSEEK_CONFIGURATION_NAMESPACE)
         .update('projectExecution', 'host', vscode.ConfigurationTarget.Global);
       vscode.window.showInformationMessage(this.t('projectExecutionUseHostDone'));
+      return true;
+    } catch (error) {
+      vscode.window.showErrorMessage(this.t('projectExecutionSwitchFailed', { message: getErrorMessage(error) }));
+      return false;
+    }
+  }
+
+  /** One explicit machine-scope consent for the Windows auto write path. The
+   * command itself is never dispatched before this returns true. */
+  private async promptHostExecutionConsent(): Promise<boolean> {
+    const run = this.t('hostExecutionConsentRun');
+    const confirmed = await vscode.window.showWarningMessage(
+      this.t('hostExecutionConsentDetail'), { modal: true }, run);
+    if (confirmed !== run) return false;
+    try {
+      await vscode.workspace.getConfiguration(KEEPSEEK_CONFIGURATION_NAMESPACE)
+        .update('projectExecution', 'host', vscode.ConfigurationTarget.Global);
+      vscode.window.showInformationMessage(this.t('hostExecutionConsentDone'));
+      return true;
+    } catch (error) {
+      vscode.window.showErrorMessage(this.t('projectExecutionSwitchFailed', { message: getErrorMessage(error) }));
+      return false;
+    }
+  }
+
+  /** Explicit user entry for the machine-scoped execution backend. Never called
+   * on open and never writes a setting without a picked value. */
+  public async configureExecutionBackend(): Promise<void> {
+    const current = getConfiguredExecutionBackend();
+    const options: Array<{ value: ExecutionBackendSelection; label: string; detail: string }> = [
+      { value: 'auto', label: this.t('executionBackendAuto'), detail: this.t('executionBackendAutoDescription') },
+      { value: 'acl', label: this.t('executionBackendAcl'), detail: this.t('executionBackendAclDescription') }
+    ];
+    const items = options.map(item => ({ ...item,
+      description: item.value === current ? this.t('executionBackendCurrent') : undefined }));
+    const picked = await vscode.window.showQuickPick(items, {
+      title: this.t('executionBackendPickTitle'), placeHolder: this.t('executionBackendPickPlaceHolder'), ignoreFocusOut: true
+    });
+    if (!picked) return;
+    try {
+      await vscode.workspace.getConfiguration(KEEPSEEK_CONFIGURATION_NAMESPACE)
+        .update('executionBackend', picked.value, vscode.ConfigurationTarget.Global);
+      vscode.window.showInformationMessage(this.t('executionBackendUpdated', { value: picked.label }));
     } catch (error) {
       vscode.window.showErrorMessage(this.t('projectExecutionSwitchFailed', { message: getErrorMessage(error) }));
     }
@@ -1631,12 +1677,9 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
 
   private async promptProjectExecutionFallback(detail: string): Promise<void> {
     const useHost = this.t('projectExecutionUseHost');
-    const configure = this.t('projectExecutionConfigureImage');
-    const choice = await vscode.window.showWarningMessage(detail, useHost, configure);
+    const choice = await vscode.window.showWarningMessage(detail, useHost);
     if (choice === useHost) {
       await this.useHostProjectExecution();
-    } else if (choice === configure) {
-      await vscode.commands.executeCommand('workbench.action.openSettings', 'kmvdata.keepseek.projectExecutionContainerImage');
     }
   }
 
@@ -2696,6 +2739,9 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         });
         return;
       }
+      case 'configureExecutionBackend':
+        await this.configureExecutionBackend();
+        return;
       case 'getHistoryCleanupState': {
         try {
           const cleanup = this.getHistoryCleanupService();
@@ -7120,9 +7166,22 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         this.inspectDraftRunEditDependencies(session, rootTaskId, run, scope, uris);
       const preliminaryEdits = await inspectEdits();
       if (!preliminaryEdits.allowed) throw new Error(preliminaryEdits.dependency?.reason ?? this.t('approvalDependencyBlocked'));
-      const initialAuthorization = await inspectAutomaticRunAuthorization(run, this.externalEffectGrants, approvalMode, false, selectedProjectUri);
-      const { scope } = initialAuthorization;
+      let initialAuthorization = await inspectAutomaticRunAuthorization(run, this.externalEffectGrants, approvalMode, false, selectedProjectUri);
+      let scope = initialAuthorization.scope;
       if (!authorized()) return;
+      // Windows auto without an isolation backend: a write command needs one
+      // explicit, machine-scoped host consent before any dispatch decision.
+      if (approvalMode === 'ask' && scope.hostExecutionConsentRequired) {
+        if (!await this.promptHostExecutionConsent()) {
+          this.draftRuns.recordPendingRefusal(run.id, run.specHash, this.t('hostExecutionConsentRefused'));
+          vscode.window.showWarningMessage(this.t('hostExecutionConsentRefused'));
+          this.postState({ immediate: true });
+          return;
+        }
+        if (!authorized()) return;
+        initialAuthorization = await inspectAutomaticRunAuthorization(run, this.externalEffectGrants, approvalMode, false, selectedProjectUri);
+        scope = initialAuthorization.scope;
+      }
       if (!initialAuthorization.reviewable) throw new Error(initialAuthorization.refusal?.reason ?? this.t('approvalIdentityMismatch'));
       const edits = await inspectEdits(scope, initialAuthorization.authorizedUris);
       if (!edits.allowed) throw new Error(edits.dependency?.reason ?? this.t('approvalDependencyBlocked'));
@@ -7201,6 +7260,21 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       }
       operation = this.interactions.begin('continuation', session.id, 'action');
       if (!operation) return;
+      // One consent covers the whole ask-mode batch; every member is a write
+      // command when the batch snapshot was accepted.
+      const consentEntries = normalizeApprovalMode(session.approvalMode) === 'ask'
+        ? snapshot.entries.filter(entry => {
+          const run = this.draftRuns.get(entry.draftRunId);
+          return run !== undefined && needsHostExecutionConsent(run.spec);
+        }) : [];
+      if (consentEntries.length && !await this.promptHostExecutionConsent()) {
+        for (const entry of consentEntries) {
+          const run = this.draftRuns.get(entry.draftRunId);
+          if (run) this.draftRuns.recordPendingRefusal(run.id, run.specHash, this.t('hostExecutionConsentRefused'));
+        }
+        vscode.window.showWarningMessage(this.t('hostExecutionConsentRefused'));
+        return;
+      }
       const operationId = this.draftRunBatches.accept(snapshot, {
         sessionId: session.id, sourceId: this.selectedSourceId, modelId: this.selectedModelId
       });

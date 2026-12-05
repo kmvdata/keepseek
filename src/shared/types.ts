@@ -614,6 +614,9 @@ export interface DraftRunSpec {
   env: DraftRunEnvironmentEntry[];
   /** Host-generated capability. DraftRun tool arguments cannot set it. */
   restricted?: import('../runs/restrictedPythonSyntax').RestrictedPythonSyntaxSpec;
+  /** Host-resolved backend boundary at preparation time. Not hash-bound and
+   * never tool input; approval records the verified dispatch separately. */
+  executionBoundary?: DraftRunBoundaryDecision;
 }
 
 export interface DraftRunEffectAssessment {
@@ -683,17 +686,41 @@ export interface DraftRunApprovalHold {
   pauseCause?: 'host_interrupted';
 }
 
+export type DraftRunBoundaryKind = 'host' | 'seatbelt' | 'bubblewrap' | 'acl' | 'git_transport' | 'restricted_python';
+/** How much of the background process boundary is actually enforced. */
+export type DraftRunEnforcement = 'full' | 'partial' | 'none';
+export type DraftRunBoundarySource = 'project_execution_host' | 'execution_backend_auto' | 'execution_backend_acl'
+  | 'readonly_no_backend' | 'git_transport' | 'restricted_python';
+
+/** Host-resolved boundary at preparation/approval time. Never a tool argument. */
+export interface DraftRunBoundaryDecision {
+  version: 1;
+  boundary: DraftRunBoundaryKind;
+  enforcement: DraftRunEnforcement;
+  boundarySource: DraftRunBoundarySource;
+  /** Host fallback that is valid only because the command has no write effect. */
+  readonlyOnly?: true;
+  /** No backend is available and this write command needs explicit host consent. */
+  requiresConsent?: true;
+}
+
+/** Recovery explanation for one dispatch. Missing fields mean unknown. */
+export interface DraftRunDispatch {
+  boundary: DraftRunBoundaryKind;
+  executable?: string;
+  /** Present when verified dispatch changes the immutable proposal's argv. */
+  args?: string[];
+  enforcement?: DraftRunEnforcement;
+  boundarySource?: DraftRunBoundarySource;
+  /** Only the Windows auto read-only host fallback sets this fact. */
+  readonly?: true;
+}
+
 export interface DraftRun extends DraftRunProposal {
   /** Host execution facts. Missing execution facts mean unknown. */
   executionStarted?: boolean;
   executionPhase?: 'not_dispatched' | 'spawn_failed' | 'exited' | 'result_unknown';
-  dispatch?: {
-    boundary: 'host' | 'seatbelt' | 'bubblewrap' | 'container' | 'git_transport' | 'restricted_python';
-    executable?: string;
-    /** Present when verified dispatch changes the immutable proposal's argv. */
-    args?: string[];
-    containerImage?: string;
-  };
+  dispatch?: DraftRunDispatch;
   gitQueryResult?: import('../runs/gitQueryResult').GitQueryResult;
   /** Audit retained, but missing host origin cannot authorize execution or result delivery. */
   historyOriginUnverified?: boolean;

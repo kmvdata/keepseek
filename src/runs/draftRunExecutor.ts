@@ -101,7 +101,9 @@ export class SpawnDraftRunExecutor implements DraftRunExecutorAdapter {
     validatePermit(input.draftRun, input.permit);
     const restricted = input.restrictedLaunch;
     const gitRemote = input.verifiedLaunch?.gitRemote;
-    const gitLocalQuery = analyzeCommand(input.draftRun.spec).gitLocalQuery;
+    const gitSemantics = analyzeCommand(input.draftRun.spec);
+    const gitLocalQuery = gitSemantics.gitLocalQuery;
+    const verboseRemoteListing = gitSemantics.gitRemoteList === 'verbose';
     if (Boolean(input.draftRun.spec.restricted) !== Boolean(restricted)
       || (restricted && input.permit.source !== 'delegated_approver')) {
       throw new Error('Restricted DraftRun requires its verified launch and delegated permit.');
@@ -146,8 +148,7 @@ export class SpawnDraftRunExecutor implements DraftRunExecutorAdapter {
           gitObjectDirectory: verified.gitObjectDirectory, gitObjectIdentity: verified.gitObjectIdentity });
         launch = { ...launch, cwd: transport.cwd, env: transport.env, cleanup: transport.dispose };
       } else if (boundary && !restricted) {
-        launch = await prepareProjectExecution(boundary, launch.executable, launch.args, launch.env, preparation.signal,
-          input.draftRun.spec.timeoutMs);
+        launch = await prepareProjectExecution(boundary, launch.executable, launch.args, launch.env, preparation.signal);
       }
       preparation.signal.throwIfAborted();
       const beforeLaunch = input.assertBeforeLaunch?.();
@@ -211,6 +212,8 @@ export class SpawnDraftRunExecutor implements DraftRunExecutorAdapter {
       let queryStdout = '';
       let queryStderr = '';
       let queryOutputTruncated = false;
+      let remoteListingOutput = '';
+      let remoteListingTruncated = false;
       let isolationStderr = '';
       const stdoutDecoder = new StringDecoder('utf8');
       const stderrDecoder = new StringDecoder('utf8');
@@ -249,6 +252,18 @@ export class SpawnDraftRunExecutor implements DraftRunExecutorAdapter {
           return;
         }
         const text = decoder.write(chunk);
+        if (verboseRemoteListing && stream === 'stdout') {
+          // Remote URLs can embed credentials. Buffer the listing and emit only
+          // the redacted form after exit; nothing raw reaches the PTY or model.
+          if (!remoteListingTruncated) {
+            if (Buffer.byteLength(remoteListingOutput, 'utf8') + chunk.byteLength <= 256 * 1024) {
+              remoteListingOutput += text;
+            } else {
+              remoteListingTruncated = true;
+            }
+          }
+          return;
+        }
         if (stream === 'stderr' && boundary && boundary.kind !== 'host' && isolationStderr.length < 4_096) {
           isolationStderr = (isolationStderr + text).slice(0, 4_096);
         }
@@ -294,17 +309,25 @@ export class SpawnDraftRunExecutor implements DraftRunExecutorAdapter {
         } else {
           const stdoutEnd = stdoutDecoder.end();
           const stderrEnd = stderrDecoder.end();
-          queryStdout += stdoutEnd;
-          queryStderr += stderrEnd;
-          emit('stdout', stdoutEnd);
-          emit('stderr', stderrEnd);
-          if (gitLocalQuery) {
-            outcome.queryResult = interpretGitQueryResult(input.draftRun.spec, outcome, queryStdout, queryStderr);
-            if (queryOutputTruncated && outcome.queryResult) outcome.queryResult = {
-              version: 1, kind: gitLocalQuery.kind, errorCode: 'invalid_query_output'
-            };
-            if (outcome.queryResult?.errorCode) outcome.error =
-              `Git query ${outcome.queryResult.errorCode}. / Git 查询失败：${outcome.queryResult.errorCode}。`;
+          if (verboseRemoteListing) {
+            remoteListingOutput += stdoutEnd;
+            const truncated = remoteListingTruncated || Buffer.byteLength(remoteListingOutput, 'utf8') > 256 * 1024;
+            emit('stdout', redactRemoteCredentialUrls(remoteListingOutput)
+              + (truncated ? '\n[KeepSeek truncated remote listing.]\n' : ''));
+            emit('stderr', stderrEnd);
+          } else {
+            queryStdout += stdoutEnd;
+            queryStderr += stderrEnd;
+            emit('stdout', stdoutEnd);
+            emit('stderr', stderrEnd);
+            if (gitLocalQuery) {
+              outcome.queryResult = interpretGitQueryResult(input.draftRun.spec, outcome, queryStdout, queryStderr);
+              if (queryOutputTruncated && outcome.queryResult) outcome.queryResult = {
+                version: 1, kind: gitLocalQuery.kind, errorCode: 'invalid_query_output'
+              };
+              if (outcome.queryResult?.errorCode) outcome.error =
+                `Git query ${outcome.queryResult.errorCode}. / Git 查询失败：${outcome.queryResult.errorCode}。`;
+            }
           }
         }
         const complete = (cleanupError?: unknown) => {
@@ -332,7 +355,6 @@ export class SpawnDraftRunExecutor implements DraftRunExecutorAdapter {
       };
       const terminateAndBoundSettlement = () => {
         terminateProcessTree(child);
-        if (boundary?.kind === 'container') void launch.cleanup?.().catch(() => undefined);
         if (terminationSettleTimer) {
           return;
         }
@@ -474,8 +496,6 @@ function isolationMayHaveFailedBeforeDispatch(boundary: ProjectExecutionBoundary
   switch (boundary.kind) {
     case 'seatbelt': return /^sandbox-exec:/mu.test(stderr);
     case 'bubblewrap': return /^bwrap:/mu.test(stderr);
-    case 'container': return [125, 126, 127].includes(outcome.exitCode)
-      || /^(?:Error response from daemon:|Error: failed to start containers:|timeout: failed to run command|\/usr\/bin\/env:)/mu.test(stderr);
   }
 }
 
@@ -617,4 +637,10 @@ function formatOutcomeLabel(outcome: DraftRunExecutionOutcome): string {
   if (outcome.timedOut) return 'timed out';
   if (outcome.error) return `failed: ${outcome.error}`;
   return `exited with code ${outcome.exitCode ?? 'unknown'}`;
+}
+
+/** Remote URLs may carry credentials in their userinfo component. Keep the
+ * host/path so the user can reason about the remote, drop the secret. */
+function redactRemoteCredentialUrls(text: string): string {
+  return text.replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s@]+)@/giu, '$1***@');
 }
