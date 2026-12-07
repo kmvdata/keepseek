@@ -7,3 +7,6 @@ export { ExactOperationGrants } from './exactOperationGrants';
 export { draftRunIdentity, inspectAutomaticRunAuthorization, evaluateAutomaticRunAuthorization,
   assertAutomaticRunAuthorization, inspectAutomaticEditAuthorization } from './preflight';
 export { checkDraftRunApprovalBoundary, validateDraftRunBeforeApproval, InvalidGitCommitError } from './executionBoundary';
+export { isOverridableCommandTargetDenial, commandTargetOverrideAllows, CommandTargetDenial,
+  ROOT_TARGET_DENIAL_MESSAGE, PROGRAM_TARGET_DENIAL_MESSAGE,
+  type CommandTargetOverride, type CommandTargetDenialCode } from './visibleCommandTargets';

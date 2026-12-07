@@ -190,7 +190,6 @@ export const composerPublicApiFragment: WebviewFragment = {
         showSettingsDialog: showSettingsDialog,
         showHistorySettingsDialog: showHistorySettingsDialog,
         onHistoryCleanupMessage: onHistoryCleanupMessage,
-        onHistorySettingsSaved: onHistorySettingsSaved,
         showAboutDialog: showAboutDialog,
         onSkillDraftCreated: onSkillDraftCreated,
         showStatus: setComposerStatus,

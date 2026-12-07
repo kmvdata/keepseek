@@ -6,7 +6,8 @@ import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import * as vscode from 'vscode';
 import type { ApprovalMode, DraftRun } from '../../shared/types';
-import { createControlledEnvironment } from '../../runs/executionEnvironment';
+import { createControlledEnvironment, createPythonRuntimeEnvironment,
+  type PythonRuntimeEnvironment } from '../../runs/executionEnvironment';
 import { inspectProjectExecution, isProjectExecutionEnvNameSupported,
   ProjectExecutionBackendUnavailableError, type ProjectExecutionBoundary } from '../../runs/projectExecutionIsolation';
 import { ACL_BACKEND_NOT_READY_MESSAGE, resolveExecutionBackendPlan } from '../../runs/executionBackend';
@@ -17,11 +18,12 @@ import { inspectLocalGitScope, type GitTagSnapshot } from './localGitScope';
 import { inspectPackageLaunch, parseLiteralLifecycleArgv } from './packageLaunch';
 import { analyzeCommand, isGitReleaseRef, isReadOnlyCommandSemantics, type CommandSemantics } from './commandSemantics';
 import { isNodeProgram, isPythonProgram } from './projectLaunchArguments';
-import { fileIdentity, hashRegularFile, inspectProjectExecutable, inspectPythonVenv, installedBunPath, installedInterpreter, installedLaunchPath,
-  isNativeExecutable, type ResolvedExecutable } from './projectLaunchIdentity';
+import { fileIdentity, hashRegularFile, inspectCondaInterpreter, inspectProjectExecutable, inspectPythonVenv, installedBunPath,
+  installedInterpreter, installedLaunchPath, isNativeExecutable, type ResolvedExecutable } from './projectLaunchIdentity';
 import { canonicalPath, isPathInside, joinUnresolvedPath } from './pathScope';
 import { authorizationReason, type AuthorizationReason } from './reasons';
-import { assertCommandTarget, inspectVisibleCommandTargets } from './visibleCommandTargets';
+import { assertCommandTarget, commandTargetOverrideAllows, inspectVisibleCommandTargets,
+  type CommandTargetOverride } from './visibleCommandTargets';
 
 export interface CommandScope {
   semantics?: CommandSemantics;
@@ -69,7 +71,7 @@ export type CommandRemoteInspection = boolean | 'metadata';
 
 export async function inspectDraftRunScope(run: Pick<DraftRun, 'spec'>, inspectRemote: CommandRemoteInspection = false,
   tagSnapshot?: { ref: string; signal: AbortSignal }, allowUnresolvedLauncher = false, selectedProjectUri?: string,
-  inspection: boolean | ApprovalMode = false): Promise<CommandScope> {
+  inspection: boolean | ApprovalMode = false, targetOverride?: CommandTargetOverride): Promise<CommandScope> {
   const allowMissingCwd = inspection === true;
   const delegate = inspection === 'ask';
   const parsed = analyzeCommand(run.spec);
@@ -126,7 +128,12 @@ export async function inspectDraftRunScope(run: Pick<DraftRun, 'spec'>, inspectR
       }
       gitSkillOperands.push(resolved);
     } else assertOperationPath(resolved, write);
-    assertCommandTarget(resolved, write);
+    try { assertCommandTarget(resolved, write); }
+    catch (error) {
+      // One manual click may relax a root/home scope denial only. The L2 program,
+      // credential and OS refusals raised above are never caught here.
+      if (!commandTargetOverrideAllows(targetOverride, error)) throw error;
+    }
     const uri = vscode.Uri.file(resolved).toString();
     const outside = (projectLaunch || delegate) && selectedProjectRoot ? !isPathInside(selectedProjectRoot, resolved)
       : !roots.some(root => isPathInside(root, resolved));
@@ -221,6 +228,15 @@ export async function inspectDraftRunScope(run: Pick<DraftRun, 'spec'>, inspectR
     && await installedLaunchPath(executable, env.HOME ?? env.USERPROFILE, launchDirectory);
   const venv = executable && selectedProjectRoot && !launchOutsideWorkspace && isPythonProgram(parsed.program)
     ? await inspectPythonVenv(executable, selectedProjectRoot, cwd, env, resolveExecutable) : undefined;
+  // A verified Python launcher also carries its environment identity into the
+  // child: VIRTUAL_ENV/CONDA_PREFIX and an environment-first PATH. Otherwise a
+  // `pip`-style subprocess would silently fall back to the PATH interpreter.
+  const pythonRuntime: PythonRuntimeEnvironment | undefined = venv
+    ? { kind: 'venv', root: path.dirname(venv.config) }
+    : executable?.conda && installed
+      ? { kind: 'conda', root: executable.conda.prefix, name: executable.conda.name }
+      : undefined;
+  const environment = pythonRuntime ? createPythonRuntimeEnvironment(env, pythonRuntime) : env;
   if (venv) await check(venv.config, 'launcher_config');
   const packageLaunch = executable && launchOutsideWorkspace && selectedProjectRoot === cwd && parsed.projectPackageScript
     ? await inspectPackageLaunch(parsed.program, parsed.projectPackageScript.name, cwd, executable, env, resolveExecutable) : undefined;
@@ -425,7 +441,9 @@ export async function inspectDraftRunScope(run: Pick<DraftRun, 'spec'>, inspectR
     throw new Error('Executable cannot be resolved. Nothing executed. / 无法解析实际程序，尚未执行。');
   }
   const factsFingerprint = createHash('sha256').update(JSON.stringify({
-    version: 3, executable, env, roots, selectedProjectRoot, venv: venv?.fingerprint, packageRuntime: packageLaunch?.runtime, custom,
+    version: 4, executable, env: environment, roots, selectedProjectRoot, venv: venv?.fingerprint,
+    pythonRuntime: pythonRuntime ? [pythonRuntime.kind, pythonRuntime.root, pythonRuntime.name] : undefined,
+    conda: executable?.conda?.fingerprint, packageRuntime: packageLaunch?.runtime, custom,
     paths, pathIdentities, gitFingerprint, gitCwd, externalUris, diagnostics, trustedProjectScript,
     argv: projectLaunch ? run.spec.args : undefined, networkTargets: parsed.networkTargets,
     executionBoundary: backendPlan && { kind: backendPlan.kind, source: backendPlan.boundarySource, readonlyCommand }
@@ -436,7 +454,7 @@ export async function inspectDraftRunScope(run: Pick<DraftRun, 'spec'>, inspectR
   return { semantics: parsed, selectedProjectRoot, externalUris, paths, cwd: paths[0]?.uri ?? run.spec.cwdUri,
     gitCwd, gitBranchRef, gitRemote, gitRepositoryIdentity, gitTagSnapshot,
     executable: executable?.path ?? boundLauncher, verifiedLauncher: installed || venv || packageLaunch || custom ? executable?.launchPath : undefined,
-    boundLauncher, environment: env, environmentNames: Object.keys(env).sort(),
+    boundLauncher, environment, environmentNames: Object.keys(environment).sort(),
     projectExecution, projectExecutionUnavailable, hostExecutionConsentRequired, executionBoundaryFailure, readonlyCommand,
     verifiedProjectCommand,
     trustedProjectScript, projectScriptLaunchPath, projectScriptEntryUri: scriptEntry ? vscode.Uri.file(scriptEntry).toString() : undefined,
@@ -475,15 +493,17 @@ export async function resolveExecutable(executable: string, cwd: string, env: No
         && ownerControlled;
       const hostRuntime = resolved === hostExecutable;
       const interpreter = isNodeProgram(name) || isPythonProgram(name) || name === 'bun';
+      const conda = interpreter && name !== 'bun' ? await inspectCondaInterpreter(resolved, env).catch(() => undefined) : undefined;
+      const installedPath = name === 'bun' ? installedBunPath(resolved, homedir(), system, info.uid === 0)
+        : installedInterpreter(name, resolved, homedir(), system, info.uid === 0, hostRuntime) || Boolean(conda);
       const trustedInterpreter = interpreter && (ownerControlled || windows)
-        && (name === 'bun' ? installedBunPath(resolved, homedir(), system, info.uid === 0)
-          : installedInterpreter(name, resolved, homedir(), system, info.uid === 0, hostRuntime))
-        && await isNativeExecutable(resolved, info).catch(() => false);
+        && installedPath && await isNativeExecutable(resolved, info).catch(() => false);
       const matchingName = path.basename(resolved) === name;
       const standardWindowsGit = windows && /^git(?:\.exe)?$/iu.test(name)
         && /^([a-z]:)\\Program Files(?: \(x86\))?\\Git\\(?:cmd|bin)\\git\.exe$/iu.test(resolved);
       return { path: resolved, launchPath: candidate, identity: fileIdentity(info),
-        trusted: standardWindowsGit || trustedInterpreter || (!windows && !interpreter && matchingName && (system || packagedGit || hostRuntime)) };
+        trusted: standardWindowsGit || trustedInterpreter || (!windows && !interpreter && matchingName && (system || packagedGit || hostRuntime)),
+        ...(conda && trustedInterpreter ? { conda } : {}) };
     } catch { /* Continue PATH lookup as spawn does for absent/non-executable entries. */ }
   }
   return undefined;

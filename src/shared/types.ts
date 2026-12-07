@@ -598,6 +598,17 @@ export interface DraftRunPrerequisite {
   condition: 'completed' | 'predicate_true';
 }
 
+/** The host-resolved Python environment bound into an immutable DraftRun spec.
+ * Only the host may generate it; tool arguments cannot set it. */
+export interface DraftRunPythonEnvironment {
+  /** Exact interpreter path the DraftRun launches (never a bare program name). */
+  interpreter: string;
+  kind: 'venv' | 'conda' | 'installed';
+  source: 'user' | 'vscode' | 'project';
+  /** The executable the proposal originally named, when the host replaced it. */
+  requestedExecutable?: string;
+}
+
 export interface DraftRunSpec {
   /** Immutable, hash-bound evidence gates; never authorizes the referenced action. */
   prerequisites?: DraftRunPrerequisite[];
@@ -614,6 +625,8 @@ export interface DraftRunSpec {
   env: DraftRunEnvironmentEntry[];
   /** Host-generated capability. DraftRun tool arguments cannot set it. */
   restricted?: import('../runs/restrictedPythonSyntax').RestrictedPythonSyntaxSpec;
+  /** Host-generated Python launch identity. DraftRun tool arguments cannot set it. */
+  pythonEnvironment?: DraftRunPythonEnvironment;
   /** Host-resolved backend boundary at preparation time. Not hash-bound and
    * never tool input; approval records the verified dispatch separately. */
   executionBoundary?: DraftRunBoundaryDecision;
@@ -686,6 +699,14 @@ export interface DraftRunApprovalHold {
   pauseCause?: 'host_interrupted';
 }
 
+/** Host-only audit of one manual override of an overridable static denial. It is
+ * history, not authority: no mode, pass or restart reads it back as consent. */
+export interface DraftRunTargetOverrideAudit {
+  code: 'protected_root_target';
+  reason: string;
+  confirmedAt: string;
+}
+
 export type DraftRunBoundaryKind = 'host' | 'seatbelt' | 'bubblewrap' | 'acl' | 'git_transport' | 'restricted_python';
 /** How much of the background process boundary is actually enforced. */
 export type DraftRunEnforcement = 'full' | 'partial' | 'none';
@@ -732,6 +753,8 @@ export interface DraftRun extends DraftRunProposal {
   status: DraftRunStatus;
   authorizationSource?: ExecutionPermit['source'];
   approvalHold?: DraftRunApprovalHold;
+  /** One confirmed manual override of an overridable static denial. */
+  targetOverrideAudit?: DraftRunTargetOverrideAudit;
   /** Explicit reproposal of a historical approval failure. Never confers authority. */
   reproposedFromDraftRunId?: string;
   replacementDraftRunId?: string;
@@ -1161,6 +1184,30 @@ export interface ChatSessionSummary {
    * means the optional history order has no evidence for the row yet.
    */
   lastCompletedAt?: string;
+  /**
+   * The durable conclusion of this conversation's last run, stored with the row in
+   * the workspace index so a conversation whose body is not in memory still shows
+   * its real status. Derived by `deriveSessionRunSummaryStatus()`, which follows
+   * the same priority as the live projection's durable branches.
+   *
+   * Only a *durable* conclusion belongs here: `running` is a live observation and
+   * never enters the summary, so a row saved mid-run stores the conclusion a
+   * reload would reach. `lastCompletedAt` answers "when did this conversation last
+   * rest", while this answers "how did its last run end"; neither is derived from
+   * the other, and neither moves the order on its own.
+   *
+   * The header marker `runStatusDismissal` outranks it: once the user leaves a run,
+   * the derived value is omitted, so restarting keeps the row hollow until a new
+   * message or checkpoint changes the proof.
+   */
+  runStatus?: {
+    version: 1;
+    kind: 'waiting' | 'failed' | 'stopped' | 'completed';
+    /** Untrusted short reason (blocker, error) for the row's tooltip. */
+    detail?: string;
+    /** Newest timestamp the durable proof carried; the archive form has none. */
+    updatedAt?: string;
+  };
   messageCount: number;
   workspaceKey: string;
   workspaceName: string;

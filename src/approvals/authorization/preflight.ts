@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import type { ApprovalMode, DraftEdit, DraftRun } from '../../shared/types';
 import { hashApprovalValue, hashDraftEditAction } from '../approvalReviewHash';
 import { inspectDraftRunScope, type CommandRemoteInspection, type CommandScope } from './commandScope';
+import type { CommandTargetOverride } from './visibleCommandTargets';
 import { ExactOperationGrants, type OperationIdentity } from './exactOperationGrants';
 import { checkDraftRunApprovalIdentity, getDraftRunLaunchRefusal } from './executionBoundary';
 import { analyzeCommand } from './commandSemantics';
@@ -20,9 +21,13 @@ export function draftRunIdentity(run: DraftRun): OperationIdentity {
 /** Inspect the exact operation before either approver and again before execution.
  * The scope alone can describe missing consent, never grant it. */
 export async function inspectAutomaticRunAuthorization(run: DraftRun, grants: ExactOperationGrants, mode?: ApprovalMode,
-  remoteScope: CommandRemoteInspection = false, selectedProjectUri?: string) {
+  remoteScope: CommandRemoteInspection = false, selectedProjectUri?: string, targetOverride?: CommandTargetOverride) {
   checkDraftRunApprovalIdentity(run);
-  const scope = await inspectDraftRunScope(run, remoteScope, undefined, mode === 'ask', selectedProjectUri, mode);
+  // An override binds this exact proposal. A mismatched one is dropped so the
+  // ordinary denial stands instead of widening another run or another hash.
+  const override = targetOverride && targetOverride.draftRunId === run.id && targetOverride.specHash === run.specHash
+    ? targetOverride : undefined;
+  const scope = await inspectDraftRunScope(run, remoteScope, undefined, mode === 'ask', selectedProjectUri, mode, override);
   return evaluateAutomaticRunAuthorization(run, grants, mode, remoteScope, scope);
 }
 

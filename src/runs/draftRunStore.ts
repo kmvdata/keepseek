@@ -1,6 +1,6 @@
 import { analyzeCommandCapability, normalizeCommandCapabilityDiagnostic } from '../approvals/authorization/commandCapability';
 import { CommandCapabilityError } from '../approvals/authorization/executionBoundary';
-import { hashDraftRunSpec, normalizeDraftRunPlan } from './draftRunProposal';
+import { hashDraftRunSpec, normalizeDraftRunPlan, normalizePythonEnvironment } from './draftRunProposal';
 import { describeExecutionBoundaryFacts, pendingBoundaryDecision } from './executionBackend';
 import { normalizeCommandRecoveryResponse } from './commandRecovery';
 import { inspectDraftRunDependencies, inspectDraftRunDependencyFacts, inspectGitAncestorPrerequisite } from './draftRunDependencies';
@@ -20,11 +20,13 @@ import type {
   DraftRunBatchState,
   DraftRunBoundaryDecision,
   DraftRunProposal,
-  DraftRunStatus
+  DraftRunStatus,
+  DraftRunTargetOverrideAudit
 } from '../shared/types';
 import type { ChatMessage } from '../shared/types';
 import { executionSegmentId } from '../sessions/userTask';
 import { hasExactCommandScope, type CommandScope } from '../approvals/authorization/commandScope';
+import type { CommandTargetOverride } from '../approvals/authorization/visibleCommandTargets';
 import { analyzeDraftRunEffects, inspectDraftRunScope, checkDraftRunApprovalBoundary, validateDraftRunBeforeApproval } from '../approvals/authorization';
 import { acquireWriteLease } from '../sessions/queue/writeLeaseRegistry';
 import { DraftRunAuthorizationService } from './draftRunAuthorization';
@@ -705,6 +707,9 @@ export class DraftRunStore {
       rootTaskRunIds?: ReadonlySet<string>;
       /** Selected approval mode; Ask keeps every user confirmation. */
       approvalMode?: ApprovalMode;
+      /** One manual-click override of an overridable static denial. A batch and an
+       * unattended pass never set it, and a mismatched binding is dropped. */
+      targetOverride?: CommandTargetOverride;
     } = {}
   ): Promise<DraftRun | undefined> {
     const draftRun = this.draftRuns.get(id);
@@ -757,10 +762,13 @@ export class DraftRunStore {
         if (restricted) throw new Error('Restricted validation requires its own automatic approval.');
         let fingerprint: string | undefined;
         const approvalMode = options.approvalMode ?? 'ask';
+        const targetOverride = options.targetOverride && options.targetOverride.draftRunId === draftRun.id
+          && options.targetOverride.specHash === draftRun.specHash ? options.targetOverride : undefined;
         const verifyScope = async () => {
           await this.assertDependencyFacts(draftRun, authorizedExternalReferenceUris, options.rootTaskRunIds, options.selectedProjectUri);
           let inspection: Promise<CommandScope> | undefined;
-          const inspectScope = () => inspection ??= inspectDraftRunScope(draftRun, false, undefined, false, options.selectedProjectUri, approvalMode);
+          const inspectScope = () => inspection ??= inspectDraftRunScope(draftRun, false, undefined, false,
+            options.selectedProjectUri, approvalMode, targetOverride);
           if (restricted && original) {
             await validateDraftRunBeforeApproval(draftRun, authorizedExternalReferenceUris);
             await options.verifyScope?.(inspectScope);
@@ -929,6 +937,21 @@ export class DraftRunStore {
     draftRun.status = 'rejected';
     draftRun.finishedAt = new Date().toISOString();
     draftRun.updatedAt = draftRun.finishedAt;
+    this.emitState(draftRun);
+    this.schedulePersist();
+    return true;
+  }
+
+  /** Retain the host audit of one manual override of an overridable denial. It
+   * authorizes nothing: dispatch still re-inspects the live scope with the same
+   * process-local override, and no restart can reload it. */
+  public recordTargetOverride(id: string, expectedSpecHash: string, audit: DraftRunTargetOverrideAudit): boolean {
+    const draftRun = this.draftRuns.get(id);
+    if (!draftRun || isHistoryInactive(draftRun) || draftRun.status !== 'pending'
+      || !hasNeverDispatched(draftRun) || draftRun.specHash !== expectedSpecHash || this.approving.has(id)) return false;
+    draftRun.targetOverrideAudit = { code: audit.code, reason: redactSensitiveReviewText(audit.reason, 2_000),
+      confirmedAt: audit.confirmedAt };
+    draftRun.updatedAt = new Date().toISOString();
     this.emitState(draftRun);
     this.schedulePersist();
     return true;
@@ -1401,6 +1424,7 @@ function cloneProposal(proposal: DraftRunProposal): DraftRunProposal {
       args: [...proposal.spec.args],
       env: proposal.spec.env.map((entry) => ({ ...entry })),
       executionBoundary: normalizeDraftRunBoundaryDecision(proposal.spec.executionBoundary),
+      pythonEnvironment: normalizePythonEnvironment(proposal.spec.pythonEnvironment),
       ...normalizeDraftRunPlan(proposal.spec),
       ...(proposal.spec.restricted ? { restricted: { ...proposal.spec.restricted } } : {})
     },
@@ -1416,6 +1440,7 @@ function cloneDraftRun(draftRun: DraftRun): DraftRun {
   return { ...draftRun, ...cloneProposal(draftRun),
     dispatch: normalizeDraftRunDispatch(draftRun.dispatch),
     approvalHold: draftRun.approvalHold && { ...draftRun.approvalHold },
+    targetOverrideAudit: normalizeTargetOverrideAudit(draftRun.targetOverrideAudit),
     commandRecoveryOutcome: normalizeCommandRecoveryOutcome(draftRun),
     replan: draftRun.replan ? { ...draftRun.replan, candidateArgs: draftRun.replan.candidateArgs?.slice() } : undefined,
     dependency: draftRun.dependency ? { ...draftRun.dependency } : undefined,
@@ -1538,6 +1563,14 @@ function normalizeApprovalHold(value: unknown): DraftRunApprovalHold | undefined
   };
 }
 
+function normalizeTargetOverrideAudit(value: unknown): DraftRunTargetOverrideAudit | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const record = value as Partial<DraftRunTargetOverrideAudit>;
+  if (record.code !== 'protected_root_target' || typeof record.reason !== 'string' || !record.reason
+    || typeof record.confirmedAt !== 'string' || !Number.isFinite(Date.parse(record.confirmedAt))) return undefined;
+  return { code: record.code, reason: redactSensitiveReviewText(record.reason, 2_000), confirmedAt: record.confirmedAt };
+}
+
 function normalizeCommandRecoveryOutcome(run: Partial<DraftRun>): DraftRun['commandRecoveryOutcome'] {
   const outcome = run.commandRecoveryOutcome;
   if (!outcome || run.status !== 'needs_replan' || run.executionStarted !== false || run.startedAt
@@ -1643,7 +1676,7 @@ function normalizeStoredDraftRun(value: unknown): DraftRun | undefined {
     || typeof plan.originalDraftRunId !== 'string' || typeof plan.target !== 'string' || typeof plan.targetUri !== 'string'
     || ![plan.originalSpecHash, plan.snapshotHash, plan.boundaryFingerprint].every(hash => typeof hash === 'string' && /^[a-f0-9]{64}$/u.test(hash))
     || !Number.isSafeInteger(plan.snapshotBytes) || plan.snapshotBytes < 0)) return undefined;
-  try { normalizeDraftRunPlan(record.spec); } catch { return undefined; }
+  try { normalizeDraftRunPlan(record.spec); normalizePythonEnvironment(record.spec.pythonEnvironment); } catch { return undefined; }
   const unfinishedHold = record.approvalHold !== undefined && ['pending', 'approved'].includes(record.status);
   const safeHold = unfinishedHold && hasNeverDispatched(record);
   return cloneDraftRun({
@@ -1655,6 +1688,7 @@ function normalizeStoredDraftRun(value: unknown): DraftRun | undefined {
       error: 'Approval recovery could not verify that this command was never dispatched. / 审批恢复无法确认此命令从未派发。' } : {}),
     approvalHold: safeHold ? normalizeApprovalHold(record.approvalHold) ?? { status: 'paused', failureCode: 'approval_hold_invalid',
       updatedAt: new Date(0).toISOString() } : undefined,
+    targetOverrideAudit: normalizeTargetOverrideAudit(record.targetOverrideAudit),
     reproposedFromDraftRunId: typeof record.reproposedFromDraftRunId === 'string' && record.reproposedFromDraftRunId.length > 0
       && record.reproposedFromDraftRunId.length <= 256
       && record.reproposedFromDraftRunId !== record.id ? record.reproposedFromDraftRunId : undefined,

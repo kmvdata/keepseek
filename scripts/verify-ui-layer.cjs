@@ -1,5 +1,5 @@
-// 一次性迁移守卫脚本：记录 Webview 生成字节的 sha256，并列出 src/webview 之外的 UI 呈现代码归属。
-// 先执行 `bun run build:test`，再执行 `node scripts/verify-ui-layer.cjs`。
+// 一次性迁移守卫脚本：记录 Webview 生成字节的 sha256，检查生成脚本仍可编译，并列出 src/webview 之外的 UI 呈现代码归属。
+// 先执行 `bun run build:test`，再执行 `node scripts/verify-ui-layer.cjs`。哈希不符或编译失败时退出码为 1。
 const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
@@ -15,9 +15,9 @@ const { Uri } = require('../out-test/test/stubs/vscode');
 
 const ROOT = path.resolve(__dirname, '..');
 const FROZEN_INPUT_HASHES = {
-  getInputScript: 'eb823fdf4e8ba02d6f28bdb085c5d01de38c612e39010066380d3ae31f25117f',
-  getInputStyles: '6868e318f8c2fb409ded9fb9becf3a4b97a2701b08851d6fa3114197908e8604',
-  getInputTemplate: '4ae8bf2c5d83421754c9c506d3e5b7eabb76c434486dd574feef7ae4b53b1311'
+  getInputScript: '4e06978ec734a03f44ab1bf53b80748504a55701f69a51491db01bf83eced33d',
+  getInputStyles: 'd3505de8a4f086c8f05857c9e84fa793768faa9290f93595712ee5becb59352b',
+  getInputTemplate: '8f3b53da65fc128ea7cb6457d1d70b6061798d76b4d3810f411ff146a6d2100e'
 };
 
 function hash(value) {
@@ -90,4 +90,22 @@ const mismatched = Object.entries(FROZEN_INPUT_HASHES)
   .filter(([name, expected]) => hashes[name].sha256 !== expected)
   .map(([name, expected]) => ({ name, expected, actual: hashes[name].sha256 }));
 
-process.stdout.write(`${JSON.stringify({ hashes, frozenInputMismatches: mismatched, inventory }, null, 2)}\n`);
+// Fragment sources are template strings, so tsc and eslint never parse them. This
+// is the only automated check that the composed Webview script still parses;
+// `AGENTS.md` already requires the same `new Function(getScript())` step by hand.
+function compileFailure(name, source) {
+  try {
+    new Function(source);
+    return null;
+  } catch (error) {
+    return { name, message: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+const compileFailures = [
+  compileFailure('getScript', entries.getScript()),
+  compileFailure('getInputScript', entries.getInputScript())
+].filter(Boolean);
+
+process.stdout.write(`${JSON.stringify({ hashes, frozenInputMismatches: mismatched, compileFailures, inventory }, null, 2)}\n`);
+if (mismatched.length || compileFailures.length) process.exitCode = 1;

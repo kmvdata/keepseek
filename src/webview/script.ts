@@ -7,6 +7,7 @@ import { conversationsSessionListFragment } from './conversations/script/session
 import { conversationsSessionStatusFragment } from './conversations/script/sessionStatus';
 import { WEBVIEW_TRANSLATIONS } from '../shared/i18n';
 import { DEFAULT_MODEL_REQUEST_TIMEOUT_SECONDS, MODEL_REQUEST_TIMEOUT_PRESETS } from '../shared/config';
+import { DEFAULT_HISTORY_RANGE_DAYS, HISTORY_RANGE_DAY_OPTIONS } from '../shared/historyRangePreference';
 
 // Conversation fragments replace text at its original positions and still share
 // this script's lexical scope; state declarations must retain their TDZ order.
@@ -25,6 +26,11 @@ export function getScript(): string {
     const modelProtocolLogoUris = window.keepseekModelProtocolLogoUris || {};
     const translations = ${JSON.stringify(WEBVIEW_TRANSLATIONS)};
     const requestTimeoutPresets = ${JSON.stringify(MODEL_REQUEST_TIMEOUT_PRESETS.map((preset) => preset.seconds))};
+    // One option list for the history range: the panel's renderer, its
+    // normalizer and the Host's own normalize all use these values, so adding a
+    // range cannot make the Host reject a value the panel offered.
+    const historyRangeDayOptions = ${JSON.stringify(HISTORY_RANGE_DAY_OPTIONS.filter((days) => days > 0))};
+    const defaultHistoryRangeDays = ${DEFAULT_HISTORY_RANGE_DAYS};
     const state = {
       models: [],
       selectedSourceId: '',
@@ -123,7 +129,9 @@ export function getScript(): string {
       },
       maxFileBytes: 200000,
       attachmentImageMaxEdge: 1568,
-      historyRetentionDays: 1,
+      // The Host publishes this project's remembered history range; the panel
+      // falls back to the default only while the first snapshot is missing.
+      sessionRangeDays: ${DEFAULT_HISTORY_RANGE_DAYS},
       debugMode: false,
       hasCurrentSessionLog: false,
       extensionInfo: {
@@ -1604,10 +1612,6 @@ ${conversationsMenuBindingsFragment.source}
       } else if (message.type === 'showHistorySettingsDialog') {
         if (window.keepseekInputControls && window.keepseekInputControls.showHistorySettingsDialog) {
           window.keepseekInputControls.showHistorySettingsDialog(message);
-        }
-      } else if (message.type === 'historySettingsSaved') {
-        if (window.keepseekInputControls && window.keepseekInputControls.onHistorySettingsSaved) {
-          window.keepseekInputControls.onHistorySettingsSaved(message);
         }
       } else if (message.type === 'historyCleanupPreview' || message.type === 'historyCleanupState' || message.type === 'historyCleanupReady') {
         if (window.keepseekInputControls && window.keepseekInputControls.onHistoryCleanupMessage) {
@@ -3471,6 +3475,9 @@ ${conversationsSessionListFragment.source}
         ? cwdDisplay + String.fromCharCode(10) + cwdUri
         : cwdDisplay || cwdUri, true);
       appendDraftRunField(fields, t('draftRunTimeout'), formatDuration(Number(spec.timeoutMs) || 0), false);
+      if (spec.pythonEnvironment) {
+        appendDraftRunField(fields, t('draftRunPythonEnvironment'), formatPythonEnvironment(spec.pythonEnvironment), true);
+      }
       if (capability || replan) {
         fields.append(createDraftRunPreflightDetails(spec.args, capability, replan, draftRun.executionStarted));
       }
@@ -3835,6 +3842,20 @@ ${conversationsSessionListFragment.source}
         return name + '=' + formatShellWord(value);
       });
       return overrides.concat(command).join(' ');
+    }
+
+    // The interpreter is host-resolved and hash-bound; show where it came from
+    // so the reviewed command is unambiguous when the host replaced the argv.
+    function formatPythonEnvironment(environment) {
+      var interpreter = String(environment && environment.interpreter || '');
+      if (!interpreter) return '';
+      var sourceKey = 'pythonEnvironmentSource_' + String(environment.source || '');
+      var source = t(sourceKey);
+      var lines = [source && source !== sourceKey ? interpreter + ' · ' + source : interpreter];
+      if (environment.requestedExecutable) {
+        lines.push(t('draftRunPythonEnvironmentRequested', { command: String(environment.requestedExecutable) }));
+      }
+      return lines.join(String.fromCharCode(10));
     }
 
     function formatShellWord(value) {

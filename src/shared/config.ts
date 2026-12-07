@@ -8,7 +8,6 @@ import {
   ModelSelection,
   UsageCostRates
 } from './types';
-import { SESSION_HARD_RETENTION_DAYS } from '../sessions/sessionRetention';
 import { getSupportedDeepSeekV4Models } from './modelProfiles';
 import { isOfficialDeepSeekSource } from '../accounts/sourceCapabilities';
 import { resolveProjectModel } from '../accounts/modelCatalog';
@@ -52,7 +51,9 @@ export const DEFAULT_DRAFT_RUN_MAX_TRANSCRIPT_BYTES = 131_072;
 /** Machine-scoped execution selections. `projectExecution=host` wins over the backend. */
 export type ProjectExecutionSelection = 'isolated' | 'host';
 export type ExecutionBackendSelection = 'auto' | 'acl';
+export type PythonEnvironmentSelection = 'auto' | 'off';
 export const DEFAULT_EXECUTION_BACKEND: ExecutionBackendSelection = 'auto';
+export const DEFAULT_PYTHON_ENVIRONMENT: PythonEnvironmentSelection = 'auto';
 export const DEFAULT_REQUEST_RETRY_BASE_MS = 1_000;
 export const DEFAULT_MODEL_REQUEST_TIMEOUT_SECONDS = 3_600;
 export const MODEL_REQUEST_TIMEOUT_PRESETS = [
@@ -65,7 +66,6 @@ export const MODEL_REQUEST_TIMEOUT_PRESETS = [
 ] as const;
 export const DEFAULT_SELECTED_MODEL_ID = '';
 export const DEFAULT_SELECTED_SOURCE_ID = '';
-export const DEFAULT_HISTORY_RETENTION_DAYS = 7;
 export const DEFAULT_TRACE_ENABLED = false;
 export const DEFAULT_TRACE_LEVEL: InteractionTraceLevel = 'full';
 export const DEFAULT_TRACE_LOG_RAW_STREAM = true;
@@ -137,8 +137,6 @@ export const DEFAULT_USAGE_PRICING: Record<string, UsageCostRates> = {
     currency: '¥'
   }
 };
-export const MIN_HISTORY_RETENTION_DAYS = 1;
-export const MAX_HISTORY_RETENTION_DAYS = SESSION_HARD_RETENTION_DAYS;
 export const MIN_TRACE_RETENTION_DAYS = 1;
 export const MAX_TRACE_RETENTION_DAYS = 60;
 export const MIN_TRACE_MAX_FILE_BYTES = 1_000_000;
@@ -342,6 +340,22 @@ export function getConfiguredExecutionBackend(): ExecutionBackendSelection {
   return configured === 'acl' ? configured : DEFAULT_EXECUTION_BACKEND;
 }
 
+/** User (machine) setting only: `auto` resolves Python commands against the
+ * interpreter selected in VS Code, `off` keeps the raw executable. */
+export function getConfiguredPythonEnvironment(): PythonEnvironmentSelection {
+  const configured = vscode.workspace.getConfiguration(KEEPSEEK_CONFIGURATION_NAMESPACE)
+    .inspect?.('python.environment')?.globalValue;
+  return configured === 'off' ? 'off' : DEFAULT_PYTHON_ENVIRONMENT;
+}
+
+/** User (machine) setting only: explicit interpreter path that overrides the
+ * VS Code selection. Empty means "follow VS Code". */
+export function getConfiguredPythonInterpreter(): string {
+  const configured = vscode.workspace.getConfiguration(KEEPSEEK_CONFIGURATION_NAMESPACE)
+    .inspect?.('python.interpreter')?.globalValue;
+  return typeof configured === 'string' ? configured.trim() : '';
+}
+
 export function getConfiguredDraftRunMaxTranscriptBytes(): number {
   const configured = vscode.workspace
     .getConfiguration(KEEPSEEK_CONFIGURATION_NAMESPACE)
@@ -539,18 +553,6 @@ export function getConfiguredEvidenceMaxBytes(): number {
     .getConfiguration(KEEPSEEK_CONFIGURATION_NAMESPACE)
     .get<number>('evidenceMaxBytes', DEFAULT_EVIDENCE_MAX_BYTES);
   return normalizeIntegerInRange(configuredLimit, 1_000_000, 1_000_000_000, DEFAULT_EVIDENCE_MAX_BYTES);
-}
-
-export function getConfiguredHistoryRetentionDays(): number {
-  const configuredLimit = vscode.workspace
-    .getConfiguration(KEEPSEEK_CONFIGURATION_NAMESPACE)
-    .get<number>('historyRetentionDays', DEFAULT_HISTORY_RETENTION_DAYS);
-  return normalizeIntegerInRange(
-    configuredLimit,
-    MIN_HISTORY_RETENTION_DAYS,
-    MAX_HISTORY_RETENTION_DAYS,
-    DEFAULT_HISTORY_RETENTION_DAYS
-  );
 }
 
 export function normalizeAgentSettings(settings: Partial<AgentSettings> | undefined, fallback?: AgentSettings): AgentSettings {

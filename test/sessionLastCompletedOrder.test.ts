@@ -72,7 +72,9 @@ test('the order button is a one-shot sort action in the trailing group', () => {
 
   assert.match(script, /if \(action === 'sortByLastCompleted'\) \{[\s\S]*?sessionLastCompletedOrder = true;/u, 'one click sets the order instead of flipping a mode');
   assert.doesNotMatch(script, /sessionLastCompletedOrder = !sessionLastCompletedOrder/u, 'there is no second state to flip back to');
-  assert.equal(script.split('sessionLastCompletedOrder = false;').length - 1, 1, 'opening the panel starts from the creation order');
+  // Anchored at statement indentation: the declaration is `let ... = false;` and
+  // must not count as the reset inside openSessionMenu().
+  assert.equal(script.split('\n      sessionLastCompletedOrder = false;').length - 1, 1, 'opening the panel starts from the creation order');
   assert.match(script, /sessionWithRunOnly, sessionFavoritesOnly,\s*sessionLastCompletedOrder, Array\.from\(selectedSessionIds\),/u, 'the order is part of the render key');
 
   assert.ok(script.indexOf('function compareSessionsByLastCompleted(') < script.indexOf('function renderSessionMenu()'), 'the comparator is declared before the render path uses it');

@@ -1,6 +1,8 @@
 import { KEEPSEEK_CONFIGURATION_NAMESPACE } from '../shared/identity';
 import { IMAGE_DROP_HINT_DISMISSED_KEY } from '../shared/dataLayout';
+import { HISTORY_RANGE_DAYS_STATE_KEY, normalizeHistoryRangeDays, readHistoryRangeDays, writeHistoryRangeDays } from '../shared/historyRangePreference';
 import { withConfigurationRegistrationHelp } from '../shared/configurationRegistration';
+import type { FullStatePayload, LightweightStatePayload, StartupSettingsStatePayload } from './webviewState';
 import type { AgentRequest, AgentTaskBudgetAuthority, MessageAttachment } from '../shared/types';
 import { createHistoryCleanupController } from './historyCleanupController';
 import { SessionUseLifetime } from './sessionUseLifetime';
@@ -80,6 +82,7 @@ import {
   ChatMessage,
   ChatMessageSkill,
   ChatSession,
+  ChatSessionSummary,
   ChangeSet,
   ChangeSetApplyFailure,
   ContextUsageEstimate,
@@ -145,13 +148,11 @@ import {
 } from '../context/references/fileReferenceOpener';
 import {
   DEFAULT_DEEPSEEK_BASE_URL,
-  DEFAULT_HISTORY_RETENTION_DAYS,
   getConfiguredAgentSettings,
   getConfiguredBackgroundMaxRounds,
   getConfiguredBackgroundMaxToolCalls,
   getConfiguredDebugMode,
   getConfiguredExecutionBackend,
-  getConfiguredHistoryRetentionDays,
   getConfiguredModelRequestTimeoutMs,
   getConfiguredMaxFileBytes,
   getConfiguredPromptCacheTtlMs,
@@ -161,8 +162,6 @@ import {
   getConfiguredModelSelection,
   getSavedModelSelection,
   getConfiguredSlimToolModeEnabled,
-  MAX_HISTORY_RETENTION_DAYS,
-  MIN_HISTORY_RETENTION_DAYS,
   normalizeAgentSettings,
   normalizeIntegerInRange,
   type ExecutionBackendSelection
@@ -542,7 +541,14 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
    */
   private sessionRunStatusViews(): Record<string, SessionRunStatusView> {
     const backgroundRun = this.backgroundRunCoordinator.getActiveRun();
-    const sessionIds = this.sessionStore.getSessionSummaries().map(summary => summary.id);
+    const summaries = this.sessionStore.getSessionSummaries();
+    const sessionIds = summaries.map(summary => summary.id);
+    // A conversation that is not resident keeps its durable conclusion in the index
+    // entry, so the badge never needs a history read to describe it. Built from the
+    // summaries already fetched: one scan, and the map is only consulted where
+    // `readLastRun` has nothing to say.
+    const durableStatus = new Map<string, ChatSessionSummary['runStatus']>();
+    for (const summary of summaries) if (summary.runStatus) durableStatus.set(summary.id, summary.runStatus);
     return projectSessionRunStatuses({
       sessionIds,
       runningSessionIds: this.sessionRuns.activeSessionIds(),
@@ -550,6 +556,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       ...(this.activeDraftRunSessionId ? { commandRunSessionId: this.activeDraftRunSessionId } : {}),
       awaitingUserSessionIds: new Set(sessionIds.filter(sessionId => this.sessionAwaitsUser(sessionId))),
       liveFailures: this.sessionRunFailures,
+      durableStatus,
       readLastRun: (sessionId) => this.readLastRunObservation(sessionId)
     });
   }
@@ -2733,10 +2740,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         return;
       }
       case 'openHistorySettings': {
-        this.postToWebview({
-          type: 'showHistorySettingsDialog',
-          historyRetentionDays: getConfiguredHistoryRetentionDays()
-        });
+        this.postToWebview({ type: 'showHistorySettingsDialog' });
         return;
       }
       case 'configureExecutionBackend':
@@ -2856,25 +2860,6 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         });
         return;
       }
-      case 'saveHistorySettings': {
-        try {
-          const config = vscode.workspace.getConfiguration(KEEPSEEK_CONFIGURATION_NAMESPACE);
-          const historyRetentionDays = normalizeIntegerInRange(
-            message.historyRetentionDays,
-            MIN_HISTORY_RETENTION_DAYS,
-            MAX_HISTORY_RETENTION_DAYS,
-            DEFAULT_HISTORY_RETENTION_DAYS
-          );
-          await config.update('historyRetentionDays', historyRetentionDays, vscode.ConfigurationTarget.Global);
-          await this.cleanupExpiredSessions({ post: false, force: true });
-          this.postState();
-          this.postToWebview({ type: 'historySettingsSaved', success: true });
-        } catch {
-          this.postToWebview({ type: 'historySettingsSaved', success: false,
-            error: this.language === 'en' ? 'Display settings could not be saved. Please retry.' : '显示设置保存失败，请重试。' });
-        }
-        return;
-      }
       case 'setLanguage': {
         const language = normalizeKeepseekLanguage(message.language);
         const config = vscode.workspace.getConfiguration(KEEPSEEK_CONFIGURATION_NAMESPACE);
@@ -2918,6 +2903,11 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         // One-time hint, persisted machine-wide: it must not return on reload.
         await this.globalState.update(IMAGE_DROP_HINT_DISMISSED_KEY, true);
         this.postState();
+        return;
+      case 'setSessionRangeDays':
+        // A per-project display choice: the Webview restores it on the next open,
+        // including after a reload, so the panel never snaps back to the default.
+        await this.setHistoryRangeDays(message.days);
         return;
       case 'saveReferenceTargets':
         // The @ menu inserts locally in the webview; this one message is the
@@ -10099,10 +10089,11 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         titleRegenerationCapability: this.sessionTitleCapability(),
         isBusy: this.runBelongsToViewed() && this.isBusy && !this.activeDraftRunId,
         startup: this.getStartupState(),
+        sessionRangeDays: this.getHistoryRangeDays(),
         backgroundAvailableScripts: this.backgroundAvailableScripts,
         imageLane: this.selectedImageLaneState(),
         imageDropNeedsShift: this.imageDropHintVisible()
-      }
+      } satisfies StartupSettingsStatePayload
     });
     this.recordInteractionPublication(false);
     this.startupStatePostCount += 1;
@@ -10146,6 +10137,49 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   private imageDropHintVisible(): boolean {
     return this.imageDropNeedsShift()
       && this.globalState.get<boolean>(IMAGE_DROP_HINT_DISMISSED_KEY, false) !== true;
+  }
+
+  /**
+   * The value being written right now.
+   *
+   * `globalState.update()` resolves asynchronously, and a state post can land
+   * while it is in flight. Publishing the old Memento value in that window would
+   * overwrite the range the user just picked, so the write updates this mirror
+   * before it awaits — the same order the project write lease uses.
+   */
+  private pendingHistoryRangeDays?: { workspaceKey: string; days: number };
+
+  /**
+   * The history panel's date range for this project.
+   *
+   * It is a display preference, not a retention rule: picking "last 5 days" never
+   * expands what the Host keeps, and every project keeps its own value.
+   */
+  private getHistoryRangeDays(): number {
+    const pending = this.pendingHistoryRangeDays;
+    if (pending && pending.workspaceKey === this.sessionStore.workspaceKey) return pending.days;
+    return readHistoryRangeDays(this.globalState.get(HISTORY_RANGE_DAYS_STATE_KEY), this.sessionStore.workspaceKey);
+  }
+
+  /**
+   * Remember this project's range for the next open and the next window.
+   *
+   * One machine-scoped Memento record holds every project's choice keyed by its
+   * workspace key, so two windows on different folders never overwrite each
+   * other and an unrelated project keeps the range it was left in.
+   */
+  private async setHistoryRangeDays(value: unknown): Promise<void> {
+    const days = normalizeHistoryRangeDays(value);
+    if (days === this.getHistoryRangeDays()) return;
+    const workspaceKey = this.sessionStore.workspaceKey;
+    const next = writeHistoryRangeDays(this.globalState.get(HISTORY_RANGE_DAYS_STATE_KEY), workspaceKey, days);
+    const pending = { workspaceKey, days };
+    this.pendingHistoryRangeDays = pending;
+    try {
+      await this.globalState.update(HISTORY_RANGE_DAYS_STATE_KEY, next);
+    } finally {
+      if (this.pendingHistoryRangeDays === pending) this.pendingHistoryRangeDays = undefined;
+    }
   }
 
   /**
@@ -10207,6 +10241,9 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         } : {}),
         commandSettingsReadiness: { ...this.commandSettingsReadiness },
         startup: this.getStartupState(),
+        // Published before the first full state, so the panel restores this
+        // project's range even when the user opens history during startup.
+        sessionRangeDays: this.getHistoryRangeDays(),
         language: this.language,
         extensionInfo: this.extensionInfo,
         isMac: process.platform === 'darwin',
@@ -10214,7 +10251,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         canPickFilesAndFoldersTogether: process.platform === 'darwin',
         imageLane: this.selectedImageLaneState(),
         imageDropNeedsShift: this.imageDropHintVisible()
-      }
+      } satisfies LightweightStatePayload
     });
     this.startupStatePostCount += 1;
     if (!this.firstLightweightStateSent) {
@@ -10627,7 +10664,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
           provider: selectedModelSource?.provider,
           modelId: selectedModel.id
         }),
-        historyRetentionDays: getConfiguredHistoryRetentionDays(),
+        sessionRangeDays: this.getHistoryRangeDays(),
         debugMode: getConfiguredDebugMode(),
         modelRequestTimeoutSeconds: getConfiguredModelRequestTimeoutMs() / 1_000,
         hasCurrentSessionLog: Boolean(
@@ -10641,7 +10678,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         canPickFilesAndFoldersTogether: process.platform === 'darwin',
         imageLane: this.imageLaneStateFor(selectedModel, selectedModelSource),
         imageDropNeedsShift: this.imageDropHintVisible()
-      }
+      } satisfies FullStatePayload
     });
     this.startupStatePostCount += 1;
     this.fullStateSent = true;

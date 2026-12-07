@@ -1,4 +1,13 @@
-import type { BackgroundRunStatus, ChatMessage, ChatSession } from '../shared/types';
+import type { BackgroundRunStatus, ChatSessionSummary } from '../shared/types';
+
+/**
+ * Run evidence identity and the "user left this run" test are shared with the
+ * index writer, so they live one layer down: `sessions/sessionRunSummary.ts`
+ * derives them for the summary and re-exports nothing the provider has to know
+ * about. Re-exported here because this module is the badge's public surface.
+ */
+export { deriveSessionRunEvidence, isSessionRunDismissed } from '../sessions/sessionRunSummary';
+export type { SessionRunEvidence, SessionRunStatusDismissal } from '../sessions/sessionRunSummary';
 
 /**
  * Display-only projection of one conversation's run status for the history list.
@@ -60,6 +69,13 @@ export interface SessionRunStatusInput {
   liveFailures?: ReadonlyMap<string, { at: string; detail?: string }>;
   /** Durable last-run lookup; `undefined` means "this session has no run". */
   readLastRun: (sessionId: string) => SessionLastRunObservation | undefined;
+  /**
+   * Durable conclusion stored with the index entry, for sessions whose body is not
+   * resident. It is the same conclusion in summary form — the checkpoint the row
+   * would read if the conversation were loaded — so it is only consulted when
+   * `readLastRun` returns `undefined`; live messages stay authoritative.
+   */
+  durableStatus?: ReadonlyMap<string, ChatSessionSummary['runStatus']>;
 }
 
 /**
@@ -79,9 +95,14 @@ export function projectSessionRunStatuses(
     if (!sessionId) continue;
     const background = input.backgroundRun?.sessionId === sessionId ? input.backgroundRun.status : undefined;
     const lastRun = input.readLastRun(sessionId);
+    // A conversation that is not resident has no message array to read, so the
+    // index entry carries the same conclusion in summary form. It is a fallback,
+    // never an override: resident messages stay authoritative.
+    const durable = lastRun ? undefined : input.durableStatus?.get(sessionId);
     const failure = input.liveFailures?.get(sessionId);
     const durableSource: SessionRunStatusView['source'] = lastRun?.source === 'archive' ? 'archive' : 'checkpoint';
-    const updated = lastRun?.updatedAt ? { updatedAt: lastRun.updatedAt } : {};
+    const updatedAt = lastRun?.updatedAt ?? durable?.updatedAt;
+    const updated = updatedAt ? { updatedAt } : {};
 
     if (running.has(sessionId) || background === 'running' || input.commandRunSessionId === sessionId) {
       statuses[sessionId] = { kind: 'running', source: 'live', ...updated };
@@ -89,13 +110,15 @@ export function projectSessionRunStatuses(
     }
 
     const waiting = waitingDetail(background, lastRun, input.awaitingUserSessionIds?.has(sessionId) === true);
-    if (waiting) {
-      statuses[sessionId] = { kind: 'waiting', detail: waiting, source: durableSource, ...updated };
+    const durableWaiting = durable?.kind === 'waiting';
+    if (waiting || durableWaiting) {
+      const detail = waiting ?? durable?.detail;
+      statuses[sessionId] = { kind: 'waiting', ...(detail ? { detail } : {}), source: durableSource, ...updated };
       continue;
     }
 
-    if (failure || lastRun?.error) {
-      const detail = failure?.detail ?? lastRun?.error;
+    if (failure || lastRun?.error || durable?.kind === 'failed') {
+      const detail = failure?.detail ?? lastRun?.error ?? durable?.detail;
       statuses[sessionId] = {
         kind: 'failed',
         ...(detail ? { detail } : {}),
@@ -105,14 +128,14 @@ export function projectSessionRunStatuses(
       continue;
     }
 
-    if (lastRun?.status === 'interrupted' || lastRun?.status === 'running') {
+    if (lastRun?.status === 'interrupted' || lastRun?.status === 'running' || durable?.kind === 'stopped') {
       // A checkpoint still marked `running` outlived the process that wrote it, so
       // it is reported as interrupted instead of claiming a live run forever.
       statuses[sessionId] = { kind: 'stopped', source: durableSource, ...updated };
       continue;
     }
 
-    if (lastRun?.status === 'completed' || lastRun?.status === 'blocked') {
+    if (lastRun?.status === 'completed' || lastRun?.status === 'blocked' || durable?.kind === 'completed') {
       // `blocked` records a run that paused for the user (pending apply, budget
       // stop). Nothing is pending here any more, so the run is finished — this is
       // the auto-approved case that used to stay blue.
@@ -138,49 +161,4 @@ function waitingDetail(
   if (lastRun && lastRun.blocker && lastRun.status !== 'completed') return lastRun.blocker;
   if (awaitingUser) return 'pending_user_action';
   return undefined;
-}
-
-/** Durable identity of one run: which message proves it and when it was last seen. */
-export interface SessionRunEvidence {
-  messageId: string;
-  /** Newest timestamp the durable proof still carries; absent when it carries none. */
-  proofAt?: string;
-}
-
-/** The session header's "the user already dismissed this run" marker. */
-export type SessionRunStatusDismissal = NonNullable<ChatSession['runStatusDismissal']>;
-
-/**
- * The single derivation of "which run is this session's newest durable proof".
- *
- * Reading the badge and writing the dismissal marker both go through here, so a
- * marker can never describe a different message than the one the projection reads.
- * The archived projection drops `updatedAt`, so an archived run carries no
- * `proofAt` and its identity rests on the message id alone.
- */
-export function deriveSessionRunEvidence(message: ChatMessage): SessionRunEvidence {
-  const proofAt = message.runCheckpoint?.updatedAt;
-  return { messageId: message.id, ...(proofAt ? { proofAt } : {}) };
-}
-
-/**
- * True when the user already left exactly this run.
- *
- * Identity is the message id, so a new run — a new assistant message — always
- * re-surfaces the row. A known timestamp must still match, which is what makes a
- * refreshed checkpoint on the same message visible again. An archived run keeps no
- * timestamp, so a dismissal recorded against the checkpoint form still covers the
- * archived form of the same message; otherwise a completed and already archived
- * row could never leave the list. Two forms that both lack a timestamp match on
- * identity alone: that is the remaining looseness, and it is deliberate, because
- * such a run can only be re-dated by a new checkpoint on the same message.
- */
-export function isSessionRunDismissed(
-  dismissal: SessionRunStatusDismissal | undefined,
-  evidence: SessionRunEvidence | undefined
-): boolean {
-  if (!dismissal || !evidence) return false;
-  if (dismissal.messageId !== evidence.messageId) return false;
-  if (!dismissal.proofAt) return !evidence.proofAt;
-  return !evidence.proofAt || dismissal.proofAt === evidence.proofAt;
 }

@@ -180,6 +180,22 @@
           "default": "auto",
           "markdownDescription": "Backend for `isolated` project execution. `auto` uses the platform-native isolation: macOS Seatbelt, Linux bubblewrap, and Windows ACL when available. On Windows without the ACL backend, read-only commands run on the host without isolation and write commands ask once before running with host permissions. `acl` selects the Windows ACL backend, which is not ready yet and fails closed. User settings only. / `isolated` 工程执行的隔离后端。`auto` 使用平台原生隔离：macOS Seatbelt、Linux bubblewrap、Windows ACL（可用时）。Windows 无 ACL 后端时，只读命令以宿主权限无隔离执行，写命令先询问一次再以宿主权限执行。`acl` 选择 Windows ACL 后端，当前尚未就绪并会明确失败。仅使用用户设置。"
         },
+        "kmvdata.keepseek.python.environment": {
+          "type": "string",
+          "scope": "machine",
+          "enum": [
+            "auto",
+            "off"
+          ],
+          "default": "auto",
+          "markdownDescription": "Python launcher resolution for `keepseek_run_draft`. `auto` runs Python commands with the interpreter selected in VS Code (falling back to the project `.venv` and the configured runtime) and records it on the pending command card. `off` keeps the executable exactly as proposed. Only verified interpreters are used. User settings only. / `keepseek_run_draft` 的 Python 启动器解析。`auto` 使用 VS Code 中选中的解释器运行 Python 命令（回退到工程 `.venv` 与已配置运行时），并在待确认卡片上记录；`off` 保持模型原样的可执行文件。只使用可核实的解释器。仅使用用户设置。"
+        },
+        "kmvdata.keepseek.python.interpreter": {
+          "type": "string",
+          "scope": "machine",
+          "default": "",
+          "markdownDescription": "Explicit Python interpreter path that overrides the VS Code selection for `keepseek_run_draft`. Empty means follow the VS Code-selected environment. User settings only. / 显式指定 `keepseek_run_draft` 使用的 Python 解释器路径，优先于 VS Code 的选择。留空表示跟随 VS Code 选中的环境。仅使用用户设置。"
+        },
         "kmvdata.keepseek.thinkingEnabled": {
           "type": "boolean",
           "default": true,

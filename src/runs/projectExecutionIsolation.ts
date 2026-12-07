@@ -29,7 +29,7 @@ const linuxSystemFiles = ['/etc/ld.so.cache', '/etc/localtime', '/etc/passwd', '
 const macSystemFiles = ['/dev/null', '/dev/random', '/dev/urandom', '/private/etc/hosts', '/private/etc/localtime',
   '/private/etc/passwd', '/private/etc/group', '/private/etc/shells', '/private/var/db/xcode_select_link'];
 const safeEnvKeys = ['LANG', 'LC_ALL', 'LC_CTYPE', 'TERM', 'COLORTERM', 'CI', 'NO_COLOR', 'NODE_ENV',
-  'PYTHONDONTWRITEBYTECODE'];
+  'PYTHONDONTWRITEBYTECODE', 'VIRTUAL_ENV', 'CONDA_PREFIX', 'CONDA_DEFAULT_ENV'];
 const wrapperProbeTimeoutMs = 5_000;
 
 export type ProjectExecutionMode = 'isolated' | 'host';
@@ -168,9 +168,14 @@ async function findWrapper(candidates: readonly string[]): Promise<{ file: strin
 function toolRootsFor(executable: string, root: string, home = homedir()): string[] {
   const roots = process.platform === 'darwin' ? macToolRoots : linuxToolRoots;
   const relative = path.relative(home, executable).replace(/\\/gu, '/');
-  const installed = /^(\.nvm\/versions\/node\/[^/]+|\.pyenv\/versions\/[^/]+|\.bun\/bin|(?:miniconda3|anaconda3|miniforge3)\/bin)\//u.exec(relative)?.[1];
+  const installed = /^(\.nvm\/versions\/node\/[^/]+|\.pyenv\/versions\/[^/]+|\.bun\/bin|(?:miniconda3|anaconda3|miniforge3|mambaforge)(?:\/envs\/[^/]+)?\/bin)\//u.exec(relative)?.[1];
   const installationRoot = installed?.endsWith('/bin') && installed !== '.bun/bin' ? path.dirname(installed) : installed;
-  return [...roots, ...(installationRoot ? [path.join(home, installationRoot)] : [])]
+  // A named conda environment is self-contained, but its distribution root is
+  // still read for shared metadata, so both prefixes stay readable.
+  const distributionRoot = installationRoot && /^(?:miniconda3|anaconda3|miniforge3|mambaforge)\/envs\/[^/]+$/u.test(installationRoot)
+    ? path.join(home, installationRoot.replace(/\/envs\/[^/]+$/u, '')) : undefined;
+  return [...roots, ...(installationRoot ? [path.join(home, installationRoot)] : []),
+    ...(distributionRoot ? [distributionRoot] : [])]
     .filter(candidate => !isPathInside(root, candidate));
 }
 

@@ -13,6 +13,7 @@ import type {
 import { analyzeCommandCapability } from '../approvals/authorization/commandCapability';
 import { analyzeDraftRunEffects } from '../approvals/authorization/commandEffects';
 import { findCanonicalWorkspaceFolder } from '../approvals/authorization/pathScope';
+import { resolvePythonEnvironment } from '../approvals/authorization/pythonEnvironment';
 import { pendingBoundaryDecision } from './executionBackend';
 
 export interface DraftRunProposalInput {
@@ -48,12 +49,17 @@ export async function createDraftRunProposal(input: DraftRunProposalInput, mode?
   }
   const cwdUri = vscode.Uri.file(await realpath(requestedCwd.fsPath));
   const workspaceFolder = await findCanonicalWorkspaceFolder(cwdUri.fsPath);
+  // A Python command is bound to the interpreter the user selected in VS Code
+  // (or their explicit machine setting / the project .venv). The resolved path
+  // replaces the raw executable so the reviewed spec is exactly what launches.
+  const pythonEnvironment = await resolvePythonEnvironment(executable, cwdUri.fsPath, workspaceFolder?.realPath);
+  const launchExecutable = pythonEnvironment?.interpreter ?? executable;
   const configuredTimeoutMs = getConfiguredDraftRunTimeoutMs();
   const requestedTimeoutMs = Number.isFinite(input.timeoutMs)
     ? Math.max(1_000, Math.floor(input.timeoutMs as number))
     : configuredTimeoutMs;
   const spec: DraftRunSpec = {
-    executable,
+    executable: launchExecutable,
     args,
     reason,
     workspaceFolder: workspaceFolder?.folder.name,
@@ -64,6 +70,12 @@ export async function createDraftRunProposal(input: DraftRunProposalInput, mode?
     externalCwd: !workspaceFolder,
     timeoutMs: Math.min(requestedTimeoutMs, configuredTimeoutMs),
     env,
+    ...(pythonEnvironment ? { pythonEnvironment: {
+      interpreter: pythonEnvironment.interpreter,
+      kind: pythonEnvironment.kind,
+      source: pythonEnvironment.source,
+      ...(path.resolve(pythonEnvironment.interpreter) !== path.resolve(executable) ? { requestedExecutable: executable } : {})
+    } } : {}),
     ...normalizeDraftRunPlan(input)
   };
   spec.executionBoundary = pendingBoundaryDecision(spec);
@@ -88,6 +100,7 @@ export function hashDraftRunSpec(spec: DraftRunSpec): string {
     timeoutMs: spec.timeoutMs,
     workspaceFolder: spec.workspaceFolder ?? '',
     restricted: spec.restricted,
+    ...(spec.pythonEnvironment ? { pythonEnvironment: spec.pythonEnvironment } : {}),
     ...(spec.prerequisites ? { prerequisites: spec.prerequisites } : {}),
     ...(spec.replacesDraftRun ? { replacesDraftRun: spec.replacesDraftRun } : {})
   })).digest('hex');
@@ -171,6 +184,29 @@ function validateString(value: string, label: string, maxLength: number): string
     throw new Error(`DraftRun ${label} is too long.`);
   }
   return value;
+}
+
+/** Strict validation for the host-generated Python launch identity. Unknown or
+ * malformed metadata rejects the stored spec instead of being dropped, because
+ * the field is hash-bound together with the executable it replaced. */
+export function normalizePythonEnvironment(value: unknown): DraftRunSpec['pythonEnvironment'] {
+  if (value === undefined) return undefined;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid Python environment metadata.');
+  const record = value as Partial<NonNullable<DraftRunSpec['pythonEnvironment']>>;
+  const interpreter = record.interpreter;
+  if (typeof interpreter !== 'string' || !interpreter || interpreter.length > 16_384 || !path.isAbsolute(interpreter)) {
+    throw new Error('Invalid Python environment interpreter.');
+  }
+  if (!['venv', 'conda', 'installed'].includes(record.kind ?? '')) throw new Error('Invalid Python environment kind.');
+  if (!['user', 'vscode', 'project'].includes(record.source ?? '')) throw new Error('Invalid Python environment source.');
+  const requested = record.requestedExecutable;
+  if (requested !== undefined && (typeof requested !== 'string' || !requested || requested.length > 16_384)) {
+    throw new Error('Invalid Python environment requested executable.');
+  }
+  return { interpreter,
+    kind: record.kind as NonNullable<DraftRunSpec['pythonEnvironment']>['kind'],
+    source: record.source as NonNullable<DraftRunSpec['pythonEnvironment']>['source'],
+    ...(requested !== undefined ? { requestedExecutable: requested } : {}) };
 }
 
 /** Invalid plan metadata is rejected, never silently dropped from a hashed spec. */

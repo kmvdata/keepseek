@@ -6,7 +6,6 @@ export const conversationsStateFragment: WebviewFragment = {
     let sessionMenuOpen = false;
     let sessionMenuRenderKey = '';
     let sessionMultiSelectMode = false;
-    let sessionRangeDays = 1;
     let sessionWithRunOnly = false;
     let sessionFavoritesOnly = false;
     let sessionLastCompletedOrder = false;

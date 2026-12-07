@@ -12,7 +12,6 @@ export const conversationsSessionListFragment: WebviewFragment = {
     }
 
     function openSessionMenu() {
-      sessionRangeDays = 1;
       // The order switch is a view of the open panel only: every open starts from
       // the creation order, so reopening never surprises the user with a list
       // sorted by a rule they cannot see.
@@ -50,7 +49,7 @@ export const conversationsSessionListFragment: WebviewFragment = {
       // dropped then: syncSessionStatusBadges patches the marker in place instead
       // of rebuilding the row underneath the editor.
       return JSON.stringify([getLanguage(), state.activeSessionId,
-        sessionMultiSelectMode, sessionRangeDays, sessionWithRunOnly, sessionFavoritesOnly,
+        sessionMultiSelectMode, state.sessionRangeDays, sessionWithRunOnly, sessionFavoritesOnly,
         sessionLastCompletedOrder, Array.from(selectedSessionIds),
         editingSessionTitleId, sessions,
         editingSessionTitleId ? '' : getSessionStatusRenderKey(sessions)]);
@@ -328,6 +327,9 @@ export const conversationsSessionListFragment: WebviewFragment = {
       // this Webview's current list only: it writes no session header, so a
       // reload restores the creation order.
       sessions.sort(sessionLastCompletedOrder ? compareSessionsByLastCompleted : compareSessionsByCreation);
+      // The Host publishes the remembered range; normalizing here keeps one
+      // source of truth while still refusing a value this panel cannot offer.
+      var rangeDays = normalizeSessionRangeDays(state.sessionRangeDays);
       return sessions.filter(function(session) {
         // The two switches are switches, not gates: each one admits its own rows
         // and the list shows the union, so turning both on can never hide a row
@@ -344,19 +346,19 @@ export const conversationsSessionListFragment: WebviewFragment = {
             // so closing the switch restores its effect unchanged.
             return true;
           }
-        }        if (sessionRangeDays <= 0) {
+        }        if (rangeDays <= 0) {
           return true;
         }
         var updatedAt = getSessionTimestamp(session);
         if (!Number.isFinite(updatedAt)) {
           return true;
         }
-        return updatedAt >= Date.now() - sessionRangeDays * 24 * 60 * 60 * 1000;
+        return updatedAt >= Date.now() - rangeDays * 24 * 60 * 60 * 1000;
       });
     }
 
     function renderSessionRangeOptions(select) {
-      var options = [1, 2, 5].map(function(days) {
+      var options = historyRangeDayOptions.map(function(days) {
         return { value: String(days), label: t('sessionRangeRecentDays', { count: days }) };
       });
       options.push({ value: 'all', label: t('sessionRangeAll') });
@@ -366,19 +368,16 @@ export const conversationsSessionListFragment: WebviewFragment = {
         element.textContent = option.label;
         select.append(element);
       });
-      select.value = sessionRangeDays <= 0 ? 'all' : String(sessionRangeDays);
-    }
-
-    function normalizeSessionRetentionDays(value) {
-      var days = normalizeIntegerInRange(value, 1, 5, 1);
-      return days === 2 || days === 5 ? days : 1;
+      var rangeDays = normalizeSessionRangeDays(state.sessionRangeDays);
+      select.value = rangeDays <= 0 ? 'all' : String(rangeDays);
     }
 
     function normalizeSessionRangeDays(value) {
       if (value === 'all') {
         return 0;
       }
-      return normalizeSessionRetentionDays(value);
+      var days = Number(value);
+      return days === 0 || historyRangeDayOptions.indexOf(days) !== -1 ? days : defaultHistoryRangeDays;
     }
 
     function pruneSelectedSessionIds(sessions) {

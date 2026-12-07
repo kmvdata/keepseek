@@ -10,6 +10,18 @@ export interface ResolvedExecutable {
   launchPath: string;
   identity: string;
   trusted: boolean;
+  /** Verified conda installation owning a `python` interpreter, when applicable. */
+  conda?: CondaInstallation;
+}
+
+/** A verified conda distribution root or named environment. */
+export interface CondaInstallation {
+  /** The environment prefix that owns the interpreter. */
+  prefix: string;
+  kind: 'root' | 'env';
+  /** `base` for a distribution root, otherwise the `envs/<name>` name. */
+  name: string;
+  fingerprint: unknown[];
 }
 
 export function fileIdentity(info: Stats): string {
@@ -75,6 +87,78 @@ export function installedBunPath(resolved: string, home: string, system: boolean
   return system && path.basename(resolved) === 'bun' || rootOwned && resolved === '/usr/local/bin/bun'
     || /^\/(?:opt\/homebrew|usr\/local)\/Cellar\/bun\/[^/]+\/bin\/bun$/u.test(resolved)
     || resolved === path.join(home, '.bun', 'bin', 'bun');
+}
+
+const condaDistributionNames = ['miniconda3', 'anaconda3', 'miniforge3', 'mambaforge'];
+
+function identityPath(value: string): string {
+  const normalized = path.resolve(value).normalize('NFC');
+  return process.platform === 'win32' || process.platform === 'darwin' ? normalized.toLowerCase() : normalized;
+}
+
+function sameInstallPath(left: string, right: string): boolean {
+  return identityPath(left) === identityPath(right);
+}
+
+/** Directories that may contain a conda distribution root. Windows covers the
+ * documented all-users (ProgramData), per-user (LOCALAPPDATA) and profile
+ * layouts; a distribution installed directly under a drive root is also
+ * accepted. POSIX matches the existing `$HOME/<distribution>` rule. */
+function condaInstallLocations(env: NodeJS.ProcessEnv): string[] {
+  if (process.platform === 'win32') {
+    const programData = env.ProgramData ?? process.env.ProgramData ?? 'C:\\ProgramData';
+    const localAppData = env.LOCALAPPDATA ?? process.env.LOCALAPPDATA;
+    const profile = env.USERPROFILE ?? process.env.USERPROFILE;
+    return [programData, ...(localAppData ? [localAppData] : []), ...(profile ? [profile] : [])];
+  }
+  const home = env.HOME ?? env.USERPROFILE ?? process.env.HOME ?? process.env.USERPROFILE;
+  return home ? [home] : [];
+}
+
+async function readCondaHistory(file: string): Promise<{ identity: string; sha256: string } | undefined> {
+  const info = await lstat(file).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error;
+    return undefined;
+  });
+  if (!info?.isFile() || info.nlink !== 1 || info.size > 65_536) return undefined;
+  try {
+    return { identity: fileIdentity(info), sha256: await hashRegularFile(file, info) };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Accept a distribution root only in a documented location and only when its
+ * own `conda-meta/history` proves a real installation. */
+async function inspectCondaRoot(prefix: string, env: NodeJS.ProcessEnv): Promise<CondaInstallation | undefined> {
+  const name = path.basename(prefix).toLowerCase();
+  if (!condaDistributionNames.includes(name)) return undefined;
+  const documented = condaInstallLocations(env).some(location => sameInstallPath(path.join(location, name), prefix));
+  const volumeRoot = process.platform === 'win32' && path.parse(path.resolve(prefix)).root === path.dirname(path.resolve(prefix));
+  if (!documented && !volumeRoot) return undefined;
+  const history = await readCondaHistory(path.join(prefix, 'conda-meta', 'history'));
+  if (!history) return undefined;
+  return { prefix, kind: 'root', name: 'base', fingerprint: [history.identity, history.sha256] };
+}
+
+/** Recognize `python.exe` (or `python`) as the launcher of a real conda base or
+ * `envs/<name>` environment. A `miniconda3` directory without conda metadata
+ * never gains installed-interpreter authority. */
+export async function inspectCondaInterpreter(resolved: string,
+  env: NodeJS.ProcessEnv): Promise<CondaInstallation | undefined> {
+  const basename = path.basename(resolved).replace(/\.exe$/iu, '').toLowerCase();
+  if (!/^python(?:[23](?:\.\d{1,2})?)?$/u.test(basename)) return undefined;
+  const prefix = path.dirname(resolved);
+  const root = await inspectCondaRoot(prefix, env);
+  if (root) return root;
+  const parent = path.dirname(prefix);
+  if (path.basename(parent).toLowerCase() !== 'envs') return undefined;
+  const base = await inspectCondaRoot(path.dirname(parent), env);
+  if (!base) return undefined;
+  const history = await readCondaHistory(path.join(prefix, 'conda-meta', 'history'));
+  if (!history) return undefined;
+  return { prefix, kind: 'env', name: path.basename(prefix),
+    fingerprint: [...base.fingerprint, history.identity, history.sha256] };
 }
 
 /** A named PATH shim must not gain installed-interpreter authority just by

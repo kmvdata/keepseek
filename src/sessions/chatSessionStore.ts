@@ -3,6 +3,7 @@ import { normalizePendingHistoryTruncation } from './historyTruncation';
 import { normalizeUserTaskBudgets } from './userTaskBudget';
 import { normalizeUserTask } from './userTask';
 import { deriveSessionLastCompletedAt } from './sessionActivity';
+import { deriveSessionRunSummaryStatus } from './sessionRunSummary';
 import { reconcileExecutionTime } from './executionTimeStats';
 import { normalizeRequestBudget } from '../agent/requestBudget';
 import { normalizeRunDetailsDelegation } from '../agent/logging/subagentDetails';
@@ -1268,7 +1269,10 @@ function toSessionSummary(session: ChatSession, language: KeepseekLanguage): Cha
     customTitle: session.customTitle,
     // The one derivation shared with the workspace index: the list's optional
     // order must never be computed a second way.
-    lastCompletedAt: deriveSessionLastCompletedAt(session) || undefined
+    lastCompletedAt: deriveSessionLastCompletedAt(session) || undefined,
+    // The durable run conclusion travels with the row, so the index can still
+    // describe a conversation whose body is not resident.
+    runStatus: deriveSessionRunSummaryStatus(session)
   };
 }
 

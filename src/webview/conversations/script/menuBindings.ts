@@ -42,7 +42,11 @@ export const conversationsMenuBindingsFragment: WebviewFragment = {
         if (!target) return;
 
         if (target.dataset.sessionRange === 'true') {
-          sessionRangeDays = normalizeSessionRangeDays(target.value);
+          // Persisted per project: the Host stores the choice and every later
+          // open — including after a reload or a new window — restores it. The
+          // published field is the only copy, so the list and the Host agree.
+          state.sessionRangeDays = normalizeSessionRangeDays(target.value);
+          vscode.postMessage({ type: 'setSessionRangeDays', days: state.sessionRangeDays });
           selectedSessionIds.clear();
           renderSessionMenu();
           return;

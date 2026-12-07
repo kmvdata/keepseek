@@ -11,6 +11,7 @@ import {
 import { isRecord } from '../shared/errors';
 import { getHardRetentionCutoff } from './sessionRetention';
 import { deriveSessionLastCompletedAt } from './sessionActivity';
+import { deriveSessionRunSummaryStatus, normalizeSessionRunSummaryStatus } from './sessionRunSummary';
 import { deleteStorageUri, withStorageCoordinator, writeJsonAtomic } from '../shared/atomicStorage';
 import type { StartupPerformanceTrace } from '../shared/startupPerformance';
 import type { ApprovalMode, ChatSession, ChatSessionSummary, WorkspaceSummary } from '../shared/types';
@@ -1036,7 +1037,10 @@ function toSessionSummary(session: ChatSession): ChatSessionSummary {
     isFavorite: Boolean(session.isFavorite),
     customTitle: session.customTitle,
     // Same derivation as the session store: one formula, two summary builders.
-    lastCompletedAt: deriveSessionLastCompletedAt(session) || undefined
+    lastCompletedAt: deriveSessionLastCompletedAt(session) || undefined,
+    // Same derivation as the session store, so a row keeps its conclusion whichever
+    // builder wrote the index entry.
+    runStatus: deriveSessionRunSummaryStatus(session)
   };
 }
 
@@ -1051,7 +1055,10 @@ function toPublicSummary(entry: SessionIndexEntry): ChatSessionSummary {
     workspaceName: entry.workspaceName,
     isFavorite: entry.isFavorite,
     customTitle: entry.customTitle,
-    lastCompletedAt: entry.lastCompletedAt
+    lastCompletedAt: entry.lastCompletedAt,
+    // Passed through unvalidated here: `normalizeSessionIndexEntry` already dropped
+    // an unusable value when the index was read.
+    runStatus: entry.runStatus
   };
 }
 
@@ -1111,6 +1118,10 @@ function normalizeSessionIndexEntry(value: unknown, workspaceKey: string, worksp
     // approximate last-touched time the list used to show. The conversation's
     // next save rewrites the exact value, so no migration pass is needed.
     lastCompletedAt: isoString(value.lastCompletedAt, updatedAt),
+    // Optional and additive, so an entry written before this field existed simply
+    // has no conclusion: the row degrades to idle instead of failing the whole
+    // workspace index.
+    runStatus: normalizeSessionRunSummaryStatus(value.runStatus),
     messageCount: nonNegativeInteger(value.messageCount),
     workspaceKey,
     workspaceName: nonEmptyString(value.workspaceName) ?? workspaceName,

@@ -106,10 +106,7 @@ export type WebviewMessage =
   | { type: 'deleteModelSource'; sourceId: string }
   | { type: 'refreshSourceModels'; sourceId: string }
   | { type: 'testSourceConnection'; provider: ModelSourceProvider; apiKey: string; baseUrl: string }
-  | {
-      type: 'saveHistorySettings';
-      historyRetentionDays?: number;
-    }
+  | { type: 'setSessionRangeDays'; days: number }
   | { type: 'setLanguage'; language: KeepseekLanguage }
   | { type: 'addCurrentFile' }
   | { type: 'pickWorkspaceFiles' }

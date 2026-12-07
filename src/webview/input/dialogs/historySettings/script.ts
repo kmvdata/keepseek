@@ -4,8 +4,6 @@ export const historySettingsDeclarationFragment: WebviewFragment = {
   id: 'dialogs.history-settings.declaration',
   source: `
       var historySettingsOverlay = document.getElementById('historySettingsDialogOverlay');
-      var historyRetentionDaysInput = document.getElementById('historyRetentionDaysInput');
-      var historySettingsSaveStatus = document.getElementById('historySettingsSaveStatus');
       var historyCleanupScope = document.getElementById('historyCleanupScope');
       var historyCleanupMode = document.getElementById('historyCleanupMode');
       var historyCleanupDays = document.getElementById('historyCleanupDays');
@@ -21,7 +19,6 @@ export const historySettingsDeclarationFragment: WebviewFragment = {
 export const historySettingsButtonsFragment: WebviewFragment = {
   id: 'dialogs.history-settings.buttons',
   source: `
-      var historySettingsSaveBtn = document.getElementById('historySettingsSaveBtn');
       var historySettingsCancelBtn = document.getElementById('historySettingsCancelBtn');
 `.slice(1)
 };
@@ -29,8 +26,6 @@ export const historySettingsButtonsFragment: WebviewFragment = {
 export const historySettingsStateFragment: WebviewFragment = {
   id: 'dialogs.history-settings.state',
   source: `
-      var defaultHistoryRetentionDays = 7;
-      var maxHistoryRetentionDays = 60;
       var historyCleanupSequence = 0;
       var historyCleanupRequestId = '';
       var historyCleanupStateRequestId = '';
@@ -39,7 +34,6 @@ export const historySettingsStateFragment: WebviewFragment = {
       var historyCleanupCompletedOperationId = '';
       var historyCleanupSubmitting = false;
       var historySettingsReturnFocus = null;
-      var historySettingsSavePending = false;
       var historyCleanupAwaitingReady = false;
       var historyCleanupReadyRetried = false;
       var historyCleanupAwaitingProtection = false;
@@ -47,14 +41,6 @@ export const historySettingsStateFragment: WebviewFragment = {
       var historyCleanupProtectionReady = false;
       var historyCleanupRetryState = false;
       var historyCleanupRecordNotice = '';
-
-      function onHistorySettingsSaved(message) {
-        if (!historySettingsSavePending) return;
-        historySettingsSavePending = false;
-        if (historySettingsSaveBtn) historySettingsSaveBtn.disabled = false;
-        if (historySettingsSaveStatus) historySettingsSaveStatus.textContent = message.success
-          ? t('historySettingsSaved') : String(message.error || t('historySettingsSaveFailed'));
-      }
 
       function nextHistoryCleanupRequestId() {
         historyCleanupSequence += 1;
@@ -323,11 +309,6 @@ export const historySettingsOpenFragment: WebviewFragment = {
   source: `
       function showHistorySettingsDialog(settings) {
         if (!historySettingsOverlay) { return; }
-        var values = settings && typeof settings === 'object' ? settings : {};
-        if (historySettingsSaveStatus && !historySettingsSavePending) historySettingsSaveStatus.textContent = '';
-        if (historyRetentionDaysInput) {
-          historyRetentionDaysInput.value = String(normalizeIntegerInRange(values.historyRetentionDays, 1, maxHistoryRetentionDays, defaultHistoryRetentionDays));
-        }
         historySettingsReturnFocus = document.activeElement;
         if (historyCleanupOperation && historyCleanupOperation.status === 'cancelled') historyCleanupOperation = null;
         historySettingsOverlay.classList.remove('hidden');
@@ -335,22 +316,9 @@ export const historySettingsOpenFragment: WebviewFragment = {
         if (historyCleanupOperation) renderHistoryCleanupOperation(historyCleanupOperation);
         else resetHistoryCleanupForm();
         requestHistoryCleanupState();
-        if (historyRetentionDaysInput) {
-          historyRetentionDaysInput.focus();
-          if (historyRetentionDaysInput.select) historyRetentionDaysInput.select();
-        }
-      }
-
-`.slice(1)
-};
-
-export const dialogIntegerNormalizerFragment: WebviewFragment = {
-  id: 'dialogs.integer-normalizer',
-  source: `
-      function normalizeIntegerInRange(value, min, max, fallback) {
-        var number = Number(value);
-        if (!Number.isFinite(number)) return fallback;
-        return Math.min(max, Math.max(min, Math.floor(number)));
+        // The dialog opens on the cleanup section: focus its first control so
+        // Escape and Tab start from a real element instead of the document body.
+        if (historyCleanupScope) historyCleanupScope.focus();
       }
 
 `.slice(1)
@@ -371,23 +339,9 @@ export const historySettingsCloseFragment: WebviewFragment = {
 `.slice(1)
 };
 
-export const historySettingsSaveBindingFragment: WebviewFragment = {
-  id: 'dialogs.history-settings.save-binding',
+export const historySettingsCleanupBindingFragment: WebviewFragment = {
+  id: 'dialogs.history-settings.cleanup-binding',
   source: `
-      if (historySettingsSaveBtn) {
-        historySettingsSaveBtn.addEventListener('click', function() {
-          if (historySettingsSavePending) return;
-          var historyRetentionDays = normalizeIntegerInRange(
-            historyRetentionDaysInput ? historyRetentionDaysInput.value : defaultHistoryRetentionDays,
-            1, maxHistoryRetentionDays, defaultHistoryRetentionDays
-          );
-          if (historyRetentionDaysInput) historyRetentionDaysInput.value = String(historyRetentionDays);
-          historySettingsSavePending = true;
-          historySettingsSaveBtn.disabled = true;
-          if (historySettingsSaveStatus) historySettingsSaveStatus.textContent = t('historySettingsSaving');
-          vscode.postMessage({ type: 'saveHistorySettings', historyRetentionDays: historyRetentionDays });
-        });
-      }
       [historyCleanupScope, historyCleanupMode, historyCleanupDays].forEach(function(element) {
         if (element) element.addEventListener('change', function() { requestHistoryCleanupPreview(); });
       });
@@ -428,9 +382,6 @@ export const historySettingsOverlayBindingsFragment: WebviewFragment = {
         historySettingsOverlay.addEventListener('keydown', function(event) {
           if (event.key === 'Escape') {
             event.preventDefault(); hideHistorySettingsDialog();
-          } else if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
-            event.preventDefault();
-            if (historySettingsSaveBtn) historySettingsSaveBtn.click();
           } else if (event.key === 'Tab') {
             var focusable = Array.from(historySettingsOverlay.querySelectorAll('input, select, button')).filter(function(element) {
               return !element.disabled && !element.closest('.hidden');

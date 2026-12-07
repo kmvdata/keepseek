@@ -4242,6 +4242,7 @@ export class AgentLoop {
         cwd: draftRun.spec.cwdLabel,
         timeoutMs: draftRun.spec.timeoutMs,
         env: draftRun.spec.env,
+        ...(draftRun.spec.pythonEnvironment ? { pythonEnvironment: draftRun.spec.pythonEnvironment } : {}),
         reason: draftRun.spec.reason,
         effectAssessment: draftRun.effectAssessment
       },
