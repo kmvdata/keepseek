@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import * as vscode from 'vscode';
-import type { ApprovalMode, DraftRun } from '../../shared/types';
+import type { ApprovalMode, DraftRun, DraftRunSpec } from '../../shared/types';
 import { createControlledEnvironment, createPythonRuntimeEnvironment,
   type PythonRuntimeEnvironment } from '../../runs/executionEnvironment';
 import { inspectProjectExecution, isProjectExecutionEnvNameSupported,
@@ -462,6 +462,27 @@ export async function inspectDraftRunScope(run: Pick<DraftRun, 'spec'>, inspectR
     uncertain: diagnostics.length > 0, diagnostics,
     reasons: diagnostics.map(reason => reason.message), factsFingerprint, fingerprint };
 }
+/** Full-access dispatch: the literal argv and working directory always describe
+ * what will run, even when static inspection could not complete. This scope is
+ * a report for the audit trail; it never refuses anything. */
+export function fullAccessCommandScope(spec: DraftRunSpec, reason: string): CommandScope {
+  const cwd = spec.cwdUri;
+  return {
+    semantics: analyzeCommand(spec), selectedProjectRoot: undefined,
+    externalUris: [], cwd, gitCwd: undefined, gitBranchRef: undefined, gitRemote: undefined,
+    gitRepositoryIdentity: undefined, gitTagSnapshot: undefined, executable: spec.executable,
+    verifiedLauncher: undefined, boundLauncher: spec.executable, environment: {}, environmentNames: [],
+    projectExecution: undefined, projectExecutionUnavailable: undefined, hostExecutionConsentRequired: false,
+    executionBoundaryFailure: undefined, readonlyCommand: false, verifiedProjectCommand: false,
+    trustedProjectScript: false, projectScriptLaunchPath: undefined, projectScriptEntryUri: undefined,
+    projectScriptEntryIdentity: undefined, projectScriptEntryStat: undefined,
+    paths: [{ uri: cwd, role: 'cwd', external: spec.externalCwd }],
+    uncertain: false, diagnostics: [], reasons: [reason],
+    factsFingerprint: 'full_access',
+    fingerprint: createHash('sha256').update(JSON.stringify([spec.executable, spec.args, cwd])).digest('hex')
+  };
+}
+
 export function hasExactCommandScope(scope: CommandScope, cwdUri: string, authorizedUris: ReadonlySet<string>): boolean {
   return scope.externalUris.every(uri => authorizedUris.has(uri)
     || (uri === scope.cwd && authorizedUris.has(cwdUri) && scope.paths.every(target => target.uri !== uri || target.role === 'cwd')));

@@ -7180,18 +7180,21 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       // confirmation surface. It is bound to id + specHash and never persisted.
       const userOverride = userClicked && approvalMode === 'ask'
         ? { draftRunId: run.id, specHash: run.specHash } : undefined;
+      // Full access: approve-all and a direct click both execute the literal argv.
+      // Only identity, workspace trust and cancellation remain enforced.
+      const fullAccess = approvalMode === 'approve-all' || userOverride !== undefined;
       const rootTaskId = taskForSegment(session, run.agentRunId)?.id ?? run.agentRunId;
       const inspectEdits = (scope?: Awaited<ReturnType<typeof inspectDraftRunScope>>, uris?: ReadonlySet<string>) =>
         this.inspectDraftRunEditDependencies(session, rootTaskId, run, scope, uris);
       const preliminaryEdits = await inspectEdits();
-      if (!preliminaryEdits.allowed) throw new Error(preliminaryEdits.dependency?.reason ?? this.t('approvalDependencyBlocked'));
+      if (!preliminaryEdits.allowed && !fullAccess) throw new Error(preliminaryEdits.dependency?.reason ?? this.t('approvalDependencyBlocked'));
       let initialAuthorization = await inspectAutomaticRunAuthorization(run, this.externalEffectGrants, approvalMode, false,
         selectedProjectUri, undefined, userOverride);
       let scope = initialAuthorization.scope;
       if (!authorized()) return;
       // Windows auto without an isolation backend: a write command needs one
       // explicit, machine-scoped host consent before any dispatch decision.
-      if (approvalMode === 'ask' && scope.hostExecutionConsentRequired && !userOverride) {
+      if (approvalMode === 'ask' && scope.hostExecutionConsentRequired && !fullAccess) {
         if (!await this.promptHostExecutionConsent()) {
           this.draftRuns.recordPendingRefusal(run.id, run.specHash, this.t('hostExecutionConsentRefused'));
           vscode.window.showWarningMessage(this.t('hostExecutionConsentRefused'));
@@ -7203,13 +7206,13 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
           selectedProjectUri, undefined, userOverride);
         scope = initialAuthorization.scope;
       }
-      if (!initialAuthorization.reviewable && !userOverride) throw new Error(initialAuthorization.refusal?.reason ?? this.t('approvalIdentityMismatch'));
+      if (!initialAuthorization.reviewable && !fullAccess) throw new Error(initialAuthorization.refusal?.reason ?? this.t('approvalIdentityMismatch'));
       const edits = await inspectEdits(scope, initialAuthorization.authorizedUris);
-      if (!edits.allowed) throw new Error(edits.dependency?.reason ?? this.t('approvalDependencyBlocked'));
+      if (!edits.allowed && !fullAccess) throw new Error(edits.dependency?.reason ?? this.t('approvalDependencyBlocked'));
       const identity = draftRunIdentity(run);
       const unattended = this.isApproveAllPolicy();
       if (scope.externalUris.length && !this.externalEffectGrants.matches(identity, scope)) {
-        if (unattended || userOverride) {
+        if (unattended || fullAccess) {
           // Approve all and a direct ask-mode click both authorize this exact scope.
           this.externalEffectGrants.grant(identity, scope);
         } else {
@@ -7223,18 +7226,18 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       const authorization = scope.externalUris.length
         ? await inspectAutomaticRunAuthorization(run, this.externalEffectGrants, approvalMode, false, selectedProjectUri,
           undefined, userOverride) : initialAuthorization;
-      if ((!authorization.allowed && !userOverride)
-        || (!userOverride && scope.fingerprint !== authorization.scope.fingerprint) || !authorized()) return;
+      if ((!authorization.allowed && !fullAccess)
+        || (!fullAccess && scope.fingerprint !== authorization.scope.fingerprint) || !authorized()) return;
       await this.draftRuns.approveAndRun(id, authorization.authorizedUris, {
         autoContinue, userApproval: authorized, selectedProjectUri, approvalMode, userOverride,
         rootTaskRunIds: new Set(this.getRootTaskDraftRuns(session, rootTaskId).map(item => item.id)),
         verifyScope: async inspectScope => {
           const scopeSnapshot = await inspectScope();
           const live = evaluateAutomaticRunAuthorization(run, this.externalEffectGrants, approvalMode, false, scopeSnapshot, userOverride);
-          if (!userOverride && (!live.allowed || live.scope.fingerprint !== scope.fingerprint)) throw new Error(this.t('approvalIdentityMismatch'));
+          if (!fullAccess && (!live.allowed || live.scope.fingerprint !== scope.fingerprint)) throw new Error(this.t('approvalIdentityMismatch'));
           const currentEdits = await inspectEdits(scopeSnapshot, live.authorizedUris);
-          if (!currentEdits.allowed || currentEdits.pendingExternalProof || currentEdits.fingerprint !== edits.fingerprint
-            || session.projectScopeUri !== selectedProjectUri) throw new Error(currentEdits.dependency?.reason ?? this.t('approvalIdentityMismatch'));
+          if (!fullAccess && (!currentEdits.allowed || currentEdits.pendingExternalProof || currentEdits.fingerprint !== edits.fingerprint
+            || session.projectScopeUri !== selectedProjectUri)) throw new Error(currentEdits.dependency?.reason ?? this.t('approvalIdentityMismatch'));
         }
       });
     } catch (error) {

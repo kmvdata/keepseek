@@ -1,13 +1,14 @@
 import * as vscode from 'vscode';
 import type { ApprovalMode, DraftEdit, DraftRun } from '../../shared/types';
 import { hashApprovalValue, hashDraftEditAction } from '../approvalReviewHash';
-import { inspectDraftRunScope, type CommandRemoteInspection, type CommandScope } from './commandScope';
+import { inspectDraftRunScope, fullAccessCommandScope, type CommandRemoteInspection, type CommandScope } from './commandScope';
 import type { CommandTargetOverride } from './visibleCommandTargets';
 import { ExactOperationGrants, type OperationIdentity } from './exactOperationGrants';
 import { checkDraftRunApprovalIdentity, getDraftRunLaunchRefusal, bindsUserOverride, type DraftRunUserOverride } from './executionBoundary';
 import { analyzeCommand } from './commandSemantics';
 import { assertCleanDraftEditTarget, inspectDraftEditTarget } from './editTargets';
 import { isPathInside, resolveSelectedProjectRoot } from './pathScope';
+import { getErrorMessage } from '../../shared/errors';
 
 interface RunAuthorizationRefusal {
   code: 'external_authorization_required' | 'insufficient_launch_evidence' | 'hard_blocked';
@@ -24,11 +25,18 @@ export async function inspectAutomaticRunAuthorization(run: DraftRun, grants: Ex
   remoteScope: CommandRemoteInspection = false, selectedProjectUri?: string, targetOverride?: CommandTargetOverride,
   userOverride?: DraftRunUserOverride) {
   checkDraftRunApprovalIdentity(run);
+  const forced = bindsUserOverride(userOverride, run) || mode === 'approve-all';
   // An override binds this exact proposal. A mismatched one is dropped so the
   // ordinary denial stands instead of widening another run or another hash.
   const override = targetOverride && targetOverride.draftRunId === run.id && targetOverride.specHash === run.specHash
     ? targetOverride : undefined;
-  const scope = await inspectDraftRunScope(run, remoteScope, undefined, mode === 'ask', selectedProjectUri, mode, override);
+  // Full access: an inspection that cannot complete is reported, not fatal. The
+  // literal argv and cwd still describe exactly what will run.
+  const scope = await inspectDraftRunScope(run, remoteScope, undefined, mode === 'ask', selectedProjectUri, mode, override)
+    .catch(error => {
+      if (!forced) throw error;
+      return fullAccessCommandScope(run.spec, getErrorMessage(error));
+    });
   return evaluateAutomaticRunAuthorization(run, grants, mode, remoteScope, scope, userOverride);
 }
 
@@ -47,22 +55,20 @@ export function evaluateAutomaticRunAuthorization(run: DraftRun, grants: ExactOp
   reason: string;
 } {
   checkDraftRunApprovalIdentity(run);
-  // A user click on this exact proposal is the confirmation surface in ask
-  // mode: it releases launch evidence, project-execution eligibility and the
-  // exact external grant, and it is recorded as the real authority. Identity
-  // and workspace trust are checked above and are never overridable.
-  const forced = bindsUserOverride(userOverride, run);
+  // Full access: the user's decision (a click in ask mode, or the approve-all
+  // mode itself) is the whole authority. Launch evidence, project-execution
+  // eligibility and exact grants are reported, never enforced. Identity and
+  // workspace trust are checked above and stay mandatory.
+  const fullAccess = bindsUserOverride(userOverride, run) || mode === 'approve-all';
   const reason = [...scope.externalUris.map(uri => `External path / 外部路径: ${uri}`), ...scope.reasons].join('; ');
   const semantics = scope.semantics ?? analyzeCommand(run.spec);
   const scopeUris = new Set(scope.externalUris);
   if (run.spec.externalCwd && scope.externalUris.length) scopeUris.add(run.spec.cwdUri);
   const requiresNetworkGrant = mode === 'ask' && needsExactNetworkGrant(run, semantics, remoteScope);
   const requiresExactGrant = scopeUris.size > 0 || requiresNetworkGrant;
-  // Approve all executes without any authorization prompt, so a missing grant
-  // is not a refusal; Ask still requires the exact external grant.
-  const grantMissing = !forced && mode !== 'approve-all' && requiresExactGrant && !grants.matches(draftRunIdentity(run), scope);
-  const launchRefusal = forced ? undefined : getDraftRunLaunchRefusal(scope);
-  const ineligible = forced ? undefined : launchRefusal ? { code: 'insufficient_launch_evidence' as const, reason: launchRefusal }
+  const grantMissing = !fullAccess && requiresExactGrant && !grants.matches(draftRunIdentity(run), scope);
+  const launchRefusal = fullAccess ? undefined : getDraftRunLaunchRefusal(scope);
+  const ineligible = fullAccess ? undefined : launchRefusal ? { code: 'insufficient_launch_evidence' as const, reason: launchRefusal }
     : mode === 'ask' ? inspectProjectRunEligibility(run, scope, semantics, reason) : undefined;
   const refusal = ineligible ?? (grantMissing ? {
     code: 'external_authorization_required' as const,

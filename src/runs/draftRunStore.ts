@@ -1,4 +1,4 @@
-import { analyzeCommandCapability, normalizeCommandCapabilityDiagnostic } from '../approvals/authorization/commandCapability';
+import { analyzeCommandCapability, normalizeCommandCapabilityDiagnostic, proposalBlockingDiagnostic } from '../approvals/authorization/commandCapability';
 import { CommandCapabilityError } from '../approvals/authorization/executionBoundary';
 import { hashDraftRunSpec, normalizeDraftRunPlan, normalizePythonEnvironment } from './draftRunProposal';
 import { describeExecutionBoundaryFacts, pendingBoundaryDecision } from './executionBackend';
@@ -25,13 +25,14 @@ import type {
 } from '../shared/types';
 import type { ChatMessage } from '../shared/types';
 import { executionSegmentId } from '../sessions/userTask';
-import { hasExactCommandScope, type CommandScope } from '../approvals/authorization/commandScope';
+import { hasExactCommandScope, fullAccessCommandScope, type CommandScope } from '../approvals/authorization/commandScope';
 import type { CommandTargetOverride } from '../approvals/authorization/visibleCommandTargets';
 import { analyzeDraftRunEffects, inspectDraftRunScope, checkDraftRunApprovalBoundary, validateDraftRunBeforeApproval,
   bindsUserOverride, type DraftRunUserOverride } from '../approvals/authorization';
 import { acquireWriteLease } from '../sessions/queue/writeLeaseRegistry';
 import { DraftRunAuthorizationService } from './draftRunAuthorization';
 import { redactSensitiveReviewText } from '../approvals/sensitiveText';
+import { getErrorMessage } from '../shared/errors';
 import { normalizeApprovalDependency, normalizeDraftRunReplan, type ApprovalDependency, type DraftRunReplanResult } from '../approvals/approvalProcessing';
 import { normalizeGitPushAttempt, normalizeGitReleaseEvidence, type GitPushAttempt, type GitReleaseEvidence } from './gitReleaseEvidence';
 import type { VerifiedDraftRunLaunch } from './draftRunExecutor';
@@ -275,7 +276,7 @@ export class DraftRunStore {
       const replacement = draftRun.spec.replacesDraftRun;
       if (replacement) {
         if (draftRun.status === 'pending') {
-          const diagnostic = analyzeCommandCapability(draftRun.spec, undefined, input.approvalMode).diagnostics.find(item => item.blocking);
+          const diagnostic = proposalBlockingDiagnostic(analyzeCommandCapability(draftRun.spec, undefined, input.approvalMode), input.approvalMode);
           if (diagnostic) {
             draftRun.status = 'needs_replan'; draftRun.capabilityDiagnostic = diagnostic; draftRun.finishedAt = now;
           }
@@ -717,14 +718,19 @@ export class DraftRunStore {
     } = {}
   ): Promise<DraftRun | undefined> {
     const draftRun = this.draftRuns.get(id);
+    // Full access: a user click in ask mode, or approve-all itself, is the whole
+    // authority. Ordering gates (a pending prerequisite) stop being refusals.
+    const userDecided = Boolean(options.userOverride && draftRun
+      && bindsUserOverride(options.userOverride, draftRun)) || (options.approvalMode ?? 'ask') === 'approve-all';
     if (!draftRun || isHistoryInactive(draftRun) || draftRun.status !== 'pending' || !hasNeverDispatched(draftRun)
-      || draftRun.dependency || this.approving.has(id)) {
+      || (draftRun.dependency && !userDecided) || this.approving.has(id)) {
       return undefined;
     }
     this.approving.add(id);
     // The click authority is bound to this proposal only; a stale binding is
     // dropped here rather than widening anything.
     const forced = bindsUserOverride(options.userOverride, draftRun);
+    const fullAccess = forced || (options.approvalMode ?? 'ask') === 'approve-all';
     let executionStarted = false;
     let pausedForPersistence = false;
     let sessionUse: { release(): Promise<void> } | undefined;
@@ -757,7 +763,7 @@ export class DraftRunStore {
           throw new Error('DraftRun state changed during approval.');
         }
         checkDraftRunApprovalBoundary(draftRun, authorizedExternalReferenceUris, options.expectedSpecHash);
-        this.assertDependencies(draftRun, options.rootTaskRunIds);
+        if (!fullAccess) this.assertDependencies(draftRun, options.rootTaskRunIds);
       };
       try {
         if (draftRun.sessionId) sessionUse = await new SessionDeletionAuthority(this.globalStorageUri).acquireUse('associated-runs', draftRun.sessionId);
@@ -772,10 +778,18 @@ export class DraftRunStore {
         const targetOverride = options.targetOverride && options.targetOverride.draftRunId === draftRun.id
           && options.targetOverride.specHash === draftRun.specHash ? options.targetOverride : undefined;
         const verifyScope = async () => {
-          await this.assertDependencyFacts(draftRun, authorizedExternalReferenceUris, options.rootTaskRunIds, options.selectedProjectUri);
+          if (!fullAccess) {
+            await this.assertDependencyFacts(draftRun, authorizedExternalReferenceUris, options.rootTaskRunIds, options.selectedProjectUri);
+          }
           let inspection: Promise<CommandScope> | undefined;
+          // Full access: an inspection that cannot complete is recorded as the
+          // literal argv + cwd, never turned into a refusal.
           const inspectScope = () => inspection ??= inspectDraftRunScope(draftRun, false, undefined, false,
-            options.selectedProjectUri, approvalMode, targetOverride);
+            options.selectedProjectUri, approvalMode, targetOverride)
+            .catch(error => {
+              if (!fullAccess) throw error;
+              return fullAccessCommandScope(draftRun.spec, getErrorMessage(error));
+            });
           if (restricted && original) {
             await validateDraftRunBeforeApproval(draftRun, authorizedExternalReferenceUris, undefined, approvalMode,
               forced ? options.userOverride : undefined);
@@ -785,11 +799,10 @@ export class DraftRunStore {
           const verifiedRemoteLaunch = await options.verifyScope?.(inspectScope);
           const current = await inspectScope();
           await validateDraftRunBeforeApproval(draftRun, authorizedExternalReferenceUris, current, approvalMode,
-            forced ? options.userOverride : undefined);
-          // A user click covers the scope it was given: only identity changes
-          // (a different command or a different exact external grant set) stop
-          // it, and the recorded authorization still names the real scope.
-          if (!forced && ((fingerprint !== undefined && fingerprint !== current.fingerprint)
+            fullAccess ? (options.userOverride ?? { draftRunId: draftRun.id, specHash: draftRun.specHash }) : undefined);
+          // Full access: the decision covers the scope it was given. Identity is
+          // still enforced above by checkDraftRunApprovalBoundary.
+          if (!fullAccess && ((fingerprint !== undefined && fingerprint !== current.fingerprint)
             || !hasExactCommandScope(current, draftRun.spec.cwdUri, authorizedExternalReferenceUris))) {
             throw new Error('Exact external operation scope is missing or changed. / 缺少精确范围授权或范围已变化。');
           }

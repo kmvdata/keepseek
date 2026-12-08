@@ -113,3 +113,16 @@ export function analyzeCommandCapability(spec: DraftRunSpec, semantics = analyze
     supported: !diagnostics.some(item => item.blocking), diagnostics, equivalents,
     supportedForms: forms[semantics.program + '/' + subcommand?.value] ?? forms[semantics.program] ?? [] };
 }
+
+/** The static analysis below stays a *report*, never a gate.
+ *
+ * Full-access policy: a model-proposed command is executed as the literal argv
+ * it declares. Grammar coverage, unknown options and even malformed argv are
+ * reported to the author, but they never stop a proposal from becoming a card or
+ * a card from dispatching. Callers get no blocking diagnostic, so no call site
+ * can turn a report into an interception. Execution itself reports the real
+ * failure (missing value, unknown flag) through the process result. */
+export function proposalBlockingDiagnostic(_analysis: CommandCapabilityAnalysis,
+  _mode?: ApprovalMode): CommandCapabilityDiagnostic | undefined {
+  return undefined;
+}

@@ -63,17 +63,16 @@ export async function validateDraftRunBeforeApproval(
   mode?: ApprovalMode,
   userOverride?: DraftRunUserOverride
 ): Promise<void> {
-  // Ask mode treats the user's click on one exact proposal as the confirmation
-  // surface: launch evidence, execution-profile availability and static
-  // capability findings are advisory there. Identity, trust and the L2 hard
-  // boundary are not overridable and stay below.
-  const forced = bindsUserOverride(userOverride, draftRun);
+  // Full access: a click in ask mode, or the approve-all mode itself, is the
+  // whole authority. Launch evidence, execution-profile availability and static
+  // capability reports are advisory. Identity, trust and cancellation stay hard.
+  const fullAccess = bindsUserOverride(userOverride, draftRun) || mode === 'approve-all';
   // Approve all is a straight-through mode: it neither verifies the launch
   // profile nor waits for an external-directory authorization.
   if (mode !== 'approve-all') checkDraftRunApprovalBoundary(draftRun, authorizedExternalReferenceUris);
   // Windows auto without an isolation backend: a write command never falls
   // through to host execution; the provider asks for one explicit consent.
-  if (scope?.hostExecutionConsentRequired && mode !== 'approve-all' && !forced) {
+  if (scope?.hostExecutionConsentRequired && !fullAccess) {
     throw new HostExecutionConsentRequiredError(scope.projectExecutionUnavailable);
   }
   if (!scope) {
@@ -83,20 +82,21 @@ export async function validateDraftRunBeforeApproval(
       throw new Error('DraftRun working directory is no longer an executable local directory.');
     }
     const canonicalCwd = await realpath(cwdUri.fsPath);
-    if (!await findCanonicalWorkspaceFolder(canonicalCwd) && !authorizedExternalReferenceUris.has(vscode.Uri.file(canonicalCwd).toString())
+    if (!fullAccess && !await findCanonicalWorkspaceFolder(canonicalCwd)
+      && !authorizedExternalReferenceUris.has(vscode.Uri.file(canonicalCwd).toString())
       && !authorizedExternalReferenceUris.has(cwdUri.toString())) {
       throw new Error(`Authorize the exact external working directory before running this DraftRun: ${cwdUri.toString()}`);
     }
-  } else if (mode !== 'approve-all' && !forced) {
+  } else if (!fullAccess) {
     const launchFailure = getDraftRunLaunchRefusal(scope);
     if (launchFailure) throw new Error(launchFailure);
   }
-  if (mode === 'ask' && !draftRun.spec.restricted && !scope?.semantics?.gitRemote && !scope?.projectExecution && !forced) {
+  if (mode === 'ask' && !draftRun.spec.restricted && !scope?.semantics?.gitRemote && !scope?.projectExecution && !fullAccess) {
     throw new Error(scope?.projectExecutionUnavailable
       ?? 'The project execution boundary is missing. / 缺少工程执行边界。');
   }
   if (mode !== 'approve-all') checkDraftRunApprovalBoundary(draftRun, authorizedExternalReferenceUris);
-  const diagnosis = forced ? undefined
+  const diagnosis = fullAccess ? undefined
     : analyzeCommandCapability(draftRun.spec, scope?.semantics, mode).diagnostics.find(item => item.blocking);
   if (diagnosis) throw new CommandCapabilityError(diagnosis);
 }

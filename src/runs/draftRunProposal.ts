@@ -10,7 +10,7 @@ import type {
   DraftRunSpec,
   DraftRunPrerequisite
 } from '../shared/types';
-import { analyzeCommandCapability } from '../approvals/authorization/commandCapability';
+import { analyzeCommandCapability, proposalBlockingDiagnostic } from '../approvals/authorization/commandCapability';
 import { analyzeDraftRunEffects } from '../approvals/authorization/commandEffects';
 import { findCanonicalWorkspaceFolder } from '../approvals/authorization/pathScope';
 import { resolvePythonEnvironment } from '../approvals/authorization/pythonEnvironment';
@@ -84,7 +84,7 @@ export async function createDraftRunProposal(input: DraftRunProposalInput, mode?
     spec,
     specHash: hashDraftRunSpec(spec),
     effectAssessment: analyzeDraftRunEffects(spec),
-    capabilityDiagnostic: analyzeCommandCapability(spec, undefined, mode).diagnostics.find(item => item.blocking)
+    capabilityDiagnostic: proposalBlockingDiagnostic(analyzeCommandCapability(spec, undefined, mode), mode)
   };
 }
 

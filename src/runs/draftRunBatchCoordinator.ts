@@ -1,4 +1,4 @@
-import { hasExactCommandScope, inspectDraftRunScope, type CommandScope } from '../approvals/authorization/commandScope';
+import { hasExactCommandScope, inspectDraftRunScope, fullAccessCommandScope, type CommandScope } from '../approvals/authorization/commandScope';
 import { randomUUID } from 'node:crypto';
 import type { ApprovalMode, DraftRun, DraftRunBatchSnapshot, DraftRunBatchState } from '../shared/types';
 import type { DraftRunStore } from './draftRunStore';
@@ -151,10 +151,15 @@ export class DraftRunBatchCoordinator {
         const run = this.store.validateApprovalBoundary(entry.draftRunId, input.authorizedUris, entry.specHash);
         // An earlier command may create this one's working directory, so the
         // batch preflight tolerates a missing cwd and rechecks it when its turn runs.
-        const scope = await inspectDraftRunScope(run, false, undefined, false, input.selectedProjectUri, true);
+        // Full access: an inspection that cannot complete is not a batch refusal.
+        const fullAccess = input.approvalMode === 'approve-all' || input.userOverride === true;
+        const scope = await inspectDraftRunScope(run, false, undefined, false, input.selectedProjectUri, true)
+          .catch(error => {
+            if (!fullAccess) throw error;
+            return fullAccessCommandScope(run.spec, error instanceof Error ? error.message : String(error));
+          });
         assertValid();
-        if (input.approvalMode !== 'approve-all' && !input.userOverride
-          && !hasExactCommandScope(scope, run.spec.cwdUri, input.authorizedUris)) {
+        if (!fullAccess && !hasExactCommandScope(scope, run.spec.cwdUri, input.authorizedUris)) {
           throw new Error('A command needs individual external scope authorization. / 命令需要逐项授权外部范围。');
         }
       }
