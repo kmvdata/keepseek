@@ -23,6 +23,18 @@ export class InvalidGitCommitError extends Error {
   }
 }
 
+/** One manual click binds one exact proposal. It can never authorize a different
+ * command, and it is never persisted: the user's click is the whole authority. */
+export interface DraftRunUserOverride {
+  draftRunId: string;
+  specHash: string;
+}
+
+/** Identity is not a permission: a click on a changed command authorizes nothing. */
+export function bindsUserOverride(override: DraftRunUserOverride | undefined, draftRun: Pick<DraftRun, 'id' | 'specHash'>): boolean {
+  return override !== undefined && override.draftRunId === draftRun.id && override.specHash === draftRun.specHash;
+}
+
 export function assertValidGitCommitArguments(spec: DraftRunSpec): void {
   const diagnosis = inspectGitCommandReplan(spec);
   if (diagnosis && diagnosis.code !== 'git_status_pager_override') throw new InvalidGitCommitError(diagnosis);
@@ -48,14 +60,20 @@ export async function validateDraftRunBeforeApproval(
   draftRun: DraftRun,
   authorizedExternalReferenceUris: ReadonlySet<string>,
   scope?: CommandScope,
-  mode?: ApprovalMode
+  mode?: ApprovalMode,
+  userOverride?: DraftRunUserOverride
 ): Promise<void> {
+  // Ask mode treats the user's click on one exact proposal as the confirmation
+  // surface: launch evidence, execution-profile availability and static
+  // capability findings are advisory there. Identity, trust and the L2 hard
+  // boundary are not overridable and stay below.
+  const forced = bindsUserOverride(userOverride, draftRun);
   // Approve all is a straight-through mode: it neither verifies the launch
   // profile nor waits for an external-directory authorization.
   if (mode !== 'approve-all') checkDraftRunApprovalBoundary(draftRun, authorizedExternalReferenceUris);
   // Windows auto without an isolation backend: a write command never falls
   // through to host execution; the provider asks for one explicit consent.
-  if (scope?.hostExecutionConsentRequired && mode !== 'approve-all') {
+  if (scope?.hostExecutionConsentRequired && mode !== 'approve-all' && !forced) {
     throw new HostExecutionConsentRequiredError(scope.projectExecutionUnavailable);
   }
   if (!scope) {
@@ -69,16 +87,17 @@ export async function validateDraftRunBeforeApproval(
       && !authorizedExternalReferenceUris.has(cwdUri.toString())) {
       throw new Error(`Authorize the exact external working directory before running this DraftRun: ${cwdUri.toString()}`);
     }
-  } else if (mode !== 'approve-all') {
+  } else if (mode !== 'approve-all' && !forced) {
     const launchFailure = getDraftRunLaunchRefusal(scope);
     if (launchFailure) throw new Error(launchFailure);
   }
-  if (mode === 'ask' && !draftRun.spec.restricted && !scope?.semantics?.gitRemote && !scope?.projectExecution) {
+  if (mode === 'ask' && !draftRun.spec.restricted && !scope?.semantics?.gitRemote && !scope?.projectExecution && !forced) {
     throw new Error(scope?.projectExecutionUnavailable
       ?? 'The project execution boundary is missing. / 缺少工程执行边界。');
   }
   if (mode !== 'approve-all') checkDraftRunApprovalBoundary(draftRun, authorizedExternalReferenceUris);
-  const diagnosis = analyzeCommandCapability(draftRun.spec, scope?.semantics, mode).diagnostics.find(item => item.blocking);
+  const diagnosis = forced ? undefined
+    : analyzeCommandCapability(draftRun.spec, scope?.semantics, mode).diagnostics.find(item => item.blocking);
   if (diagnosis) throw new CommandCapabilityError(diagnosis);
 }
 

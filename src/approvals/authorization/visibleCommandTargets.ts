@@ -12,7 +12,7 @@ const commandWords = /"[^"]*"|'[^']*'|[^\s;|&(),<>[\]{}"']+/gu;
 /** Destinations that store nothing. A descriptor duplication (`2>&1`) matches
  * neither alternative, so it never becomes a write target. */
 const nullRedirectTarget = /^(?:nul|\/dev\/null|\$null)$/iu;
-const redirectTarget = /(?:\d+|&)?>>?(?!&)\s*("[^"]*"|'[^']*'|[^\s;|&()<>\[\]{}"']+)/gu;
+const redirectTarget = /(?:\d+|&)?>>?(?!&)\s*("[^"]*"|'[^']*'|[^\s;|&()<>[\]{}"']+)/gu;
 
 /** Only the redirection's own destination carries a write effect. */
 function redirectWriteTargets(code: string): Set<string> {

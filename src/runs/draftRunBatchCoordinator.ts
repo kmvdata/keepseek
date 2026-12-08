@@ -129,6 +129,8 @@ export class DraftRunBatchCoordinator {
     selectedProjectUri?: string;
     /** Approve all executes without a reviewer, a prompt or a grant request. */
     approvalMode?: ApprovalMode;
+    /** Ask-mode batch click: the same user authority as one card's own button. */
+    userOverride?: boolean;
     verifyEditDependencies?: (run: DraftRun, scope: CommandScope) => Promise<void>;
     assertContext: () => void;
     onCurrent: (run: DraftRun | undefined) => void;
@@ -151,7 +153,8 @@ export class DraftRunBatchCoordinator {
         // batch preflight tolerates a missing cwd and rechecks it when its turn runs.
         const scope = await inspectDraftRunScope(run, false, undefined, false, input.selectedProjectUri, true);
         assertValid();
-        if (input.approvalMode !== 'approve-all' && !hasExactCommandScope(scope, run.spec.cwdUri, input.authorizedUris)) {
+        if (input.approvalMode !== 'approve-all' && !input.userOverride
+          && !hasExactCommandScope(scope, run.spec.cwdUri, input.authorizedUris)) {
           throw new Error('A command needs individual external scope authorization. / 命令需要逐项授权外部范围。');
         }
       }
@@ -200,11 +203,12 @@ export class DraftRunBatchCoordinator {
             signal: op.controller.signal, expectedSpecHash: entry.specHash,
             rootTaskRunIds: input.rootTaskRunIds,
             selectedProjectUri: input.selectedProjectUri, approvalMode: input.approvalMode,
+            userOverride: input.userOverride ? { draftRunId: entry.draftRunId, specHash: entry.specHash } : undefined,
             verifyScope: async inspectScope => {
               if (!input.verifyEditDependencies) return;
               const scope = await inspectScope();
               assertValid();
-              if (!hasExactCommandScope(scope, run.spec.cwdUri, input.authorizedUris)) {
+              if (!input.userOverride && !hasExactCommandScope(scope, run.spec.cwdUri, input.authorizedUris)) {
                 throw new Error('A command needs individual external scope authorization. / 命令需要逐项授权外部范围。');
               }
               await input.verifyEditDependencies(run, scope);

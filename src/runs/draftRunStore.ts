@@ -27,7 +27,8 @@ import type { ChatMessage } from '../shared/types';
 import { executionSegmentId } from '../sessions/userTask';
 import { hasExactCommandScope, type CommandScope } from '../approvals/authorization/commandScope';
 import type { CommandTargetOverride } from '../approvals/authorization/visibleCommandTargets';
-import { analyzeDraftRunEffects, inspectDraftRunScope, checkDraftRunApprovalBoundary, validateDraftRunBeforeApproval } from '../approvals/authorization';
+import { analyzeDraftRunEffects, inspectDraftRunScope, checkDraftRunApprovalBoundary, validateDraftRunBeforeApproval,
+  bindsUserOverride, type DraftRunUserOverride } from '../approvals/authorization';
 import { acquireWriteLease } from '../sessions/queue/writeLeaseRegistry';
 import { DraftRunAuthorizationService } from './draftRunAuthorization';
 import { redactSensitiveReviewText } from '../approvals/sensitiveText';
@@ -710,6 +711,9 @@ export class DraftRunStore {
       /** One manual-click override of an overridable static denial. A batch and an
        * unattended pass never set it, and a mismatched binding is dropped. */
       targetOverride?: CommandTargetOverride;
+      /** Ask-mode user click on this exact proposal. It releases every preflight
+       * gate except identity, workspace trust and the L2 hard boundary. */
+      userOverride?: DraftRunUserOverride;
     } = {}
   ): Promise<DraftRun | undefined> {
     const draftRun = this.draftRuns.get(id);
@@ -718,6 +722,9 @@ export class DraftRunStore {
       return undefined;
     }
     this.approving.add(id);
+    // The click authority is bound to this proposal only; a stale binding is
+    // dropped here rather than widening anything.
+    const forced = bindsUserOverride(options.userOverride, draftRun);
     let executionStarted = false;
     let pausedForPersistence = false;
     let sessionUse: { release(): Promise<void> } | undefined;
@@ -770,15 +777,20 @@ export class DraftRunStore {
           const inspectScope = () => inspection ??= inspectDraftRunScope(draftRun, false, undefined, false,
             options.selectedProjectUri, approvalMode, targetOverride);
           if (restricted && original) {
-            await validateDraftRunBeforeApproval(draftRun, authorizedExternalReferenceUris);
+            await validateDraftRunBeforeApproval(draftRun, authorizedExternalReferenceUris, undefined, approvalMode,
+              forced ? options.userOverride : undefined);
             await options.verifyScope?.(inspectScope);
             return { restrictedLaunch: await verifyRestrictedPythonSyntax(draftRun, original) };
           }
           const verifiedRemoteLaunch = await options.verifyScope?.(inspectScope);
           const current = await inspectScope();
-          await validateDraftRunBeforeApproval(draftRun, authorizedExternalReferenceUris, current, approvalMode);
-          if ((fingerprint !== undefined && fingerprint !== current.fingerprint)
-            || !hasExactCommandScope(current, draftRun.spec.cwdUri, authorizedExternalReferenceUris)) {
+          await validateDraftRunBeforeApproval(draftRun, authorizedExternalReferenceUris, current, approvalMode,
+            forced ? options.userOverride : undefined);
+          // A user click covers the scope it was given: only identity changes
+          // (a different command or a different exact external grant set) stop
+          // it, and the recorded authorization still names the real scope.
+          if (!forced && ((fingerprint !== undefined && fingerprint !== current.fingerprint)
+            || !hasExactCommandScope(current, draftRun.spec.cwdUri, authorizedExternalReferenceUris))) {
             throw new Error('Exact external operation scope is missing or changed. / 缺少精确范围授权或范围已变化。');
           }
           fingerprint ??= current.fingerprint;
