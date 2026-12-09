@@ -24,6 +24,7 @@ import { canonicalPath, isPathInside, joinUnresolvedPath } from './pathScope';
 import { authorizationReason, type AuthorizationReason } from './reasons';
 import { assertCommandTarget, commandTargetOverrideAllows, inspectVisibleCommandTargets,
   type CommandTargetOverride } from './visibleCommandTargets';
+import { argvPartsOf, buildLaunchPlan } from '../../shared/shellResolve';
 
 export interface CommandScope {
   semantics?: CommandSemantics;
@@ -72,8 +73,13 @@ export type CommandRemoteInspection = boolean | 'metadata';
 export async function inspectDraftRunScope(run: Pick<DraftRun, 'spec'>, inspectRemote: CommandRemoteInspection = false,
   tagSnapshot?: { ref: string; signal: AbortSignal }, allowUnresolvedLauncher = false, selectedProjectUri?: string,
   inspection: boolean | ApprovalMode = false, targetOverride?: CommandTargetOverride): Promise<CommandScope> {
+  if (run.spec.launch?.kind === 'shell') {
+    return inspectShellDraftRunScope(run, inspection === true, selectedProjectUri, inspection);
+  }
   const allowMissingCwd = inspection === true;
   const delegate = inspection === 'ask';
+  const argv = argvPartsOf(run.spec);
+  if (!argv) throw new Error('The command has no executable content. / 该命令没有可执行内容。');
   const parsed = analyzeCommand(run.spec);
   const usesProjectExecution = delegate && !parsed.gitRemote && !run.spec.restricted;
   const backendPlan = usesProjectExecution ? resolveExecutionBackendPlan() : undefined;
@@ -166,12 +172,12 @@ export async function inspectDraftRunScope(run: Pick<DraftRun, 'spec'>, inspectR
       ...(['script', 'write_path', 'executable', 'package_manifest', 'lifecycle_script'].includes(role) ? [info.mtimeMs, info.ctimeMs, info.size] : [])]);
     if (outside) external.add(uri);
   };
-  if (findSensitiveEvidence(JSON.stringify([run.spec.executable, run.spec.args, run.spec.env]))
+  if (findSensitiveEvidence(JSON.stringify([argv.executable, argv.args, run.spec.env]))
     || parsed.arguments.some(argument => argument.role === 'inline_code'
       && /(?:^|[\s;&|])(?:sudo|doas|pkexec)(?:\s|$)|(?:^|[/~])\.(?:ssh|aws|gnupg|kube|codex)(?:[/\s]|$)|\/etc\/(?:shadow|sudoers)\b/iu.test(argument.value))
     || parsed.effects.some(effect => ['credential_access', 'privilege_escalation'].includes(effect))
     || (parsed.program === 'git' && parsed.arguments.some(argument => argument.role === 'subcommand' && argument.value === 'config')
-      && run.spec.args.some(argument => ['--system', '--global'].includes(argument)))
+      && argv.args.some(argument => ['--system', '--global'].includes(argument)))
     || run.spec.env.some(({ name }) => /^(?:LD_|DYLD_|NODE_OPTIONS$|BASH_ENV$|ENV$)|(?:^|_)(?:TOKEN|SECRET|PASSWORD|KEY|CREDENTIALS?)(?:_|$)/iu.test(name)
       || delegate && /^(?:GIT_|BASH_FUNC_|(?:PATH|PATHEXT|HOME|USERPROFILE|TMP|TEMP|TMPDIR|SYSTEMROOT|COMSPEC|WINDIR|NODE_PATH|PYTHONHOME|PYTHONPATH|RUBYOPT|PERL5OPT)$)/iu.test(name))) {
     throw new Error('Credential access, privilege escalation or unsafe execution environment. Nothing executed. / 操作涉及凭据、提权或高风险执行环境，尚未执行。');
@@ -215,7 +221,7 @@ export async function inspectDraftRunScope(run: Pick<DraftRun, 'spec'>, inspectR
     }
   }
   const env = createControlledEnvironment(run.spec.env);
-  const executable = await resolveExecutable(run.spec.executable, cwd, env);
+  const executable = await resolveExecutable(argv.executable, cwd, env);
   const requestedLauncher = executable?.launchPath;
   if (executable && vscode.workspace.textDocuments?.some(document => document.isDirty && document.uri.scheme === 'file'
     && [executable.path, executable.launchPath].includes(path.resolve(document.uri.fsPath)))) {
@@ -289,7 +295,7 @@ export async function inspectDraftRunScope(run: Pick<DraftRun, 'spec'>, inspectR
   if (custom && executable) await check(executable.launchPath, 'script');
   if (parsed.projectExecutable && executable && selectedProjectRoot && launchDirectory && !custom
     && [executable.path, launchDirectory].every(target => isPathInside(selectedProjectRoot, target))) {
-    diagnostics.push(authorizationReason('interpreter_identity', run.spec.executable,
+    diagnostics.push(authorizationReason('interpreter_identity', argv.executable,
       'The project executable has no verified native or script launcher.',
       '工程可执行文件没有已核实的原生启动器或脚本解释器。'));
   }
@@ -297,22 +303,22 @@ export async function inspectDraftRunScope(run: Pick<DraftRun, 'spec'>, inspectR
     try { return Boolean(new URL(target).password); } catch { return false; }
   })) throw new Error('A command network target contains credentials. Nothing executed. / 命令网络目标含有凭据，尚未执行。');
   const interpreterVerified = Boolean(installed || venv || packageLaunch || custom);
-  if (!installed && !venv && !packageLaunch && !custom) diagnostics.push(authorizationReason('executable_identity', run.spec.executable,
+  if (!installed && !venv && !packageLaunch && !custom) diagnostics.push(authorizationReason('executable_identity', argv.executable,
     'The resolved executable is not a verified system command; its basename is not authority.',
     '解析后的可执行文件不是已核实的系统命令；文件名不能作为授权依据。'));
   // Explicit executable paths are also filesystem targets (PATH-selected system
   // binaries are runtime dependencies, not workspace operand grants).
-  if (/[/\\]/u.test(run.spec.executable)) {
+  if (/[/\\]/u.test(argv.executable)) {
     if (!executable?.trusted && !venv && !packageLaunch && !custom) {
-      const selected = await resolveExecutable(path.basename(run.spec.executable), cwd, env);
-      if (!executable || selected?.launchPath !== executable.launchPath) await check(joinUnresolvedPath(cwd, run.spec.executable), 'executable');
+      const selected = await resolveExecutable(path.basename(argv.executable), cwd, env);
+      if (!executable || selected?.launchPath !== executable.launchPath) await check(joinUnresolvedPath(cwd, argv.executable), 'executable');
     }
   } else if (executable && !executable.trusted && roots.some(root => isPathInside(root, executable.launchPath))
     && !roots.some(root => isPathInside(root, executable.path))) {
     await check(executable.launchPath, 'executable');
   }
   if ((parsed.projectScript || isNodeProgram(parsed.program) || isPythonProgram(parsed.program))
-    && !interpreterVerified) diagnostics.push(authorizationReason('interpreter_identity', run.spec.executable,
+    && !interpreterVerified) diagnostics.push(authorizationReason('interpreter_identity', argv.executable,
     'The interpreter is not an installed runtime or verified project virtual environment.',
     '启动器并非已安装的运行时或已核实的项目虚拟环境。'));
   if (parsed.projectScript && !scriptEntry) diagnostics.push(authorizationReason('script_entry_unverified', '',
@@ -445,7 +451,7 @@ export async function inspectDraftRunScope(run: Pick<DraftRun, 'spec'>, inspectR
     pythonRuntime: pythonRuntime ? [pythonRuntime.kind, pythonRuntime.root, pythonRuntime.name] : undefined,
     conda: executable?.conda?.fingerprint, packageRuntime: packageLaunch?.runtime, custom,
     paths, pathIdentities, gitFingerprint, gitCwd, externalUris, diagnostics, trustedProjectScript,
-    argv: projectLaunch ? run.spec.args : undefined, networkTargets: parsed.networkTargets,
+    argv: projectLaunch ? argv.args : undefined, networkTargets: parsed.networkTargets,
     executionBoundary: backendPlan && { kind: backendPlan.kind, source: backendPlan.boundarySource, readonlyCommand }
   })).digest('hex');
   const fingerprint = projectExecution || projectExecutionUnavailable
@@ -462,16 +468,97 @@ export async function inspectDraftRunScope(run: Pick<DraftRun, 'spec'>, inspectR
     uncertain: diagnostics.length > 0, diagnostics,
     reasons: diagnostics.map(reason => reason.message), factsFingerprint, fingerprint };
 }
+/** A shell command is opaque: there is no argv to scope, so the inspection binds
+ * the reviewed shell binary, the command string, the working directory and the
+ * environment, and reports the project execution profile that would wrap it.
+ * Static operand scope is intentionally absent, never guessed. */
+async function inspectShellDraftRunScope(run: Pick<DraftRun, 'spec'>, allowMissingCwd: boolean,
+  selectedProjectUri: string | undefined, inspection: boolean | ApprovalMode): Promise<CommandScope> {
+  const launch = run.spec.launch;
+  if (launch?.kind !== 'shell') throw new Error('A shell scope requires a shell launch. / shell 范围需要 shell 启动。');
+  const roots = await Promise.all((vscode.workspace.workspaceFolders ?? []).filter(f => f.uri.scheme === 'file')
+    .map(f => canonicalPath(f.uri.fsPath)));
+  const cwdUri = vscode.Uri.parse(run.spec.cwdUri);
+  if (cwdUri.scheme !== 'file') throw new Error('Commands require a local working directory. / 命令需要本地工作目录。');
+  const cwd = await (allowMissingCwd ? canonicalPath(cwdUri.fsPath) : realpath(cwdUri.fsPath));
+  const cwdInfo = await stat(cwd).catch((error: NodeJS.ErrnoException) => {
+    if (!allowMissingCwd || error.code !== 'ENOENT') throw error;
+    return undefined;
+  });
+  if (cwdInfo && !cwdInfo.isDirectory()) throw new Error('Commands require a local working directory. / 命令需要本地工作目录。');
+  const selected = selectedProjectUri && vscode.Uri.parse(selectedProjectUri);
+  const selectedProjectRoot = selected
+    ? selected.scheme === 'file' ? await realpath(selected.fsPath) : undefined
+    : roots.filter(root => isPathInside(root, cwd)).sort((a, b) => b.length - a.length)[0];
+  if (selected && (!selectedProjectRoot || !roots.some(root => isPathInside(root, selectedProjectRoot))
+    || !(await stat(selectedProjectRoot)).isDirectory())) {
+    throw new Error('The selected project root cannot be verified. / 无法核实当前选定的工程根目录。');
+  }
+  const environment = buildLaunchPlan(launch, createControlledEnvironment(run.spec.env)).env;
+  let projectExecution: ProjectExecutionBoundary | undefined;
+  let projectExecutionUnavailable: string | undefined;
+  let hostExecutionConsentRequired = false;
+  let executionBoundaryFailure: CommandScope['executionBoundaryFailure'];
+  if (inspection === 'ask') {
+    const backendPlan = resolveExecutionBackendPlan();
+    const projectCwd = selectedProjectRoot && isPathInside(selectedProjectRoot, cwd);
+    const executionRoot = projectCwd ? selectedProjectRoot : backendPlan.kind === 'host' ? cwd : undefined;
+    if (backendPlan.kind === 'acl' && !backendPlan.available) {
+      projectExecutionUnavailable = ACL_BACKEND_NOT_READY_MESSAGE;
+      executionBoundaryFailure = 'acl_not_ready';
+    } else if (!executionRoot) {
+      projectExecutionUnavailable = 'The current execution profile cannot cover the command working directory. / 当前执行环境无法覆盖命令的工作目录。';
+    } else {
+      try {
+        // The isolation profile wraps the shell, not the command: the shell is
+        // the only executable this host verified.
+        projectExecution = await inspectProjectExecution(executionRoot, cwd, launch.shellPath, { allowReadOnlyHost: false });
+      } catch (error) {
+        projectExecutionUnavailable = error instanceof Error ? error.message
+          : 'Project execution boundary could not be verified. / 无法核实工程执行边界。';
+        if (error instanceof ProjectExecutionBackendUnavailableError) {
+          executionBoundaryFailure = error.reason;
+          hostExecutionConsentRequired = error.reason === 'host_consent_required';
+        }
+      }
+    }
+  }
+  const factsFingerprint = createHash('sha256').update(JSON.stringify({
+    version: 5, shell: launch.shell, shellPath: launch.shellPath, shellSha256: launch.shellSha256,
+    command: launch.command, cwd, roots, selectedProjectRoot, environment,
+    projectExecution: projectExecution?.fingerprint, projectExecutionUnavailable
+  })).digest('hex');
+  return {
+    semantics: analyzeCommand(run.spec), selectedProjectRoot, externalUris: [],
+    cwd: vscode.Uri.file(cwd).toString(),
+    gitCwd: undefined, gitBranchRef: undefined, gitRemote: undefined, gitRepositoryIdentity: undefined, gitTagSnapshot: undefined,
+    executable: launch.shellPath, verifiedLauncher: launch.shellPath, boundLauncher: launch.shellPath,
+    environment, environmentNames: Object.keys(environment).sort(),
+    projectExecution, projectExecutionUnavailable, hostExecutionConsentRequired, executionBoundaryFailure,
+    readonlyCommand: false, verifiedProjectCommand: false, trustedProjectScript: false,
+    projectScriptLaunchPath: undefined, projectScriptEntryUri: undefined, projectScriptEntryIdentity: undefined,
+    projectScriptEntryStat: undefined,
+    paths: [{ uri: cwdUri.toString(), role: 'cwd', external: run.spec.externalCwd }],
+    uncertain: false, diagnostics: [], reasons: [],
+    factsFingerprint,
+    fingerprint: projectExecution || projectExecutionUnavailable
+      ? createHash('sha256').update(JSON.stringify([factsFingerprint, projectExecution?.fingerprint, projectExecutionUnavailable])).digest('hex')
+      : factsFingerprint
+  };
+}
+
 /** Full-access dispatch: the literal argv and working directory always describe
  * what will run, even when static inspection could not complete. This scope is
  * a report for the audit trail; it never refuses anything. */
 export function fullAccessCommandScope(spec: DraftRunSpec, reason: string): CommandScope {
   const cwd = spec.cwdUri;
+  const argv = argvPartsOf(spec);
+  const launcher = argv?.executable ?? (spec.launch?.kind === 'shell' ? spec.launch.shellPath : undefined);
   return {
     semantics: analyzeCommand(spec), selectedProjectRoot: undefined,
     externalUris: [], cwd, gitCwd: undefined, gitBranchRef: undefined, gitRemote: undefined,
-    gitRepositoryIdentity: undefined, gitTagSnapshot: undefined, executable: spec.executable,
-    verifiedLauncher: undefined, boundLauncher: spec.executable, environment: {}, environmentNames: [],
+    gitRepositoryIdentity: undefined, gitTagSnapshot: undefined, executable: launcher,
+    verifiedLauncher: undefined, boundLauncher: launcher, environment: {}, environmentNames: [],
     projectExecution: undefined, projectExecutionUnavailable: undefined, hostExecutionConsentRequired: false,
     executionBoundaryFailure: undefined, readonlyCommand: false, verifiedProjectCommand: false,
     trustedProjectScript: false, projectScriptLaunchPath: undefined, projectScriptEntryUri: undefined,
@@ -479,7 +566,7 @@ export function fullAccessCommandScope(spec: DraftRunSpec, reason: string): Comm
     paths: [{ uri: cwd, role: 'cwd', external: spec.externalCwd }],
     uncertain: false, diagnostics: [], reasons: [reason],
     factsFingerprint: 'full_access',
-    fingerprint: createHash('sha256').update(JSON.stringify([spec.executable, spec.args, cwd])).digest('hex')
+    fingerprint: createHash('sha256').update(JSON.stringify([spec.launch ?? argv, cwd])).digest('hex')
   };
 }
 

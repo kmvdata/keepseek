@@ -184,10 +184,17 @@ export function inspectGitCommandReplan(spec: DraftRunSpec): GitCommandReplan | 
  * Basenames are used only for advisory semantics; commandScope verifies the
  * actual executable resolution before granting automatic scope. */
 export function analyzeCommand(spec: DraftRunSpec): CommandSemantics {
-  const program = path.win32.basename(path.posix.basename(spec.executable)).replace(/\.exe$/iu, '').toLowerCase();
+  if (spec.launch?.kind === 'shell') {
+    // Opaque by design: the reviewed command string is handed to the shell as
+    // written, so argv roles and effects cannot be modeled. The only honest
+    // static fact is that an interpreter runs arbitrary code.
+    return { program: spec.launch.shell, arguments: [], effects: ['shell_interpreter', 'unknown'], reasons: [] };
+  }
+  const executable = spec.launch?.kind === 'argv' ? spec.launch.executable : spec.executable ?? '';
+  const args = spec.launch?.kind === 'argv' ? spec.launch.args : spec.args ?? [];
+  const program = path.win32.basename(path.posix.basename(executable)).replace(/\.exe$/iu, '').toLowerCase();
   const result: CommandSemantics = { program, arguments: [], effects: [], reasons: [] };
   const effects = new Set<DraftRunEffect>();
-  const args = spec.args;
   const cwdChanges: string[] = [];
   const arg = (index: number, role: ArgumentRole, value = args[index]) => {
     result.arguments.push({ index, role, value, cwdChanges: [...cwdChanges] });
@@ -643,7 +650,7 @@ export function analyzeCommand(spec: DraftRunSpec): CommandSemantics {
     if (['curl', 'wget', 'ssh', 'scp', 'sftp', 'ftp', 'nc', 'ncat', 'telnet'].includes(program)) effects.add('network');
     if (['sudo', 'doas', 'runas', 'pkexec'].includes(program)) effects.add('privilege_escalation');
     if (['printenv', 'env', 'set'].includes(program)) effects.add('credential_access');
-    if (!effects.size && /[/\\]/u.test(spec.executable)) {
+    if (!effects.size && /[/\\]/u.test(executable)) {
       result.projectExecutable = true;
       effects.add('arbitrary_code');
       args.forEach((_, i) => scriptArg(i));

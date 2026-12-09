@@ -609,12 +609,36 @@ export interface DraftRunPythonEnvironment {
   requestedExecutable?: string;
 }
 
+/** The platform shell that receives a DraftRun command string. */
+export type DraftRunShellId = 'pwsh' | 'powershell' | 'cmd' | 'bash' | 'sh';
+
+/** What a DraftRun launches. New proposals use `shell`; `argv` is the legacy
+ * literal form kept for drafts created before shell dispatch and for the
+ * verified Git transport lane. */
+export type DraftRunLaunch =
+  | {
+    kind: 'shell';
+    shell: DraftRunShellId;
+    /** Command string handed to the shell exactly as reviewed. */
+    command: string;
+    /** Absolute shell binary resolved and hashed at proposal time. */
+    shellPath: string;
+    /** sha256 of that binary; dispatch re-verifies it before spawning. */
+    shellSha256: string;
+  }
+  | { kind: 'argv'; executable: string; args: string[] };
+
 export interface DraftRunSpec {
   /** Immutable, hash-bound evidence gates; never authorizes the referenced action. */
   prerequisites?: DraftRunPrerequisite[];
   replacesDraftRun?: { draftRunId: string; specHash: string };
-  executable: string;
-  args: string[];
+  /** Immutable launch plan. The only executable content of the spec; exactly
+   * one of `launch` or the legacy argv pair describes what will run. */
+  launch?: DraftRunLaunch;
+  /** @deprecated Legacy argv mirror. Kept only while an `argv` launch is loaded. */
+  executable?: string;
+  /** @deprecated Legacy argv mirror. Kept only while an `argv` launch is loaded. */
+  args?: string[];
   reason: string;
   workspaceFolder?: string;
   /** Exact resolved working-directory URI used for approval and execution. */

@@ -1,6 +1,6 @@
 import { analyzeCommandCapability, normalizeCommandCapabilityDiagnostic, proposalBlockingDiagnostic } from '../approvals/authorization/commandCapability';
 import { CommandCapabilityError } from '../approvals/authorization/executionBoundary';
-import { hashDraftRunSpec, normalizeDraftRunPlan, normalizePythonEnvironment } from './draftRunProposal';
+import { hashDraftRunSpec, normalizeDraftRunPlan, normalizeDraftRunSpecForLoad, normalizePythonEnvironment } from './draftRunProposal';
 import { describeExecutionBoundaryFacts, pendingBoundaryDecision } from './executionBackend';
 import { normalizeCommandRecoveryResponse } from './commandRecovery';
 import { inspectDraftRunDependencies, inspectDraftRunDependencyFacts, inspectGitAncestorPrerequisite } from './draftRunDependencies';
@@ -20,6 +20,7 @@ import type {
   DraftRunBatchState,
   DraftRunBoundaryDecision,
   DraftRunProposal,
+  DraftRunSpec,
   DraftRunStatus,
   DraftRunTargetOverrideAudit
 } from '../shared/types';
@@ -1126,8 +1127,10 @@ export class DraftRunStore {
       status: draftRun.status,
       draftRunId: draftRun.id,
       specHash: draftRun.specHash,
-      executable: draftRun.spec.executable,
-      args: draftRun.spec.args,
+      ...(draftRun.spec.launch?.kind === 'shell'
+        ? { shell: draftRun.spec.launch.shell, command: draftRun.spec.launch.command,
+          shellPath: draftRun.spec.launch.shellPath }
+        : { executable: draftRun.spec.executable, args: draftRun.spec.args }),
       cwd: draftRun.spec.cwdLabel,
       exitCode: draftRun.exitCode ?? null,
       timedOut: draftRun.timedOut === true,
@@ -1446,7 +1449,12 @@ function cloneProposal(proposal: DraftRunProposal): DraftRunProposal {
     commandRecoveryResponse: normalizeCommandRecoveryResponse(proposal.commandRecoveryResponse),
     spec: {
       ...proposal.spec,
-      args: [...proposal.spec.args],
+      launch: proposal.spec.launch?.kind === 'shell' ? { ...proposal.spec.launch }
+        : proposal.spec.launch ? { ...proposal.spec.launch, args: [...proposal.spec.launch.args] } : undefined,
+      ...(proposal.spec.launch?.kind === 'argv'
+        ? { executable: proposal.spec.launch.executable, args: [...proposal.spec.launch.args] }
+        : proposal.spec.launch ? { executable: undefined, args: undefined }
+          : { args: proposal.spec.args ? [...proposal.spec.args] : undefined }),
       env: proposal.spec.env.map((entry) => ({ ...entry })),
       executionBoundary: normalizeDraftRunBoundaryDecision(proposal.spec.executionBoundary),
       pythonEnvironment: normalizePythonEnvironment(proposal.spec.pythonEnvironment),
@@ -1702,15 +1710,24 @@ function normalizeStoredDraftRun(value: unknown): DraftRun | undefined {
     || ![plan.originalSpecHash, plan.snapshotHash, plan.boundaryFingerprint].every(hash => typeof hash === 'string' && /^[a-f0-9]{64}$/u.test(hash))
     || !Number.isSafeInteger(plan.snapshotBytes) || plan.snapshotBytes < 0)) return undefined;
   try { normalizeDraftRunPlan(record.spec); normalizePythonEnvironment(record.spec.pythonEnvironment); } catch { return undefined; }
+  let spec: DraftRunSpec;
+  try { spec = normalizeDraftRunSpecForLoad(record.spec); } catch { return undefined; }
+  // A spec with no launch content is not executable and cannot be guessed at;
+  // it is surfaced as failed with an explicit repropose reason.
+  const missingLaunch = !spec.launch;
   const unfinishedHold = record.approvalHold !== undefined && ['pending', 'approved'].includes(record.status);
   const safeHold = unfinishedHold && hasNeverDispatched(record);
   return cloneDraftRun({
     ...record,
+    spec,
     executionStarted: typeof record.executionStarted === 'boolean' ? record.executionStarted : undefined,
     executionPhase: ['not_dispatched', 'spawn_failed', 'exited', 'result_unknown'].includes(record.executionPhase ?? '')
       ? record.executionPhase : 'result_unknown',
     ...(unfinishedHold && !safeHold ? { status: 'failed', executionStarted: undefined, executionPhase: 'result_unknown',
       error: 'Approval recovery could not verify that this command was never dispatched. / 审批恢复无法确认此命令从未派发。' } : {}),
+    ...(missingLaunch ? { status: 'failed', executionStarted: false, executionPhase: 'not_dispatched',
+      finishedAt: record.finishedAt ?? record.updatedAt,
+      error: 'This DraftRun has no executable command and cannot run. Repropose it. / 此草稿没有可执行内容，无法运行，请重新提案。' } : {}),
     approvalHold: safeHold ? normalizeApprovalHold(record.approvalHold) ?? { status: 'paused', failureCode: 'approval_hold_invalid',
       updatedAt: new Date(0).toISOString() } : undefined,
     targetOverrideAudit: normalizeTargetOverrideAudit(record.targetOverrideAudit),

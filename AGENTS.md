@@ -94,13 +94,13 @@ eval/                  行为评估用例与说明（agent-behavior/）
 - create/modify/delete/move 只能生成版本化 DraftEdit → ChangeSet → `SafeFileEditor`。Runner/Provider 不得直接写工作区。
 - 局部修改以 canonical `text_patch_v1` 的 URI、base/result hash/size、encoding/EOL 和非重叠 byte hunks 为权威；行号、模糊匹配和原始 patch 文本不是 Apply 权威。
 - Apply 必须经过 preflight、prepared journal、base 复核、原子替换和 read-back hash；未知副作用绝不重试。大正文放 content-addressed blob。
-- `keepseek_run_draft` 只准备不可变 DraftRun。执行须持有绑定 `draftRunId + specHash` 的短时一次性 permit，并以 `shell:false` 派发核实的启动计划。审计保留原提案、实际执行边界与字面 argv；显式 shell 必须完整展示为 executable/argv。
+- `keepseek_run_draft` 只准备不可变 DraftRun。模型提交一条命令字符串；宿主在提案期解析平台 shell（Windows `pwsh`→`powershell`→`cmd`，Linux/macOS `bash`→`sh`），把 shell 绝对路径与 sha256 写入 spec 与卡片，并在派发前复核该身份未变，再由该 shell 以 `-c` / `-EncodedCommand` 执行命令原文。执行须持有绑定 `draftRunId + specHash` 的短时一次性 permit。审计保留原提案、实际执行边界、shell 身份与命令原文；argv 形态只保留给旧草稿与已核实的 Git 传输，且不再由工具 schema 接受。
 - validation 只运行固定 `compile`/`lint`/`test`；commit/push 等 mutation 必须走 DraftRun，不能塞进验证或只读 Git 工具。固定验证会写 `node_modules`/`dist`，因此与 Apply、DraftRun 同属工作区副作用，必须持项目写租约。
 - 项目写租约（`sessions/queue/writeLease*`）是唯一的跨会话写入串行化机制：一个工程只有一把锁，`edit`/`command`/`validation`/`git_mutation` 都必须先取得它。租约是**批次**声明而非单次写入声明：一次 Apply 覆盖整批 pending 文件，一条命令覆盖整批 DraftRun，直到批次落盘核验完成后在 `finally` 释放。草稿准备（`addDraftEdits`/`addProposals`）永不持锁——提案不是工作区改动。
 - 租约的授予必须异步（`acquireWriteLease`），但写入判定必须同步：`writeGate.authorize()` 只读内存镜像 `WriteLeaseMirror`，镜像在 acquire 成功、放行写入**之前**更新。校验发生在取得租约**之后**，否则租约感知的闸门会与它要守护的申请互相等待。
 - 租约只能被判定为「他人持有」时拒绝；空闲租约不是拒绝理由，写入路径会自行申请。长命令与长验证靠 5 秒心跳续期（TTL 30 秒）存活；只有 TTL 过期**且**记录 pid 已死才可回收。暂停但仍存活的窗口继续持锁——抢占一次进行中的写入比卡住更危险。每次 release/reclaim 递增 `epoch`，过期的迟到操作因 `epoch` 不匹配而失效。
 - 草稿不持锁意味着 base 必然可能过期：Apply 冲突是正常结果，不是异常。`WriteConflictError` 必须带稳定 code（`draft_base_mismatch`/`draft_target_exists`/`draft_target_missing`），只有它可触发一次有界重生成。每个任务每个文件最多重生一次，第二次冲突即置为 blocked 并停止该会话批次；不可重试的拒绝（未信任、审批撤销、保护路径）永不重生。
-- 命令执行走「完全权限」：模型提出的命令一律按字面 argv 执行，静态语法覆盖、启动证据、Git 过滤器/子模块/includes、执行环境隔离、外部范围与依赖顺序只写入审计，不再阻止派发。仍会拒绝的只有三条——工作区未受信任、`specHash` 已变化（点到的已不是那条命令）、取消信号。DraftEdit 的 L2 硬边界与写入复核不受此影响。
+- 命令执行走「完全权限」：模型提交的命令字符串按原样交给平台 shell 执行，静态效果未知（卡片如实标注），静态语法覆盖、启动证据、Git 过滤器/子模块/includes、执行环境隔离、外部范围与依赖顺序只写入审计，不再阻止派发。仍会拒绝的只有三条——工作区未受信任、`specHash` 已变化（点到的已不是那条命令）、取消信号。DraftEdit 的 L2 硬边界与写入复核不受此影响。
 - 外部读取授权（R1–R3）：只有用户把路径放进 input 才产生授权——拖入、选择菜单、`@` 引用、在 composer 里手打或粘贴路径，四者等价；模型、配置项与审批模式都不得扩权。目录授权等于其子树，文件授权只等于该文件，不向上、不横向、不跨符号链接，判定必须在 canonical 路径上完成，字面前缀不算授权。扩展 `globalStorage` 下的 `dropped-file-references` 与图片暂存**永远不能成为授权根**，必须有代码级断言。授权只读：外部条目在任何审批模式下都不可写、不可作 DraftEdit 目标；读取授权集合永不授权 DraftRun 执行，执行只认真实用户操作（`ask` 点击一次性绑定该草稿与 `specHash`，`approve-all` 依所选模式），`executionBoundary` 对外部 cwd 仍按精确 URI 匹配。
 - 内联阈值（T1–T4）：阈值只从模型声明窗口（`contextWindowTokens` + `contextWindowSource`）派生，禁止读取 `learnedEffectiveWindowTokens`、校准值、历史 context-too-long 观测或任务 token 预算配置；来源为 `guessed`/`fallback` 时取各阈值下限，但不得完全禁用内联；决策单位统一为字符（字节只用于廉价预筛与 IPC 体积上限）；每条引用的决策在提交时一次完成并随 `expandedContent` 落盘，不做跨轮重算。指针可执行必须先于默认指针策略：`ext-` 别名的工具侧解析、Provider 侧 roots 传递与持久化先落地并验证，之后才切换默认指针。
 
@@ -159,7 +159,7 @@ eval/                  行为评估用例与说明（agent-behavior/）
 - 仅文档改动可用链接/格式检查替代，并说明未跑代码测试。
 - 改缓存/投影：验证字节稳定、三协议 payload/replay、无摘要/摘要失败 fallback、protected/recent、usage 一致。
 - 改 evidence/epoch：验证分页与跨 scope 拒绝、envelope 恢复、context-too-long、无伪 user、工具不重跑、未知副作用不重试。
-- 改 edits/runs/approvals：验证两模式与非法审计拒绝、人工请求生命周期、hash 冲突、恢复、取消/超时/重复点击、删除/外部路径、依赖和跨平台 argv。
+- 改 edits/runs/approvals：验证两模式与非法审计拒绝、人工请求生命周期、hash 冲突、恢复、取消/超时/重复点击、删除/外部路径、依赖与跨平台 shell 派发（含 shell 身份变化）。
 - 改 approve-all 调度/边界：验证 pass 期间触发排队不丢、每个边界只尝试一次、槽位释放后同一草稿被应用、失败原因在 ledger 与视图模型中精确可读、blocked 草稿跨重启可见且人工入口可用、未信任/待截断仍是硬阻断。
 - 改写租约/串行化：验证两窗口同工程只出一个写者、TTL 过期但 pid 存活不被抢占、pid 死亡后可回收、epoch 过期操作失效、嵌套批次释放不提前放锁、空闲租约不被闸门拒绝、冲突只重生一次后转 blocked，且草稿生成全程不持锁。
 - 改 Webview fragment：验证首次 ready、输入/拖拽/@、会话、设置、Apply/Discard 和键盘/焦点。

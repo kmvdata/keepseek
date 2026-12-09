@@ -99,6 +99,10 @@ export function describeToolTarget(
   }
 
   if (toolName === RUN_DRAFT_TOOL_NAME) {
+    const command = readTargetString(safeArgs, 'command');
+    const shell = readTargetString(safeArgs, 'shell');
+    if (command) return compactTarget(shell ? `${shell}: ${command}` : command);
+    // Legacy argv draft calls (older replayed tool rounds) keep their label.
     const executable = readTargetString(safeArgs, 'executable');
     const argv = describeCommandArguments(safeArgs.args);
     return compactTarget([executable, ...argv].filter(Boolean).join(' '));

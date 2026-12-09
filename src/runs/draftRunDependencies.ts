@@ -4,6 +4,7 @@ import { analyzeCommand } from '../approvals/authorization/commandSemantics';
 import { hasExactCommandScope, inspectDraftRunScope } from '../approvals/authorization/commandScope';
 import { canonicalPath, isPathInside, joinUnresolvedPath } from '../approvals/authorization/pathScope';
 import { inspectVisibleCommandTargets } from '../approvals/authorization/visibleCommandTargets';
+import { argvPartsOf, describeLaunch } from '../shared/shellResolve';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 
@@ -36,7 +37,8 @@ export async function draftRunEditDependencyTargets(run: Pick<DraftRun, 'spec'>)
   targets.push(...inspectVisibleCommandTargets(semantics).filter(target => !target.write)
     .map(target => ({ value: target.value, base: cwd.fsPath })));
   if (semantics.projectPackageScript) targets.push({ value: 'package.json', base: cwd.fsPath });
-  if (/[/\\]/u.test(run.spec.executable)) targets.push({ value: run.spec.executable, base: cwd.fsPath });
+  const executable = argvPartsOf(run.spec)?.executable;
+  if (executable && /[/\\]/u.test(executable)) targets.push({ value: executable, base: cwd.fsPath });
   const local = new Set<string>();
   for (const { value, base } of targets) {
     if (!value || value === '-' || process.platform !== 'win32' && /^(?:[A-Za-z]:|\\\\)/u.test(value)) continue;
@@ -165,7 +167,7 @@ export async function inspectGitAncestorPrerequisite(run: DraftRun, prior: reado
       ? 'The ancestor condition is false; dependent writes must wait for a verified plan. / 祖先条件不成立，后续写操作须等待核实后的计划。'
       : 'The ancestor fact changed or lacks a verified snapshot. Prepare a fresh query before writing. / 祖先事实已变化或缺少核实快照，写入前请重新查询。';
     return { allowed: false, code: stale && fact.gitQueryResult?.predicate !== false ? 'dependency_stale' : 'dependency_condition',
-      reason, dependency: { targetId: fact.id, label: fact.spec.executable, reason } };
+      reason, dependency: { targetId: fact.id, label: describeLaunch(fact.spec.launch) || fact.spec.executable || '', reason } };
   }
   return { allowed: true };
 }

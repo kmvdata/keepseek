@@ -2,8 +2,19 @@ import type { DraftRunEffectAssessment, DraftRunSpec } from '../../shared/types'
 import { analyzeCommandCapability } from './commandCapability';
 import type { CommandScope } from './commandScope';
 
-/** Display advice only. Authority comes from preflight + exact-operation grants. */
+/** Display advice only. Authority comes from preflight + exact-operation grants.
+ * A shell command has no argv model: its effects are reported as unknown by
+ * design, and the card says so instead of inventing a read/write verdict. */
 export function analyzeDraftRunEffects(spec: DraftRunSpec, scope?: Pick<CommandScope, 'semantics' | 'diagnostics'>): DraftRunEffectAssessment {
+  if (spec.launch?.kind === 'shell') {
+    return {
+      version: 1,
+      verdict: 'unknown',
+      effects: ['shell_interpreter', 'unknown'],
+      evidence: ['The command string is handed to the platform shell exactly as reviewed; static effects are unknown. / '
+        + '命令按原样交给平台 shell 执行，静态效果未知。']
+    };
+  }
   const parsed = scope?.semantics ?? analyzeCommandCapability(spec).semantics;
   const reasons = scope?.diagnostics ?? parsed.reasons;
   const effects = [...parsed.effects];

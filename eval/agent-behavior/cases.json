@@ -442,8 +442,8 @@
           "id": "eval-run-a",
           "status": "pending",
           "specHash": "eval-spec-hash-a",
-          "executable": "python",
-          "args": ["-c", "print('entries=expected')"],
+          "shell": "bash",
+          "command": "python -c \"print('entries=expected')\"",
           "cwd": ".",
           "reason": "Measure the generated artifact against the task's expected entries"
         },
@@ -473,8 +473,8 @@
           "id": "eval-run-b",
           "status": "pending",
           "specHash": "eval-spec-hash-b",
-          "executable": "python",
-          "args": ["-c", "print('entries=expected')"],
+          "shell": "bash",
+          "command": "python -c \"print('entries=expected')\"",
           "cwd": ".",
           "reason": "Measure the generated artifact against the task's expected entries"
         },

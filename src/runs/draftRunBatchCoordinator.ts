@@ -4,6 +4,7 @@ import type { ApprovalMode, DraftRun, DraftRunBatchSnapshot, DraftRunBatchState 
 import type { DraftRunStore } from './draftRunStore';
 import type { HistoryTruncationScope } from '../sessions/historyTruncation';
 import { canIsolateDraftRunFailure, inspectDraftRunDependencies, inspectGitAncestorPrerequisite, orderDraftRunDependencies } from './draftRunDependencies';
+import { describeLaunch } from '../shared/shellResolve';
 
 type BatchStore = Pick<DraftRunStore, 'get' | 'toWebviewState' | 'flush' | 'approveAndRun'
   | 'validateApprovalBoundary' | 'cancelAutoContinuations' | 'recordBatchDisplay' | 'setPendingDependency'>;
@@ -198,7 +199,7 @@ export class DraftRunBatchCoordinator {
         assertValid();
         op.state.phase = 'running';
         op.state.remaining = op.state.entries.length - index - 1;
-        op.state.currentCommand = run.spec.executable;
+        op.state.currentCommand = describeLaunch(run.spec.launch) || run.spec.executable || '';
         input.onCurrent(run);
         this.notifyChanged();
         assertValid();

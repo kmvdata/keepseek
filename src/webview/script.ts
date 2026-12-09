@@ -3434,9 +3434,11 @@ ${conversationsSessionListFragment.source}
         appendApprovalStateNote(header, [approvalWaitingLabel ? t(approvalWaitingLabel) : '', approvalHold.reason].filter(Boolean).join(' · '));
       }
       var candidateArgs = capability?.candidateArgs || replan?.candidateArgs;
-      if (displayStatus === 'needs_replan' && !recoveryLabel && (diagnostic || Array.isArray(candidateArgs))) {
+      var argvExecutable = spec.launch && spec.launch.kind === 'argv' ? spec.launch.executable : spec.executable;
+      if (displayStatus === 'needs_replan' && !recoveryLabel && spec.launch?.kind !== 'shell'
+        && (diagnostic || Array.isArray(candidateArgs))) {
         appendApprovalStateNote(header, Array.isArray(candidateArgs)
-          ? t('draftRunCorrectionCandidate', { command: formatShellCommand(spec.executable, candidateArgs, spec.env) })
+          ? t('draftRunCorrectionCandidate', { command: formatShellCommand(argvExecutable, candidateArgs, spec.env) })
           : t('draftRunCorrectionNextStep'), true);
       }
       if ((target?.status === 'needs_replan' || displayStatus === 'superseded')
@@ -3456,18 +3458,40 @@ ${conversationsSessionListFragment.source}
 
       var fields = document.createElement('div');
       fields.className = 'draft-run-fields';
-      appendDraftRunField(fields, t('draftRunCommand'), formatShellCommand(spec.executable, spec.args, spec.env), true, true);
+      var launch = spec.launch;
+      if (launch && launch.kind === 'shell') {
+        // The card states the resolved shell and the exact command text; the
+        // encoded dispatch form is described but never shown as the command.
+        appendDraftRunField(fields, t('draftRunShell'), draftRunShellLabel(launch.shell)
+          + String.fromCharCode(10) + String(launch.shellPath || ''));
+        if (launch.shellSha256) {
+          appendDraftRunField(fields, t('draftRunShellIdentity'),
+            'sha256 ' + String(launch.shellSha256).slice(0, 16) + '…');
+        }
+        appendDraftRunField(fields, t('draftRunCommand'), String(launch.command || ''), true, true);
+        appendDraftRunField(fields, t('draftRunDispatch'), t(launch.shell === 'cmd' ? 'draftRunDispatchCmd'
+          : launch.shell === 'bash' || launch.shell === 'sh' ? 'draftRunDispatchPosix' : 'draftRunDispatchEncoded'), false);
+      } else {
+        appendDraftRunField(fields, t('draftRunCommand'), formatShellCommand(argvExecutable, spec.args, spec.env), true, true);
+      }
       var dispatch = draftRun.dispatch;
       if (dispatch) {
         appendDraftRunBoundary(fields, dispatch);
         var launchArgs = dispatch.args || spec.args;
-        if (dispatch.executable && Array.isArray(launchArgs)
-          && (dispatch.boundary === 'git_transport' || dispatch.executable !== spec.executable)) {
+        if (launch?.kind !== 'shell' && dispatch.executable && Array.isArray(launchArgs)
+          && (dispatch.boundary === 'git_transport' || dispatch.executable !== argvExecutable)) {
           var launchKey = dispatch.boundary === 'git_transport' ? 'draftRunTransportCommand' : 'draftRunVerifiedCommand';
           appendDraftRunField(fields, t(launchKey), formatShellCommand(dispatch.executable, launchArgs, []), true);
         }
       } else if (spec.executionBoundary) {
         appendDraftRunBoundary(fields, spec.executionBoundary);
+      }
+      if (launch?.kind === 'shell' && Array.isArray(spec.env) && spec.env.length) {
+        // Reviewable overrides are part of the immutable spec; the argv path
+        // already inlines them in its command text.
+        appendDraftRunField(fields, t('draftRunEnvOverrides'), spec.env.map(function(entry) {
+          return String(entry && entry.name || '') + '=' + String(entry && entry.value !== undefined ? entry.value : '');
+        }).join(String.fromCharCode(10)), true);
       }
       var cwdDisplay = String(spec.cwdLabel || '');
       var cwdUri = String(spec.cwdUri || '');
@@ -3479,7 +3503,7 @@ ${conversationsSessionListFragment.source}
         appendDraftRunField(fields, t('draftRunPythonEnvironment'), formatPythonEnvironment(spec.pythonEnvironment), true);
       }
       if (capability || replan) {
-        fields.append(createDraftRunPreflightDetails(spec.args, capability, replan, draftRun.executionStarted));
+        fields.append(createDraftRunPreflightDetails(Array.isArray(spec.args) ? spec.args : [], capability, replan, draftRun.executionStarted));
       }
 
       var risk = document.createElement('div');
@@ -3583,7 +3607,7 @@ ${conversationsSessionListFragment.source}
         var hint = document.createElement('div');
         hint.className = 'draft-run-batch-hint';
         hint.textContent = t('draftRunBatchHint') + (unauthorized.length
-          ? ' ' + t('draftRunBatchAuthorize', { commands: unauthorized.map(function(run) { return run.spec.executable + ' (' + run.spec.cwdLabel + ')'; }).join(', ') }) : '');
+          ? ' ' + t('draftRunBatchAuthorize', { commands: unauthorized.map(function(run) { return draftRunCommandLabel(run) + ' (' + run.spec.cwdLabel + ')'; }).join(', ') }) : '');
         region.append(approve, hint);
       }
       if (item.missingCount || item.movedCount) {
@@ -3842,6 +3866,28 @@ ${conversationsSessionListFragment.source}
         return name + '=' + formatShellWord(value);
       });
       return overrides.concat(command).join(' ');
+    }
+
+    // Shell labels are display-only: the host recorded the exact shell id and
+    // absolute binary, and the card never re-derives them.
+    function draftRunShellLabel(id) {
+      switch (id) {
+        case 'pwsh': return 'PowerShell 7 (pwsh)';
+        case 'powershell': return 'Windows PowerShell 5.1';
+        case 'cmd': return 'cmd.exe';
+        case 'bash': return 'bash';
+        case 'sh': return 'sh';
+        default: return String(id || '');
+      }
+    }
+
+    function draftRunCommandLabel(run) {
+      var spec = run && run.spec || {};
+      var launch = spec.launch;
+      if (launch && launch.kind === 'shell') {
+        return draftRunShellLabel(launch.shell) + ': ' + String(launch.command || '');
+      }
+      return formatShellCommand(spec.executable, [], []);
     }
 
     // The interpreter is host-resolved and hash-bound; show where it came from

@@ -216,6 +216,7 @@ import { commandCapabilityReplan, commandRecoveryKey, findCommandRecoveryObserva
 import { analyzeCommandCapability } from '../approvals/authorization/commandCapability';
 import { normalizeDraftRunPlan } from '../runs/draftRunProposal';
 import { createDraftRunProposal } from '../runs/draftRunProposal';
+import { isDraftRunShellId } from '../shared/shellResolve';
 import { normalizeApprovalMode } from './approvalMode';
 import { ToolEvidencePersistenceError, ToolEvidenceStore } from './evidence/store';
 import { prepareEvidenceEnvelope, stableStringify } from './evidence/shaping';
@@ -849,8 +850,9 @@ export class AgentLoop {
               })),
               draftRuns: responseWithUsage.draftRuns.map((draftRun) => ({
                 id: draftRun.id,
-                executable: draftRun.spec.executable,
-                args: draftRun.spec.args,
+                ...(draftRun.spec.launch?.kind === 'shell'
+                  ? { shell: draftRun.spec.launch.shell, command: draftRun.spec.launch.command }
+                  : { executable: draftRun.spec.executable, args: draftRun.spec.args }),
                 cwd: draftRun.spec.cwdLabel,
                 verdict: draftRun.effectAssessment.verdict
               }))
@@ -4167,9 +4169,13 @@ export class AgentLoop {
     commandRecoveryResponse?: CommandRecoveryResponse,
     blockedDraftId?: string
   ): Promise<string> {
-    const rawArgs = args.args;
-    if (!Array.isArray(rawArgs) || !rawArgs.every((value) => typeof value === 'string')) {
-      throw new Error('Tool argument "args" must be an array of strings.');
+    const rawCommand = args.command;
+    if (typeof rawCommand !== 'string' || !rawCommand.trim()) {
+      throw new Error('Tool argument "command" must be a non-empty command string.');
+    }
+    const shell = this.readOptionalString(args, 'shell');
+    if (shell !== undefined && !isDraftRunShellId(shell)) {
+      throw new Error('Tool argument "shell" must be one of pwsh, powershell, cmd, bash, sh.');
     }
     const rawEnv = args.env;
     let env: DraftRunEnvironmentEntry[] | undefined;
@@ -4186,8 +4192,8 @@ export class AgentLoop {
     }
     const replayed = blockedDraftId ? draftRuns.find(run => run.id === blockedDraftId && run.capabilityDiagnostic?.blocking) : undefined;
     const draftRun = replayed ?? await createDraftRunProposal({
-      executable: this.readRequiredString(args, 'executable'),
-      args: rawArgs,
+      command: rawCommand,
+      shell,
       reason: this.readRequiredString(args, 'reason'),
       workspaceFolder: this.readOptionalString(args, 'workspaceFolder'),
       cwd: this.readOptionalString(args, 'cwd'),
@@ -4237,8 +4243,10 @@ export class AgentLoop {
         id: draftRun.id,
         status: 'pending',
         specHash: draftRun.specHash,
-        executable: draftRun.spec.executable,
-        args: draftRun.spec.args,
+        ...(draftRun.spec.launch?.kind === 'shell'
+          ? { shell: draftRun.spec.launch.shell, command: draftRun.spec.launch.command,
+            shellPath: draftRun.spec.launch.shellPath }
+          : { executable: draftRun.spec.executable, args: draftRun.spec.args }),
         cwd: draftRun.spec.cwdLabel,
         timeoutMs: draftRun.spec.timeoutMs,
         env: draftRun.spec.env,

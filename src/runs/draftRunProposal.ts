@@ -6,10 +6,13 @@ import { getConfiguredDraftRunTimeoutMs } from '../shared/config';
 import type {
   ApprovalMode,
   DraftRunEnvironmentEntry,
+  DraftRunLaunch,
   DraftRunProposal,
+  DraftRunShellId,
   DraftRunSpec,
   DraftRunPrerequisite
 } from '../shared/types';
+import { isDraftRunShellId, resolveShell } from '../shared/shellResolve';
 import { analyzeCommandCapability, proposalBlockingDiagnostic } from '../approvals/authorization/commandCapability';
 import { analyzeDraftRunEffects } from '../approvals/authorization/commandEffects';
 import { findCanonicalWorkspaceFolder } from '../approvals/authorization/pathScope';
@@ -17,8 +20,14 @@ import { resolvePythonEnvironment } from '../approvals/authorization/pythonEnvir
 import { pendingBoundaryDecision } from './executionBackend';
 
 export interface DraftRunProposalInput {
-  executable: string;
-  args: string[];
+  /** Command string handed to the platform shell exactly as reviewed. */
+  command?: string;
+  /** Optional shell override; never changes the dialect the model wrote in. */
+  shell?: string;
+  /** @deprecated Legacy argv input. The tool schema no longer accepts it. */
+  executable?: string;
+  /** @deprecated Legacy argv input. The tool schema no longer accepts it. */
+  args?: string[];
   reason: string;
   workspaceFolder?: string;
   cwd?: string;
@@ -29,14 +38,6 @@ export interface DraftRunProposalInput {
 }
 
 export async function createDraftRunProposal(input: DraftRunProposalInput, mode?: ApprovalMode): Promise<DraftRunProposal> {
-  const executable = validateText(input.executable, 'executable', 16_384);
-  if (input.args.length > 4_096) {
-    throw new Error('DraftRun cannot contain more than 4096 arguments.');
-  }
-  const args = input.args.map((arg, index) => validateArgument(arg, index));
-  if (args.reduce((total, arg) => total + Buffer.byteLength(arg), 0) > 1_048_576) {
-    throw new Error('DraftRun arguments are too large.');
-  }
   const reason = validateText(input.reason, 'reason', 4_000);
   const env = normalizeEnvironment(input.env);
   const requestedCwd = resolveDraftRunCwd(input.workspaceFolder, input.cwd);
@@ -49,18 +50,44 @@ export async function createDraftRunProposal(input: DraftRunProposalInput, mode?
   }
   const cwdUri = vscode.Uri.file(await realpath(requestedCwd.fsPath));
   const workspaceFolder = await findCanonicalWorkspaceFolder(cwdUri.fsPath);
-  // A Python command is bound to the interpreter the user selected in VS Code
-  // (or their explicit machine setting / the project .venv). The resolved path
-  // replaces the raw executable so the reviewed spec is exactly what launches.
-  const pythonEnvironment = await resolvePythonEnvironment(executable, cwdUri.fsPath, workspaceFolder?.realPath);
-  const launchExecutable = pythonEnvironment?.interpreter ?? executable;
+  let launch: DraftRunLaunch;
+  let pythonEnvironment: DraftRunSpec['pythonEnvironment'];
+  if (input.command !== undefined || input.shell !== undefined) {
+    // The shell is resolved and hashed here, so the reviewed card names the
+    // exact binary dispatch re-verifies. Nothing is translated between dialects.
+    launch = await resolveShellLaunch(input.command, input.shell);
+  } else {
+    const executable = validateText(input.executable ?? '', 'executable', 16_384);
+    if (!Array.isArray(input.args)) {
+      throw new Error('DraftRun requires either a command string or legacy args.');
+    }
+    if (input.args.length > 4_096) {
+      throw new Error('DraftRun cannot contain more than 4096 arguments.');
+    }
+    const args = input.args.map((argument, index) => validateArgument(argument, index));
+    if (args.reduce((total, argument) => total + Buffer.byteLength(argument), 0) > 1_048_576) {
+      throw new Error('DraftRun arguments are too large.');
+    }
+    // A Python command is bound to the interpreter the user selected in VS Code
+    // (or their explicit machine setting / the project .venv). The resolved path
+    // replaces the raw executable so the reviewed spec is exactly what launches.
+    const resolvedPython = await resolvePythonEnvironment(executable, cwdUri.fsPath, workspaceFolder?.realPath);
+    const launchExecutable = resolvedPython?.interpreter ?? executable;
+    launch = { kind: 'argv', executable: launchExecutable, args };
+    pythonEnvironment = resolvedPython ? {
+      interpreter: resolvedPython.interpreter,
+      kind: resolvedPython.kind,
+      source: resolvedPython.source,
+      ...(path.resolve(resolvedPython.interpreter) !== path.resolve(executable) ? { requestedExecutable: executable } : {})
+    } : undefined;
+  }
   const configuredTimeoutMs = getConfiguredDraftRunTimeoutMs();
   const requestedTimeoutMs = Number.isFinite(input.timeoutMs)
     ? Math.max(1_000, Math.floor(input.timeoutMs as number))
     : configuredTimeoutMs;
   const spec: DraftRunSpec = {
-    executable: launchExecutable,
-    args,
+    launch,
+    ...(launch.kind === 'argv' ? { executable: launch.executable, args: launch.args } : {}),
     reason,
     workspaceFolder: workspaceFolder?.folder.name,
     cwdUri: cwdUri.toString(),
@@ -70,12 +97,7 @@ export async function createDraftRunProposal(input: DraftRunProposalInput, mode?
     externalCwd: !workspaceFolder,
     timeoutMs: Math.min(requestedTimeoutMs, configuredTimeoutMs),
     env,
-    ...(pythonEnvironment ? { pythonEnvironment: {
-      interpreter: pythonEnvironment.interpreter,
-      kind: pythonEnvironment.kind,
-      source: pythonEnvironment.source,
-      ...(path.resolve(pythonEnvironment.interpreter) !== path.resolve(executable) ? { requestedExecutable: executable } : {})
-    } } : {}),
+    ...(pythonEnvironment ? { pythonEnvironment } : {}),
     ...normalizeDraftRunPlan(input)
   };
   spec.executionBoundary = pendingBoundaryDecision(spec);
@@ -88,13 +110,27 @@ export async function createDraftRunProposal(input: DraftRunProposalInput, mode?
   };
 }
 
+async function resolveShellLaunch(command: string | undefined, shell: string | undefined): Promise<DraftRunLaunch> {
+  if (typeof command !== 'string') {
+    throw new Error('DraftRun requires a command string.');
+  }
+  const normalized = validateString(command, 'command', 131_072);
+  if (!normalized.trim()) {
+    throw new Error('DraftRun command cannot be empty.');
+  }
+  if (shell !== undefined && !isDraftRunShellId(shell)) {
+    throw new Error(`Unsupported DraftRun shell: ${shell}`);
+  }
+  const resolved = await resolveShell(process.platform, { preferred: shell as DraftRunShellId | undefined });
+  return { kind: 'shell', shell: resolved.id, command: normalized,
+    shellPath: resolved.path, shellSha256: resolved.sha256 };
+}
+
 export function hashDraftRunSpec(spec: DraftRunSpec): string {
-  return createHash('sha256').update(JSON.stringify({
-    args: spec.args,
+  const tail = {
     cwdLabel: spec.cwdLabel,
     cwdUri: spec.cwdUri,
     env: spec.env,
-    executable: spec.executable,
     externalCwd: spec.externalCwd,
     reason: spec.reason,
     timeoutMs: spec.timeoutMs,
@@ -103,7 +139,36 @@ export function hashDraftRunSpec(spec: DraftRunSpec): string {
     ...(spec.pythonEnvironment ? { pythonEnvironment: spec.pythonEnvironment } : {}),
     ...(spec.prerequisites ? { prerequisites: spec.prerequisites } : {}),
     ...(spec.replacesDraftRun ? { replacesDraftRun: spec.replacesDraftRun } : {})
-  })).digest('hex');
+  };
+  if (spec.launch?.kind === 'argv' || spec.launch === undefined && spec.executable !== undefined) {
+    const executable = spec.launch?.kind === 'argv' ? spec.launch.executable : spec.executable!;
+    const args = spec.launch?.kind === 'argv' ? spec.launch.args : spec.args ?? [];
+    // Key order matches the pre-`launch` hash so a stored legacy draft keeps
+    // the approval identity it was created with.
+    return createHash('sha256').update(JSON.stringify({
+      args,
+      cwdLabel: spec.cwdLabel,
+      cwdUri: spec.cwdUri,
+      env: spec.env,
+      executable,
+      externalCwd: spec.externalCwd,
+      reason: spec.reason,
+      timeoutMs: spec.timeoutMs,
+      workspaceFolder: spec.workspaceFolder ?? '',
+      restricted: spec.restricted,
+      ...(spec.pythonEnvironment ? { pythonEnvironment: spec.pythonEnvironment } : {}),
+      ...(spec.prerequisites ? { prerequisites: spec.prerequisites } : {}),
+      ...(spec.replacesDraftRun ? { replacesDraftRun: spec.replacesDraftRun } : {})
+    })).digest('hex');
+  }
+  const launch = spec.launch?.kind === 'shell' ? {
+    kind: 'shell',
+    shell: spec.launch.shell,
+    command: spec.launch.command,
+    shellPath: spec.launch.shellPath,
+    shellSha256: spec.launch.shellSha256
+  } : undefined;
+  return createHash('sha256').update(JSON.stringify({ ...tail, launch })).digest('hex');
 }
 
 function resolveDraftRunCwd(
@@ -234,4 +299,63 @@ export function normalizeDraftRunPlan(input: { prerequisites?: unknown; replaces
     result.replacesDraftRun = { draftRunId: input.replacesDraftRun.draftRunId, specHash: input.replacesDraftRun.specHash };
   }
   return result;
+}
+
+/** Validate a persisted launch. Malformed metadata throws, so the record is not
+ * loaded at all; a spec with no executable content normalizes to `undefined`
+ * and the store marks it failed instead of guessing a command. */
+export function normalizeDraftRunLaunch(value: unknown): DraftRunLaunch | undefined {
+  if (value === undefined) return undefined;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid DraftRun launch.');
+  const record = value as { kind?: unknown; shell?: unknown; command?: unknown; shellPath?: unknown;
+    shellSha256?: unknown; executable?: unknown; args?: unknown };
+  if (record.kind === 'shell') {
+    if (!isDraftRunShellId(record.shell)) throw new Error('Invalid DraftRun shell.');
+    if (typeof record.command !== 'string') throw new Error('Invalid DraftRun command.');
+    const command = validateString(record.command, 'command', 131_072);
+    if (!command.trim()) throw new Error('Invalid DraftRun command.');
+    if (typeof record.shellPath !== 'string' || !path.isAbsolute(record.shellPath)
+      || record.shellPath.includes('\0') || record.shellPath.length > 16_384) {
+      throw new Error('Invalid DraftRun shell path.');
+    }
+    if (typeof record.shellSha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(record.shellSha256)) {
+      throw new Error('Invalid DraftRun shell identity.');
+    }
+    return { kind: 'shell', shell: record.shell, command, shellPath: record.shellPath, shellSha256: record.shellSha256 };
+  }
+  if (record.kind === 'argv') {
+    if (typeof record.executable !== 'string') throw new Error('Invalid DraftRun executable.');
+    const executable = validateText(record.executable, 'executable', 16_384);
+    if (!Array.isArray(record.args) || record.args.length > 4_096
+      || !record.args.every(argument => typeof argument === 'string')) {
+      throw new Error('Invalid DraftRun arguments.');
+    }
+    const args = record.args.map((argument, index) => validateArgument(argument, index));
+    if (args.reduce((total, argument) => total + Buffer.byteLength(argument), 0) > 1_048_576) {
+      throw new Error('DraftRun arguments are too large.');
+    }
+    return { kind: 'argv', executable, args };
+  }
+  throw new Error('Invalid DraftRun launch kind.');
+}
+
+/** Load-time normalization: fold a legacy `{executable,args}` draft into the
+ * launch union, keep both forms at one hash position, and never invent one. */
+export function normalizeDraftRunSpecForLoad(spec: DraftRunSpec): DraftRunSpec {
+  const launch = normalizeDraftRunLaunch(spec.launch);
+  if (launch?.kind === 'argv') {
+    return { ...spec, launch, executable: launch.executable, args: [...launch.args] };
+  }
+  if (launch) {
+    return { ...spec, launch, executable: undefined, args: undefined };
+  }
+  if (typeof spec.executable === 'string' && spec.executable) {
+    if (!Array.isArray(spec.args) || !spec.args.every(argument => typeof argument === 'string')) {
+      throw new Error('Invalid legacy DraftRun arguments.');
+    }
+    const legacy: DraftRunLaunch = { kind: 'argv', executable: spec.executable, args: [...spec.args] };
+    return { ...spec, launch: legacy, executable: legacy.executable, args: legacy.args };
+  }
+  if (spec.args !== undefined) throw new Error('Invalid legacy DraftRun spec.');
+  return { ...spec, executable: undefined, args: undefined };
 }

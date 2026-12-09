@@ -5,6 +5,7 @@ import type { ApprovalMode, DraftRun, DraftRunSpec } from '../shared/types';
 import type { DraftRunReplanResult } from '../approvals/approvalProcessing';
 import { analyzeCommandCapability } from '../approvals/authorization/commandCapability';
 import { analyzeCommand, type CommandSemantics } from '../approvals/authorization/commandSemantics';
+import { argvPartsOf } from '../shared/shellResolve';
 
 // A storage sanity bound, not a retry quota. Never truncate the root-cause
 // ledger: forgetting an earlier key could grant another correction attempt.
@@ -180,10 +181,11 @@ function gitRecoveryScope(spec: DraftRunSpec, parsed: CommandSemantics): unknown
   catch { return scope.map(arg => [arg.role, arg.value]); }
   const cwd = scope.reduce((current, arg) => arg.role === 'cwd' && arg.value ? resolve(current, arg.value) : current, originalCwd);
   const repositories = new Map<string, string>();
+  const argv = argvPartsOf(spec);
   for (const arg of scope) {
-    if (arg.role !== 'repository') continue;
-    const previous = spec.args[arg.index - 1];
-    const option = previous === '--git-dir' || previous === '--work-tree' ? previous : spec.args[arg.index].split('=', 1)[0];
+    if (arg.role !== 'repository' || !argv) continue;
+    const previous = argv.args[arg.index - 1];
+    const option = previous === '--git-dir' || previous === '--work-tree' ? previous : argv.args[arg.index].split('=', 1)[0];
     repositories.set(option, resolve(cwd, arg.value));
   }
   if (cwd === originalCwd && !repositories.size) return undefined;
@@ -199,14 +201,15 @@ export function commandRecoveryKey(run: DraftRun | undefined,
   const reason = parsed?.reasons.find(reason => `host_${reason.code}` === result.code && reason.argumentIndex === index);
   const saved = run?.capabilityDiagnostic;
   const recorded = saved?.blocking && saved.code === result.code && saved.argumentIndex === index;
-  const token = (reason || recorded) && index !== undefined ? run?.spec.args[index] : undefined;
+  const executable = run ? argvPartsOf(run.spec)?.executable : undefined;
+  const token = (reason || recorded) && index !== undefined ? argvPartsOf(run!.spec)?.args[index] : undefined;
   const subcommand = parsed?.arguments.find(arg => arg.role === 'subcommand')?.value;
   const role = parsed?.arguments.find(arg => arg.index === index)?.role;
   const option = reason?.optionIdentity ?? (role === 'option' && token?.startsWith('-') ? token.split('=', 1)[0] : undefined);
   const variant = result.code === 'host_invalid_argv' ? [reason?.invalidArgvKind, reason?.optionIdentity]
     : ['host_unsupported_option', 'host_missing_option_value'].includes(result.code) ? option : undefined;
   const scope: unknown[] = [
-    result.rootTaskId, run?.spec.cwdUri, run?.spec.executable, parsed?.program,
+    result.rootTaskId, run?.spec.cwdUri, executable, parsed?.program,
     subcommand,
     result.phase, result.code, run?.spec.env
   ];

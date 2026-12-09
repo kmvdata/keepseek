@@ -8239,7 +8239,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         this.draftRuns.markNotExecuted(run.id, run.specHash, { replan: capability });
         continue;
       }
-      const diagnosis = inspectGitCommandReplan(run.spec);
+      const diagnosis = run.spec.launch?.kind === 'argv' ? inspectGitCommandReplan(run.spec) : undefined;
       if (!diagnosis) continue;
       if (diagnosis.candidateArgs) {
         if (requiresExactCommandArgv(taskGoal(session.messages, rootTaskId))) continue;

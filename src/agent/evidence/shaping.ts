@@ -278,7 +278,8 @@ function pickNestedAuthority(record: Record<string, unknown>): Record<string, un
   const selected: Record<string, unknown> = {};
   for (const key of [
     'id', 'status', 'hash', 'specHash', 'actionHash', 'targetId', 'label', 'action', 'path', 'uri', 'script',
-    'executable', 'cwd', 'timeoutMs', 'editCount', 'exitCode', 'durationMs', 'timedOut', 'errorType', 'error'
+    'executable', 'command', 'shell', 'shellPath', 'cwd', 'timeoutMs', 'editCount', 'exitCode', 'durationMs', 'timedOut',
+    'errorType', 'error'
   ]) {
     const value = record[key];
     if (typeof value === 'string') selected[key] = value.slice(0, 512);
@@ -314,7 +315,7 @@ function pickMinimumAuthority(authority: Record<string, unknown>): Record<string
     const nested = authority[key];
     if (!isRecord(nested)) continue;
     const value: Record<string, unknown> = {};
-    for (const nestedKey of ['id', 'status', 'specHash', 'actionHash', 'targetId', 'label', 'action', 'path', 'uri', 'script', 'executable', 'cwd', 'exitCode', 'timedOut', 'errorType']) {
+    for (const nestedKey of ['id', 'status', 'specHash', 'actionHash', 'targetId', 'label', 'action', 'path', 'uri', 'script', 'executable', 'command', 'shell', 'cwd', 'exitCode', 'timedOut', 'errorType']) {
       const before = remainingChars;
       const holder: Record<string, unknown> = {};
       const raw = nested[nestedKey];

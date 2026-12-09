@@ -13,6 +13,7 @@ import { analyzeCommand } from '../approvals/authorization/commandSemantics';
 import { interpretGitQueryResult, type GitQueryResult } from './gitQueryResult';
 import { prepareProjectExecution, type PreparedProjectExecution, type ProjectExecutionBoundary } from './projectExecutionIsolation';
 import { prepareGitTransportEnvironment } from './gitTransportEnvironment';
+import { buildLaunchPlan, shellDisplayName, verifyShellLaunch } from '../shared/shellResolve';
 
 const RESTRICTED_OUTPUT_LIMIT_BYTES = 8_192;
 const EXIT_STREAM_CLOSE_GRACE_MS = 1_500;
@@ -133,14 +134,31 @@ export class SpawnDraftRunExecutor implements DraftRunExecutorAdapter {
     const abortPreparation = () => preparation.abort();
     input.signal?.addEventListener('abort', abortPreparation, { once: true });
     this.preparing = { id: input.draftRun.id, controller: preparation };
-    let launch: PreparedProjectExecution = {
-      executable: restricted?.executable ?? input.verifiedLaunch?.executable ?? input.draftRun.spec.executable,
-      args: gitRemote ? input.verifiedLaunch?.args ?? input.draftRun.spec.args : input.draftRun.spec.args,
-      cwd: restricted?.cwd ?? input.verifiedLaunch?.cwd ?? vscode.Uri.parse(input.draftRun.spec.cwdUri).fsPath,
-      env: restricted ? {} : input.verifiedLaunch?.env ?? createControlledEnvironment(input.draftRun.spec.env)
-    };
+    const shellLaunch = input.draftRun.spec.launch?.kind === 'shell' ? input.draftRun.spec.launch : undefined;
+    if (shellLaunch && (restricted || gitRemote)) {
+      this.preparing = undefined;
+      input.signal?.removeEventListener('abort', abortPreparation);
+      return { started: false, phase: 'not_dispatched', timedOut: false, cancelled: false,
+        error: 'A shell DraftRun cannot also be a restricted or Git transport launch. / shell 草稿不能同时是受限或 Git 传输启动。' };
+    }
+    // One place turns the reviewed command string into a process plan. The
+    // human-readable command stays on the card; the encoding lives here.
+    const shellPlan = shellLaunch
+      ? buildLaunchPlan(shellLaunch, createControlledEnvironment(input.draftRun.spec.env))
+      : undefined;
+    const shellCwd = input.verifiedLaunch?.cwd ?? vscode.Uri.parse(input.draftRun.spec.cwdUri).fsPath;
+    let launch: PreparedProjectExecution = shellPlan
+      ? { executable: shellPlan.executable, args: shellPlan.args, cwd: shellCwd, env: shellPlan.env }
+      : {
+        executable: restricted?.executable ?? input.verifiedLaunch?.executable ?? input.draftRun.spec.executable ?? '',
+        args: gitRemote ? input.verifiedLaunch?.args ?? input.draftRun.spec.args ?? []
+          : input.draftRun.spec.args ?? [],
+        cwd: restricted?.cwd ?? input.verifiedLaunch?.cwd ?? vscode.Uri.parse(input.draftRun.spec.cwdUri).fsPath,
+        env: restricted ? {} : input.verifiedLaunch?.env ?? createControlledEnvironment(input.draftRun.spec.env)
+      };
     try {
       if (input.signal?.aborted) abortPreparation();
+      if (shellLaunch) await verifyShellLaunch(shellLaunch);
       if (gitRemote) {
         const verified = input.verifiedLaunch;
         if (!verified?.args || !verified.env) throw new Error('The exact Git transport plan is missing. / 缺少精确的 Git 传输计划。');
@@ -178,6 +196,7 @@ export class SpawnDraftRunExecutor implements DraftRunExecutorAdapter {
         env: launch.env,
         shell: false,
         windowsHide: true,
+        ...(shellPlan?.windowsVerbatimArguments ? { windowsVerbatimArguments: true as const } : {}),
         detached: process.platform !== 'win32',
         stdio: [restricted ? 'pipe' : 'ignore', 'pipe', 'pipe', ...(launch.extraFds ?? [])]
       });
@@ -616,12 +635,16 @@ export function terminateProcessTree(child: ChildProcess): void {
 }
 
 function formatTerminalHeader(draftRun: DraftRun): string {
+  const launch = draftRun.spec.launch;
+  const commandLines = launch?.kind === 'shell'
+    ? [`Shell: ${shellDisplayName(launch.shell)} (${launch.shellPath})`, `Command: ${launch.command}`]
+    : [`Executable: ${draftRun.spec.executable ?? ''}`, `Arguments: ${JSON.stringify(draftRun.spec.args ?? [])}`];
   return [
     '',
-    `======== DraftRun ${draftRun.id} · ${shortExecutable(draftRun.spec.executable)} ========`,
+    `======== DraftRun ${draftRun.id} · ${launch?.kind === 'shell'
+      ? launch.shell : shortExecutable(draftRun.spec.executable ?? '')} ========`,
     'KeepSeek DraftRun (explicitly approved once)',
-    `Executable: ${draftRun.spec.executable}`,
-    `Arguments: ${JSON.stringify(draftRun.spec.args)}`,
+    ...commandLines,
     `Working directory: ${vscode.Uri.parse(draftRun.spec.cwdUri).fsPath}`,
     `Purpose: ${draftRun.spec.reason}`,
     ''

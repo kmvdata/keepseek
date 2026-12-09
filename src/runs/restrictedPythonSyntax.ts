@@ -10,6 +10,7 @@ import { assertOperationPath } from '../approvals/authorization/protectedTargets
 import type { DraftRun, DraftRunProposal, DraftRunSpec } from '../shared/types';
 import { hashDraftRunSpec } from './draftRunProposal';
 import { createControlledEnvironment } from './executionEnvironment';
+import { argvPartsOf } from '../shared/shellResolve';
 
 const MAX_INPUT_BYTES = 256 * 1024;
 const MAX_TIMEOUT_MS = 5_000;
@@ -47,9 +48,10 @@ export interface RestrictedPythonSyntaxLaunch {
 }
 
 export function recognizePythonSyntaxIntent(spec: DraftRunSpec): string | undefined {
-  if (spec.restricted || spec.args.length !== 2 || spec.args[0] !== '-c'
-    || !/^python\d*$/u.test(path.basename(spec.executable)) || spec.args[1].length > 2_048) return undefined;
-  const match = AST_PROPOSAL.exec(spec.args[1]);
+  const argv = argvPartsOf(spec);
+  if (!argv || spec.restricted || argv.args.length !== 2 || argv.args[0] !== '-c'
+    || !/^python\d*$/u.test(path.basename(argv.executable)) || argv.args[1].length > 2_048) return undefined;
+  const match = AST_PROPOSAL.exec(argv.args[1]);
   return match?.[1] ?? match?.[2];
 }
 
@@ -60,6 +62,7 @@ export async function prepareRestrictedPythonSyntax(run: DraftRun, target: strin
   const verified = await inspectBoundary(run.spec, target);
   const spec: DraftRunSpec = {
     ...run.spec,
+    launch: { kind: 'argv', executable: verified.executable, args: parserArgs(target) },
     executable: verified.executable,
     args: parserArgs(target),
     reason: 'Validate one Python source snapshot with ast.parse. / 用 ast.parse 验证单个 Python 文件快照。',
@@ -84,9 +87,9 @@ export async function verifyRestrictedPythonSyntax(run: DraftRun, original: Draf
     || original.sessionId !== run.sessionId || original.agentRunId !== run.agentRunId || original.status !== 'needs_replan'
     || recognizePythonSyntaxIntent(original.spec) !== plan.target || run.spec.cwdUri !== original.spec.cwdUri
     || original.spec.env.length || run.spec.env.length || run.spec.timeoutMs !== Math.min(original.spec.timeoutMs, MAX_TIMEOUT_MS)
-    || JSON.stringify(run.spec.args) !== JSON.stringify(parserArgs(plan.target))) throw changed();
+    || JSON.stringify(argvPartsOf(run.spec)?.args) !== JSON.stringify(parserArgs(plan.target))) throw changed();
   const verified = await inspectBoundary(original.spec, plan.target);
-  if (verified.fingerprint !== plan.boundaryFingerprint || verified.executable !== run.spec.executable
+  if (verified.fingerprint !== plan.boundaryFingerprint || verified.executable !== argvPartsOf(run.spec)?.executable
     || verified.targetUri !== plan.targetUri || hashApprovalText(verified.stdin) !== plan.snapshotHash
     || Buffer.byteLength(verified.stdin) !== plan.snapshotBytes) throw changed();
   return { executable: verified.executable, cwd: verified.cwd, stdin: verified.stdin };
@@ -108,7 +111,7 @@ async function inspectBoundary(spec: DraftRunSpec, target: string) {
   if (!cwdInfo.isDirectory()) throw changed();
   const workspaceRoots = await Promise.all((vscode.workspace.workspaceFolders ?? [])
     .filter(folder => folder.uri.scheme === 'file').map(folder => realpath(folder.uri.fsPath)));
-  const launcher = await resolveExecutable(spec.executable, cwd, createControlledEnvironment([]));
+  const launcher = await resolveExecutable(argvPartsOf(spec)?.executable ?? '', cwd, createControlledEnvironment([]));
   if (!launcher?.trusted || workspaceRoots.some(root => isPathInside(root, launcher.path) || isPathInside(root, launcher.launchPath))
     || !await isKnownPythonLauncher(launcher)) {
     throw new Error('The Python launcher is not a verified installed native interpreter. / Python 启动器未经核实或并非已安装的原生解释器。');

@@ -3,6 +3,7 @@ import { gitReleaseIntent, taskNamesGitRef, type GitReleaseIntent } from './gitT
 import { isExplicitLocalCommitGoal } from './localGitCommit';
 import type { GitReleaseEvidence } from './gitReleaseEvidence';
 import type { DraftRun } from '../shared/types';
+import { argvPartsOf } from '../shared/shellResolve';
 
 export function gitBatchKind(run: DraftRun | undefined) {
   if (!run) return undefined;
@@ -16,7 +17,7 @@ export function gitBatchKind(run: DraftRun | undefined) {
   if (semantics.gitTagCreate) return 'tag';
   const command = semantics.arguments.find(arg => arg.role === 'subcommand')?.value;
   if (semantics.effects.some(effect => ['workspace_write', 'git_mutation', 'arbitrary_code'].includes(effect))) return undefined;
-  if (command === 'diff' && run.spec.args.some(arg => ['--staged', '--cached'].includes(arg))) return 'index';
+  if (command === 'diff' && (argvPartsOf(run.spec)?.args ?? []).some(arg => ['--staged', '--cached'].includes(arg))) return 'index';
   if (command === 'ls-remote') return 'remote_read';
   if (command && ['status', 'log', 'show', 'diff'].includes(command)) return 'read';
   return undefined;

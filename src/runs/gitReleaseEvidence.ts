@@ -6,6 +6,7 @@ import { findSensitiveEvidence } from '../approvals/sensitiveText';
 import { inspectDraftRunScope, type CommandScope } from '../approvals/authorization/commandScope';
 import { checkDraftRunApprovalIdentity } from '../approvals/authorization/executionBoundary';
 import type { DraftRun } from '../shared/types';
+import { argvPartsOf } from '../shared/shellResolve';
 import type { GitRemoteLaunch } from './gitReleaseAuthorization';
 import { prepareGitTransportEnvironment } from './gitTransportEnvironment';
 import { gitReleaseIntent, gitTaskText, isGitInstructionQuotedOrExplanatory, taskNamesGitRef, type GitReleaseIntent } from './gitTaskIntent';
@@ -90,7 +91,7 @@ export async function verifyBlockedGitTag(input: {
   const query = semantics.gitLocalQuery;
   const revision = query?.revisions[0];
   if (subcommand?.value !== 'rev-parse' || query?.kind !== 'revision_parse' || query.revisions.length !== 1
-    || diagnostic.argumentIndex !== subcommand.index + 1 || run.spec.args[subcommand.index + 1] !== '--verify'
+    || diagnostic.argumentIndex !== subcommand.index + 1 || argvPartsOf(run.spec)?.args[subcommand.index + 1] !== '--verify'
     || !revision?.endsWith('^{commit}')) return undefined;
   const name = revision.slice(0, -'^{commit}'.length);
   if (/^(?:[a-f\d]{40}|[a-f\d]{64}|HEAD|FETCH_HEAD|ORIG_HEAD|MERGE_HEAD|CHERRY_PICK_HEAD)$/iu.test(name)

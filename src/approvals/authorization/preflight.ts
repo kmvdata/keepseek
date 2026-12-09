@@ -9,6 +9,7 @@ import { analyzeCommand } from './commandSemantics';
 import { assertCleanDraftEditTarget, inspectDraftEditTarget } from './editTargets';
 import { isPathInside, resolveSelectedProjectRoot } from './pathScope';
 import { getErrorMessage } from '../../shared/errors';
+import { argvPartsOf } from '../../shared/shellResolve';
 
 interface RunAuthorizationRefusal {
   code: 'external_authorization_required' | 'insufficient_launch_evidence' | 'hard_blocked';
@@ -80,13 +81,14 @@ export function evaluateAutomaticRunAuthorization(run: DraftRun, grants: ExactOp
 
 function needsExactNetworkGrant(run: DraftRun, semantics: ReturnType<typeof analyzeCommand>, remoteScope: CommandRemoteInspection): boolean {
   if (remoteScope && semantics.gitRemote) return false; // The Git transport/ref boundary has its own exact grant.
+  const argv = argvPartsOf(run.spec)?.args ?? [];
   const subcommand = semantics.arguments.find(argument => argument.role === 'subcommand')?.value;
-  const loopbackProbe = semantics.program === 'curl' && ['-q', '--disable'].includes(run.spec.args[0])
-    && run.spec.args.slice(1, -1).every(arg => /^(?:-[fsS]+|--fail|--silent|--show-error)$/u.test(arg))
-    && /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/[^\s]*)?$/iu.test(run.spec.args.at(-1) ?? '');
+  const loopbackProbe = semantics.program === 'curl' && ['-q', '--disable'].includes(argv[0])
+    && argv.slice(1, -1).every(arg => /^(?:-[fsS]+|--fail|--silent|--show-error)$/u.test(arg))
+    && /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/[^\s]*)?$/iu.test(argv.at(-1) ?? '');
   return semantics.effects.includes('publish_or_deploy')
     || (!semantics.projectPackageScript && !semantics.projectScript
-      && /^(?:npm|pnpm|yarn|bun)$/u.test(semantics.program) && run.spec.args.includes('publish'))
+      && /^(?:npm|pnpm|yarn|bun)$/u.test(semantics.program) && argv.includes('publish'))
     || (semantics.program === 'git' && ['push', 'fetch', 'pull', 'clone', 'remote', 'ls-remote', 'submodule'].includes(subcommand ?? ''))
     || (!loopbackProbe && (Boolean(semantics.networkTargets?.length)
       || semantics.effects.includes('network') && !semantics.effects.includes('package_install')));
@@ -100,7 +102,7 @@ function inspectProjectRunEligibility(run: DraftRun, scope: CommandScope, semant
       reason: 'Controlled Git transport needs one verified destination and bounded refs. For a rewrite, provide a single explicit --force-with-lease=<ref>:<expected>. / 受控 Git 传输需要唯一可核验的目的地和明确的引用范围。改写时请为单个分支提供 --force-with-lease=<ref>:<expected>。' };
   }
   const packageGlobal = !semantics.projectPackageScript && !semantics.projectScript && /^(?:npm|pnpm|yarn|bun)$/u.test(semantics.program)
-    && run.spec.args.some(arg => /^(?:-[a-z]*g[a-z]*|--global|--location=global)(?:=|$)/u.test(arg) || arg === 'global');
+    && (argvPartsOf(run.spec)?.args ?? []).some(arg => /^(?:-[a-z]*g[a-z]*|--global|--location=global)(?:=|$)/u.test(arg) || arg === 'global');
   if (packageGlobal) return { code: 'hard_blocked',
     reason: 'A global package installation is outside the project. / 全局软件包安装超出当前工程范围。' };
   if (semantics.gitRemote) {

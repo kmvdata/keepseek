@@ -1,4 +1,5 @@
 import type { ApprovalMode, DraftRunSpec } from '../../shared/types';
+import { argvPartsOf } from '../../shared/shellResolve';
 import { analyzeCommand, type CommandSemantics } from './commandSemantics';
 
 /** Version of the persisted deterministic host diagnostic contract.
@@ -60,6 +61,7 @@ export function normalizeCommandCapabilityDiagnostic(value: unknown): CommandCap
 export function analyzeCommandCapability(spec: DraftRunSpec, semantics = analyzeCommand(spec),
   _mode?: ApprovalMode): CommandCapabilityAnalysis {
   const diagnostics: CommandCapabilityDiagnostic[] = [];
+  const argv = argvPartsOf(spec);
   for (const reason of semantics.reasons) {
     if (!['unsupported_program', 'unsupported_option', 'missing_option_value', 'invalid_argv', 'git_commit_argv'].includes(reason.code)) continue;
     const invalid = ['missing_option_value', 'invalid_argv', 'git_commit_argv'].includes(reason.code);
@@ -70,7 +72,7 @@ export function analyzeCommandCapability(spec: DraftRunSpec, semantics = analyze
       phase: 'capability', started: false,
       category: invalid ? 'invalid_argv' : 'capability',
       argumentIndex: reason.argumentIndex,
-      token: reason.argumentIndex === undefined ? undefined : spec.args[reason.argumentIndex],
+      token: reason.argumentIndex === undefined ? undefined : argv?.args[reason.argumentIndex],
       reason: reason.message,
       candidateArgs: semantics.gitReplan?.candidateArgs?.slice(),
       capabilityVersion: COMMAND_CAPABILITY_VERSION, blocking
