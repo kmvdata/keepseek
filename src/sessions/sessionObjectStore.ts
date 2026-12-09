@@ -1,5 +1,6 @@
-import { createHash } from 'node:crypto';
-import { open, unlink } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { open, readFile, rename, unlink } from 'node:fs/promises';
+import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { writeJsonAtomic } from '../shared/atomicStorage';
 import type { ChatMessage, ChatSession } from '../shared/types';
@@ -354,23 +355,68 @@ export class SessionObjectStore {
     if (this.shard.scheme !== 'file') return work(); // outer URI coordinator serializes provider writes
     await vscode.workspace.fs.createDirectory(this.directory());
     const lock = vscode.Uri.joinPath(this.directory(), 'writer.lock').fsPath;
-    let handle;
-    try { handle = await open(lock, 'wx'); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      let owner: { pid: number };
-      try { owner = JSON.parse(new TextDecoder().decode(await vscode.workspace.fs.readFile(vscode.Uri.file(lock)))) as { pid: number }; }
-      catch { throw new Error(`Session writer lock cannot be verified. Close all writers, back up the data and inspect: ${lock}`); }
-      if (!owner || !Number.isSafeInteger(owner.pid) || owner.pid <= 0) throw new Error(`Session writer lock needs inspection: ${lock}`);
-      try { process.kill(owner.pid, 0); throw new Error('Session already has an active writer'); }
-      catch (probe) { if ((probe as NodeJS.ErrnoException).code !== 'ESRCH') throw probe; }
-      // Automatic unlink after an ESRCH probe races another stale-lock
-      // reclaimer: it can remove that process's newly acquired active lock.
-      throw new Error(`Stale session writer lock. Close all writers and back up the data before removing: ${lock}`);
-    }
+    const handle = await this.acquireWriterLock(lock);
     try { await handle.writeFile(JSON.stringify({ pid: process.pid })); await handle.sync(); return await work(); }
     finally { await handle.close(); await unlink(lock); }
   }
+  /** Create the writer lock, or take over one whose recorded owner is provably
+   * gone.
+   *
+   * A window that dies mid-write leaves `writer.lock` behind. Refusing to
+   * reclaim it was not safe-by-default: every persist rewrites every non-empty
+   * session of the workspace, so one abandoned lock made the whole project
+   * unsavable, including a brand new conversation.
+   *
+   * Takeover must not race another reclaimer, so the stale file is *renamed*
+   * away instead of unlinked: `rename` is the only atomic check-and-take
+   * primitive here, and exactly one of several reclaimers can win it. The
+   * winner then re-reads what it took and drops it only when the bytes are
+   * still the ones it judged dead. Anything else was a live writer's lock that
+   * appeared in between, and it is moved back untouched. */
+  private async acquireWriterLock(lock: string): Promise<Awaited<ReturnType<typeof open>>> {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try { return await open(lock, 'wx'); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
+      let raw: string;
+      try { raw = await readFile(lock, 'utf8'); }
+      catch (error) {
+        // The holder released between EEXIST and this read: retry the create.
+        if (isMissing(error)) continue;
+        throw error;
+      }
+      let parsed: unknown;
+      try { parsed = JSON.parse(raw); }
+      catch { throw new Error(`Session writer lock cannot be verified. Close all writers, back up the data and inspect: ${lock}`); }
+      const owner = (parsed as { pid?: unknown } | null)?.pid;
+      if (!Number.isSafeInteger(owner) || (owner as number) <= 0) throw new Error(`Session writer lock needs inspection: ${lock}`);
+      if (!writerGone(owner as number)) throw new Error('Session already has an active writer');
+      const claimed = path.join(path.dirname(lock), `.writer.lock.${randomUUID()}.stale`);
+      try { await rename(lock, claimed); }
+      catch (error) {
+        // Another reclaimer won the claim and owns the retry.
+        if (isMissing(error)) continue;
+        throw error;
+      }
+      let taken: string | undefined;
+      try { taken = await readFile(claimed, 'utf8'); }
+      catch (error) { if (!isMissing(error)) throw error; }
+      if (taken !== raw) {
+        // A live writer recreated the lock while it was inspected: restore it
+        // rather than deleting another process's mutex.
+        await rename(claimed, lock).catch(error => { if (!isMissing(error)) throw error; });
+        throw new Error('Session already has an active writer');
+      }
+      await unlink(claimed).catch(error => { if (!isMissing(error)) throw error; });
+    }
+    throw new Error(`Session writer lock could not be acquired: ${lock}`);
+  }
+}
+/** True only when the OS proves the recorded writer process has exited. Every
+ * other probe outcome keeps the lock: an uncertain probe must never unlock a
+ * writer, and a reused pid still looks alive. */
+function writerGone(pid: number): boolean {
+  try { process.kill(pid, 0); return false; }
+  catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH'; }
 }
 /** The node FileSystemProvider rethrows raw node errors without `code`, so a
  * vanished shard is identified by its message exactly as by its coded form. */
