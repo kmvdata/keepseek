@@ -1121,6 +1121,11 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   private pendingDraftRunOutputEvent: DraftRunStoreEvent | undefined;
   private draftRunAutoContinueTimer: ReturnType<typeof setTimeout> | undefined;
   private draftRunAutoContinueInFlight = false;
+  /** Which conversation owns the in-flight host continuation. The flag itself is
+   * host-wide (it serializes continuations), but only the owning conversation may
+   * treat it as "I am busy": a background continuation must never block a user
+   * submission in another conversation. */
+  private draftRunAutoContinueSessionId: string | undefined;
   /**
    * Conflict regeneration budget, keyed by session + task + URI.
    *
@@ -6628,7 +6633,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   private canStartDraftRunForSession(sessionId: string): boolean {
     return this.sessionReady && this.approvalDataReady
       && !this.activeDraftRunId && !this.draftRunBatches?.locked
-      && !this.draftRunAutoContinueInFlight && !this.hasActiveBackgroundRun()
+      && !(this.draftRunAutoContinueInFlight && this.draftRunAutoContinueSessionId === sessionId)
+      && !this.hasActiveBackgroundRun()
       && !this.interactions.currentFor(sessionId) && !this.sessionFacilitiesInUse(sessionId);
   }
 
@@ -7751,8 +7757,9 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     const reason = this.draftRunBatchContinuationBlocker(batch.sessionId);
     if (reason) { this.draftRunBatches.wait(reason); return; }
     this.draftRunAutoContinueInFlight = true;
+    this.draftRunAutoContinueSessionId = batch.sessionId;
     const operation = this.interactions.begin('continuation', batch.sessionId, 'preparing_task');
-    if (!operation) { this.draftRunAutoContinueInFlight = false; return; }
+    if (!operation) { this.draftRunAutoContinueInFlight = false; this.draftRunAutoContinueSessionId = undefined; return; }
     this.postState();
     try {
       await this.draftRunBatches.continueOnce({
@@ -7780,6 +7787,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     } finally {
       this.interactions.finish(operation);
       this.draftRunAutoContinueInFlight = false;
+      this.draftRunAutoContinueSessionId = undefined;
       this.postState();
       // A drain requested during the attempt is handed back, never dropped.
       if (this.draftRunAutoContinueDeferred) this.scheduleDraftRunAutoContinuation();
@@ -8879,13 +8887,20 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     // detached continuation elsewhere.
     const targetBusy = targetSessionId === this.sessionStore.activeSessionId
       ? this.isBusy : this.isBusyFor(targetSessionId);
-    if (targetBusy || this.activeDraftRunId || this.activeChangeActions?.size
+    // A background run in another conversation is not this conversation's busy
+    // state. Only the target's own command / host-continuation slot may refuse a
+    // submission; otherwise creating a new session while an old task continues
+    // would silently drop the first message.
+    const targetCommandActive = Boolean(this.activeDraftRunId && this.activeDraftRunSessionId === targetSessionId);
+    const targetContinuationInFlight = this.draftRunAutoContinueInFlight
+      && this.draftRunAutoContinueSessionId === targetSessionId;
+    if (targetBusy || targetCommandActive || this.activeChangeActions?.size
       || (promptTurnIncoming && this.approveAllInFlight)
-      || (!inheritedOperation && this.draftRunAutoContinueInFlight)
+      || (!inheritedOperation && targetContinuationInFlight)
       || (this.hasActiveBackgroundRun() && !incoming?.backgroundRunId)
       || (this.interactions.currentFor(targetSessionId) && !this.interactions.owns(inheritedOperation))) return;
     if (!incoming?.draftRunBatch && this.draftRunBatches?.locked) return;
-    if (incoming?.replaceMessageId && (this.draftRunAutoContinueInFlight || this.hasActiveBackgroundRun())) return;
+    if (incoming?.replaceMessageId && (targetContinuationInFlight || this.hasActiveBackgroundRun())) return;
     // This reservation is synchronous: even an already-resolved context promise
     // yields, so taking it after await would permit duplicate submissions.
     const operation = inheritedOperation ?? this.interactions.begin('task', targetSessionId, 'preparing_task');
@@ -11718,10 +11733,12 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     this.draftRunAutoContinueInFlight = true;
+    this.draftRunAutoContinueSessionId = session.id;
     const operation = this.interactions.begin('continuation', session.id, 'preparing_task');
     if (!operation) {
       this.draftRuns.releaseAutoContinuationClaim(claim.sessionId, claim.agentRunId);
       this.draftRunAutoContinueInFlight = false;
+      this.draftRunAutoContinueSessionId = undefined;
       return;
     }
     this.postState();
@@ -11755,6 +11772,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     } finally {
       this.interactions.finish(operation);
       this.draftRunAutoContinueInFlight = false;
+      this.draftRunAutoContinueSessionId = undefined;
       this.postState();
       // A drain requested during the attempt is handed back, never dropped.
       if (this.draftRunAutoContinueDeferred) this.scheduleDraftRunAutoContinuation();
