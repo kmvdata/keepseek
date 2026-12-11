@@ -1056,6 +1056,27 @@ export class DraftRunStore {
     this.schedulePersist();
   }
 
+  /**
+   * Give back a continuation claim that was never consumed.
+   *
+   * A claim is fail-closed across a restart on purpose, but inside this host a
+   * boundary that refused to start (the owning conversation was no longer in
+   * view while the claim was being persisted) must not spend the only
+   * continuation the settled command will ever get. Nothing is authorized here:
+   * a later claim re-runs the same content checks.
+   */
+  public releaseAutoContinuationClaim(sessionId: string, agentRunId: string): void {
+    let changed = false;
+    for (const run of this.draftRuns.values()) {
+      if (run.sessionId !== sessionId || run.agentRunId !== agentRunId || !run.autoContinueClaimedAt) continue;
+      run.autoContinueClaimedAt = undefined;
+      run.updatedAt = new Date().toISOString();
+      this.emitState(run);
+      changed = true;
+    }
+    if (changed) this.schedulePersist();
+  }
+
   public validateApprovalBoundary(id: string, authorizedUris: ReadonlySet<string>, expectedSpecHash: string): DraftRun {
     const run = this.draftRuns.get(id);
     if (!run || isHistoryInactive(run) || run.status !== 'pending' || !hasNeverDispatched(run)
@@ -1065,11 +1086,13 @@ export class DraftRunStore {
   }
 
   /**
-   * Claims exactly one settled DraftRun batch for automatic continuation.
-   * The in-memory claim happens synchronously; callers must await `persisted`
-   * before starting a model request. A stored claim is fail-closed after restart.
+   * The settled, unclaimed batch a continuation would serve, without claiming it.
+   *
+   * Used to decide whether a conversation is a candidate before its body is
+   * loaded or its interaction slot is touched: claiming is a durable mutation and
+   * must not happen for a session this pass will not serve.
    */
-  public claimReadyAutoContinuation(sessionId: string): DraftRunAutoContinuationClaim | undefined {
+  private findReadyAutoContinuationBatch(sessionId: string): DraftRun[] | undefined {
     const sessionRuns = Array.from(this.draftRuns.values())
       .filter((draftRun) => draftRun.sessionId === sessionId && !isHistoryInactive(draftRun));
     if (sessionRuns.some((draftRun) => !TERMINAL_STATUSES.has(draftRun.status))) {
@@ -1081,13 +1104,27 @@ export class DraftRunStore {
       batch.push(draftRun);
       batches.set(draftRun.agentRunId, batch);
     }
-    const readyBatch = Array.from(batches.values())
+    return Array.from(batches.values())
       .filter((batch) => batch.some((draftRun) => draftRun.autoContinueRequested === true)
         && batch.every((draftRun) => TERMINAL_STATUSES.has(draftRun.status))
         && batch.every((draftRun) => !draftRun.autoContinueClaimedAt)
         && batch.every((draftRun) => draftRun.status !== 'cancelled')
         && batch.some((draftRun) => !draftRun.resultBoundMessageId))
       .sort((left, right) => left[0]!.createdAt.localeCompare(right[0]!.createdAt))[0];
+  }
+
+  /** True when the session has a continuation a host pass could start now. */
+  public hasReadyAutoContinuation(sessionId: string): boolean {
+    return this.findReadyAutoContinuationBatch(sessionId) !== undefined;
+  }
+
+  /**
+   * Claims exactly one settled DraftRun batch for automatic continuation.
+   * The in-memory claim happens synchronously; callers must await `persisted`
+   * before starting a model request. A stored claim is fail-closed after restart.
+   */
+  public claimReadyAutoContinuation(sessionId: string): DraftRunAutoContinuationClaim | undefined {
+    const readyBatch = this.findReadyAutoContinuationBatch(sessionId);
     if (!readyBatch) {
       return undefined;
     }
