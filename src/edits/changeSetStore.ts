@@ -308,6 +308,22 @@ export class ChangeSetStore {
     );
   }
 
+  /** Whether this session's stored drafts are already visible in memory. */
+  public isSessionLoaded(sessionId: string): boolean {
+    return this.loadedSessionIds.has(sessionId);
+  }
+
+  /**
+   * Cheap storage-index answer: this session still owns runtime draft state.
+   *
+   * Used only to decide whether an unloaded session is worth reading at all. It
+   * deliberately says nothing about status (the shard is what holds it), so it
+   * must never be read as "a draft is pending".
+   */
+  public hasStoredRuntimeForSession(sessionId: string): boolean {
+    return this.storageIndex.entries.some((entry) => entry.kind === 'runtime' && entry.sessionId === sessionId);
+  }
+
 
   public async loadSession(sessionId: string): Promise<void> {
     if (!sessionId || this.loadedSessionIds.has(sessionId)) return;

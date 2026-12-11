@@ -134,6 +134,27 @@ export class ChatSessionStore {
     return this.sessions.find(session => session.id === sessionId && this.isInCurrentWorkspace(session));
   }
 
+  /**
+   * Make one session body resident without changing the active conversation.
+   *
+   * A project-wide decision (approve-all, a queued click) must be able to serve
+   * a conversation the user is not reading, including one that was compacted out
+   * of memory or never loaded since startup. Callers pass only sessions they have
+   * already proven carry pending work, so this never hydrates a whole history.
+   */
+  public async ensureResidentSession(sessionId: string): Promise<ChatSession | undefined> {
+    const resident = this.getSessionById(sessionId);
+    if (resident) return resident;
+    if (!sessionId) return undefined;
+    try {
+      return await this.loadSessionById(sessionId, true);
+    } catch {
+      // A failed read is not a deletion: the caller records it and leaves the
+      // draft pending instead of pretending the conversation holds no work.
+      return undefined;
+    }
+  }
+
   /** Call at a user action boundary; a stale idle window must not reuse deleted
    * proposals, approvals or a conversation removed by another process. */
   public async assertSessionWritable(sessionId = this.activeSessionIdValue): Promise<void> {

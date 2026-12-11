@@ -28,6 +28,13 @@ export type { SessionRunEvidence, SessionRunStatusDismissal } from '../sessions/
  * answer: `recoveryBlocker()` reports "Task already completed" for a finished
  * checkpoint, so a completed run carries a blocker that must never outrank its
  * own conclusion. A row whose last run concluded stays green.
+ *
+ * A restart is a boundary, not a conclusion. Checkpoints, archived summaries and
+ * persisted pending drafts written by the previous extension host are still the
+ * recovery state this window must honour, but they describe work this window never
+ * ran: `currentLaunchSessionIds` tells the projection which sessions have written
+ * run evidence since this launch, and a session that has not is left idle instead
+ * of inheriting the last launch's colour.
  */
 export type SessionRunStatusKind = 'running' | 'waiting' | 'failed' | 'stopped' | 'completed' | 'idle';
 
@@ -76,6 +83,18 @@ export interface SessionRunStatusInput {
    * `readLastRun` returns `undefined`; live messages stay authoritative.
    */
   durableStatus?: ReadonlyMap<string, ChatSessionSummary['runStatus']>;
+  /**
+   * Sessions that recorded run evidence in the current extension-host launch.
+   *
+   * Omitting the set keeps the historical behaviour: every durable conclusion
+   * counts. Supplying it makes the launch the boundary — a session absent from it
+   * projects idle instead of inheriting a conclusion, a durable summary or
+   * persisted pending work from an earlier launch. Live signals
+   * (`runningSessionIds`, `backgroundRun`, `liveFailures`) come from host memory
+   * and are therefore never gated, and nothing durable is written or discarded:
+   * checkpoints, archives and pending drafts stay exactly as recovery needs them.
+   */
+  currentLaunchSessionIds?: ReadonlySet<string>;
 }
 
 /**
@@ -94,11 +113,15 @@ export function projectSessionRunStatuses(
   for (const sessionId of input.sessionIds) {
     if (!sessionId) continue;
     const background = input.backgroundRun?.sessionId === sessionId ? input.backgroundRun.status : undefined;
-    const lastRun = input.readLastRun(sessionId);
+    // Evidence written before this launch is recovery state, not this window's
+    // history, so nothing durable may describe the row until the session writes
+    // run evidence again. Live observations are host memory and always count.
+    const launchFresh = launchEvidenceVisible(input, sessionId);
+    const lastRun = launchFresh ? input.readLastRun(sessionId) : undefined;
     // A conversation that is not resident has no message array to read, so the
     // index entry carries the same conclusion in summary form. It is a fallback,
     // never an override: resident messages stay authoritative.
-    const durable = lastRun ? undefined : input.durableStatus?.get(sessionId);
+    const durable = lastRun || !launchFresh ? undefined : input.durableStatus?.get(sessionId);
     const failure = input.liveFailures?.get(sessionId);
     const durableSource: SessionRunStatusView['source'] = lastRun?.source === 'archive' ? 'archive' : 'checkpoint';
     const updatedAt = lastRun?.updatedAt ?? durable?.updatedAt;
@@ -109,7 +132,7 @@ export function projectSessionRunStatuses(
       continue;
     }
 
-    const waiting = waitingDetail(background, lastRun, input.awaitingUserSessionIds?.has(sessionId) === true);
+    const waiting = waitingDetail(background, lastRun, launchFresh && input.awaitingUserSessionIds?.has(sessionId) === true);
     const durableWaiting = durable?.kind === 'waiting';
     if (waiting || durableWaiting) {
       const detail = waiting ?? durable?.detail;
@@ -161,4 +184,15 @@ function waitingDetail(
   if (lastRun && lastRun.blocker && lastRun.status !== 'completed') return lastRun.blocker;
   if (awaitingUser) return 'pending_user_action';
   return undefined;
+}
+
+/**
+ * True while this session may still show evidence it recorded before this launch.
+ *
+ * The boundary is opt-in: a caller that omits `currentLaunchSessionIds` keeps the
+ * historical behaviour, because only the caller knows when a launch began.
+ */
+function launchEvidenceVisible(input: SessionRunStatusInput, sessionId: string): boolean {
+  const live = input.currentLaunchSessionIds;
+  return !live || live.has(sessionId);
 }

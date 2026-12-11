@@ -538,6 +538,10 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
    * last checkpoint, and never writes, approves or reorders anything. Only the
    * current workspace's summary ids are projected; another workspace's entry has
    * no message body here, so it stays unprojected instead of inventing a status.
+   *
+   * Evidence from an earlier launch is gated by `launchRunEvidenceSessions`: a new
+   * window lists every conversation as idle until that conversation writes a
+   * checkpoint again, while the recovery state itself is never touched.
    */
   private sessionRunStatusViews(): Record<string, SessionRunStatusView> {
     const backgroundRun = this.backgroundRunCoordinator.getActiveRun();
@@ -557,6 +561,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       awaitingUserSessionIds: new Set(sessionIds.filter(sessionId => this.sessionAwaitsUser(sessionId))),
       liveFailures: this.sessionRunFailures,
       durableStatus,
+      currentLaunchSessionIds: this.launchRunEvidenceSessions,
       readLastRun: (sessionId) => this.readLastRunObservation(sessionId)
     });
   }
@@ -731,6 +736,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
    * discarded and commands are rejected, never approved.
    */
   private async stopSessionRunWork(sessionId: string): Promise<void> {
+    // A pending decision for this session dies with the work it was meant to run.
+    this.queuedDraftRunApprovals.delete(sessionId);
     //  Commands. The batch and the executor are host-wide, so the batch may only
     //    be cancelled when it belongs to this session, and the running command may
     //    only be cancelled when this session owns it.
@@ -1013,6 +1020,16 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
    * the last checkpoint proves. A session's next run clears its mark.
    */
   private readonly sessionRunFailures = new Map<string, { at: string; detail?: string }>();
+  /**
+   * Sessions that recorded run evidence in THIS extension-host launch.
+   *
+   * A reopened window must not re-claim the previous launch's colours, while
+   * checkpoints, archives and pending drafts stay exactly as recovery needs them.
+   * This set is that launch boundary, and `saveAgentCheckpoint()` — the single
+   * writer of new run evidence — is its only producer. A session outside it
+   * projects idle; its first checkpoint puts it back on the normal priority chain.
+   */
+  private readonly launchRunEvidenceSessions = new Set<string>();
   /** Cached last-run message index per session; invalidated by a new message. */
   private readonly lastRunIndex = new Map<string, { messages: readonly ChatMessage[]; length: number; index: number }>();
   private activeDraftRunId: string | undefined;
@@ -1124,6 +1141,23 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   private approveAllTrigger: ApproveAllTrigger = 'manual';
   /** A drain request arrived while an approval phase owned the slot; its release reschedules. */
   private draftRunAutoContinueDeferred = false;
+  /**
+   * A user's explicit command approval that arrived while the host could not
+   * start it yet, keyed by session.
+   *
+   * The click is the user's decision, so losing it silently is the bug: the card
+   * showed "awaiting approval" with nothing left to press and the session stayed
+   * busy. The decision is bound to `draftRunId + specHash` exactly like an
+   * immediate click and is re-validated when it runs; nothing is persisted.
+   */
+  private readonly queuedDraftRunApprovals = new Map<string, {
+    draftRunId: string;
+    specHash: string;
+    autoContinue: boolean;
+    requestedAt: number;
+  }>();
+  /** A queued click older than this is stale: the user has long moved on. */
+  private readonly QUEUED_DRAFT_RUN_APPROVAL_TTL_MS = 10 * 60_000;
   /** Drafts whose deferral/rejection was already recorded, keyed by (id, gate). */
   private readonly approveAllDeferredNoted = new Set<string>();
   /**
@@ -2615,6 +2649,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
           if (this.sessionStore.approvalMode === message.mode) return;
           // Every mode transition revokes queued effects and unconsumed authority.
           this.draftRunBatches?.cancel();
+          // A remembered click is unconsumed authority: a mode change spends it.
+          this.queuedDraftRunApprovals.clear();
           this.externalAuthorizationEpoch = (this.externalAuthorizationEpoch ?? 0) + 1;
           this.externalEffectGrants?.clear();
           this.authorizedExternalExecutionUris?.clear();
@@ -2979,24 +3015,26 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         if (this.draftRunBatches.state?.operationId === message.operationId) this.abortPrompt();
         return;
       case 'approveDraftRun':
-        if (!this.interactionSnapshot(this.stateRevision).canSubmit) { this.postState({ immediate: true }); return; }
-        if (normalizeApprovalMode(this.sessionStore.getActiveSession().approvalMode) !== 'ask') return;
-        if (this.isBusy || this.isStartingRun || this.activeDraftRunId || this.draftRunBatches?.locked
-          || this.draftRunAutoContinueInFlight || this.hasActiveBackgroundRun()) {
-          vscode.window.showInformationMessage(this.t('draftRunApprovalBusy'));
-          this.postState();
-          return;
-        }
+        if (normalizeApprovalMode(this.sessionStore.approvalMode) !== 'ask') return;
         {
+          const session = this.sessionStore.getActiveSession();
           const draftRun = this.draftRuns.get(message.id);
           if (!draftRun || draftRun.historyInvalidationId || draftRun.historyOriginUnverified
-            || this.isHeldApprovalTarget(this.sessionStore.getActiveSession(), draftRun.id, draftRun)
+            || this.isHeldApprovalTarget(session, draftRun.id, draftRun)
             || draftRun.specHash !== message.specHash || draftRun.status !== 'pending'
             || draftRun.sessionId !== this.sessionStore.activeSessionId) {
             vscode.window.showErrorMessage(this.language === 'en'
               ? 'The DraftRun command changed or is no longer pending.'
               : 'DraftRun 命令已变化或已不再待确认。');
             this.postState();
+            return;
+          }
+          // A click that cannot run yet is the user's decision, not a no-op. It is
+          // remembered against this exact draft identity and executed at the next
+          // boundary of its own session, so switching conversations while the host
+          // is busy can never leave a command that nobody is allowed to approve.
+          if (!this.canStartDraftRunApproval()) {
+            this.queueDraftRunApproval(draftRun.id, draftRun.specHash, message.autoContinue === true);
             return;
           }
           this.activeDraftRunId = draftRun.id;
@@ -3225,7 +3263,12 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       this.postChangeActionFeedback(message, 'busy', this.t('changeActionBusy'));
       return { ok: false, phase: 'untrusted', reason: 'untrusted_workspace' };
     }
-    if (!this.interactionSnapshot(this.stateRevision).canSubmit) {
+    // The composer's readiness belongs to the conversation it shows. Judging a
+    // foreign session's write by it meant a project-wide pass stalled for as long
+    // as the session in view was loading or running — the same visibility coupling,
+    // one layer down. The owning session's own slot is checked below instead.
+    if (session.id === this.sessionStore.activeSessionId
+      && !this.interactionSnapshot(this.stateRevision).canSubmit) {
       this.postChangeActionFeedback(message, 'busy', this.t('changeActionBusy'));
       return { ok: false, phase: 'slot_unavailable', reason: 'interaction_slot_unavailable' };
     }
@@ -4311,6 +4354,12 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         this.interactions.finish(operation);
         this.postState({ immediate: true, forceFull: true });
       }
+      // Opening a brand-new conversation is a navigation too: the drafts left in
+      // the conversation just closed are served at this boundary, not only when
+      // the user happens to come back to it.
+      if (this.sessionReady && this.approvalDataReady && this.approveAllBoundaryHasWork()) {
+        this.scheduleApproveAllExecution('session_navigation');
+      }
     }
   }
 
@@ -4374,8 +4423,11 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       if (this.interactions.owns(operation)) {
         this.interactions.finish(operation);
         this.postState({ immediate: true, forceFull: true });
-        // A restored or replayed session can carry drafts whose original run never
-        // reached the checkpoint trigger; scan them instead of waiting for it.
+      }
+      // The boundary is the navigation itself, not whoever still owns the
+      // operation: context preparation finishes that operation early on several
+      // paths, and the drafts of the conversation just left must still be served.
+      if (this.sessionReady && this.approvalDataReady && this.approveAllBoundaryHasWork()) {
         this.scheduleApproveAllExecution('session_navigation');
       }
     }
@@ -6464,8 +6516,87 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       : queued && APPROVE_ALL_WINDOW_TRIGGERS.has(queued) ? queued : trigger;
   }
 
-  /** A released interaction slot is a real boundary: deferred applies may run now. */
+  /** True while a user-clicked command may start right now. */
+  private canStartDraftRunApproval(): boolean {
+    return this.interactionSnapshot(this.stateRevision).canSubmit
+      && this.canStartDraftRunForSession(this.sessionStore.activeSessionId);
+  }
+
+  /**
+   * The same question for one named session.
+   *
+   * A queued click may belong to a conversation that is no longer in view, so the
+   * viewed composer's readiness must not decide it; only that session's own slot
+   * and the project-wide single-command rule do.
+   */
+  private canStartDraftRunForSession(sessionId: string): boolean {
+    return this.sessionReady && this.approvalDataReady
+      && !this.activeDraftRunId && !this.draftRunBatches?.locked
+      && !this.draftRunAutoContinueInFlight && !this.hasActiveBackgroundRun()
+      && !this.interactions.currentFor(sessionId) && !this.sessionFacilitiesInUse(sessionId);
+  }
+
+  /**
+   * Remember an approval click that cannot start yet.
+   *
+   * Nothing is authorized here: only the decision and the exact identity it was
+   * made for. Execution still goes through the unchanged funnel, which re-checks
+   * the draft, its spec hash, the workspace and the slot before anything runs.
+   */
+  private queueDraftRunApproval(draftRunId: string, specHash: string, autoContinue: boolean): void {
+    const run = this.draftRuns.get(draftRunId);
+    if (!run || run.status !== 'pending' || run.specHash !== specHash || !run.sessionId) return;
+    this.queuedDraftRunApprovals.set(run.sessionId, { draftRunId, specHash, autoContinue, requestedAt: Date.now() });
+    vscode.window.showInformationMessage(this.t('draftRunApprovalQueued'));
+    this.postState({ immediate: true });
+  }
+
+  /**
+   * Execute the approval a user already gave for one session, if it still applies.
+   *
+   * A changed draft, a rejected/cancelled command or an expired click is dropped
+   * without running anything; only a still-pending draft with the same hash keeps
+   * the decision it was made for.
+   */
+  private flushQueuedDraftRunApprovals(onlySessionId?: string): void {
+    if (!this.queuedDraftRunApprovals.size) return;
+    for (const [sessionId, approval] of [...this.queuedDraftRunApprovals]) {
+      if (onlySessionId && sessionId !== onlySessionId) continue;
+      const run = this.draftRuns.get(approval.draftRunId);
+      const stale = Date.now() - approval.requestedAt > this.QUEUED_DRAFT_RUN_APPROVAL_TTL_MS;
+      if (!run || run.status !== 'pending' || run.specHash !== approval.specHash
+        || run.sessionId !== sessionId || stale
+        || normalizeApprovalMode(this.sessionStore.approvalMode) !== 'ask'
+        || !this.sessionStore.getSessionById(sessionId)) {
+        this.queuedDraftRunApprovals.delete(sessionId);
+        continue;
+      }
+      if (!this.canStartDraftRunForSession(sessionId)) return;
+      this.queuedDraftRunApprovals.delete(sessionId);
+      const session = this.sessionStore.getSessionById(sessionId);
+      if (!session) continue;
+      this.activeDraftRunId = run.id;
+      this.activeDraftRunSessionId = sessionId;
+      this.setAgentActivity({ base: 'executing', phase: 'running_draft_run', toolName: 'keepseek_run_draft', detail: run.spec.reason });
+      this.postState();
+      void this.executeApprovedDraftRun(run.id, approval.autoContinue, session, true);
+      // One command at a time project-wide: later approvals run at the next boundary.
+      return;
+    }
+  }
+
+  /**
+   * A released interaction slot is a real boundary: deferred applies may run now.
+   *
+   * The pass it unblocks is project-wide, so it must not be gated on the session
+   * that happened to release the slot. Navigation re-targets its operation to the
+   * destination, which is exactly how the work left behind in the session the user
+   * navigated AWAY from used to be dropped: the releasing session had no drafts,
+   * the trigger was refused, and nothing else ever arrived.
+   */
   private onInteractionReleased(event: { sessionId: string; taskSlotFree: boolean }): void {
+    // A queued user approval belongs to the session that just became free.
+    this.flushQueuedDraftRunApprovals(event.sessionId);
     if (!event.taskSlotFree) return;
     // Startup/navigation release happens before the approval stores are readable.
     if (!this.sessionReady || !this.approvalDataReady) return;
@@ -6474,11 +6605,10 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     // can finish while the user reads another conversation, so the released
     // session's own policy and its own pending work decide here  never the
     // composer that happens to be on screen.
-    if (!this.sessionStore.getSessionById(event.sessionId) || !this.isApproveAllPolicy()) return;
+    if (!this.isApproveAllPolicy()) return;
     // Only schedule when there is something a pass could actually do; otherwise a
     // release per finished run would fill the ledger with "nothing to do" noise.
-    if (!this.changeSets?.hasPendingForSession(event.sessionId)
-      && !this.draftRuns?.hasPendingForSession(event.sessionId)) return;
+    if (!this.approveAllBoundaryHasWork()) return;
     this.scheduleApproveAllExecution('slot_released');
   }
 
@@ -6499,6 +6629,9 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     // what makes a draft prepared before such a turn writable again: nothing else
     // marks the end of a turn.
     this.promptOnlyTurns.delete(sessionId);
+    // A user's approval click that arrived while this session's run owned the slot
+    // is executed here. The decision was already taken; only the boundary was missing.
+    this.flushQueuedDraftRunApprovals(sessionId);
     if (!this.sessionStore.getSessionById(sessionId) || !this.isApproveAllPolicy()) return;
     if (!this.sessionHasPendingApproveAllWork(sessionId)) return;
     this.scheduleApproveAllExecution('run_end');
@@ -6753,6 +6886,10 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       this.approveAllDeferredNoted.clear();
       this.approveAllWaitRepeats.clear();
     }
+    // File drafts of a conversation that was never opened are still only on disk.
+    // Read them before judging what the project has pending, so the pass serves
+    // them instead of reporting "nothing to do" until the user visits that session.
+    await this.warmApproveAllDraftStores();
     const viewed = this.sessionStore.getActiveSession();
     const viewedIsApproveAll = this.isApproveAllPolicy();
     const outcomes: ApproveAllUnitResult[] = [];
@@ -6908,7 +7045,10 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   private async drainApproveAllForeignBatch(trigger: ApproveAllTrigger): Promise<ApproveAllUnitResult[]> {
     const outcomes: ApproveAllUnitResult[] = [];
     const visited = new Set<string>();
-    for (const session of this.approveAllProjectTargets(trigger).sessions) {
+    const targets = await this.approveAllProjectTargets(trigger);
+    // A session whose body had to be loaded is a real target for the very pass
+    // that loaded it: that is what removes "only served after I open it".
+    for (const session of targets.sessions) {
       if (session.id === this.sessionStore.activeSessionId || visited.has(session.id)) continue;
       visited.add(session.id);
       // One unit per session per pass; the write or command it performs emits its
@@ -6940,7 +7080,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
    * sessions of this pass. That is intended: the queue order, not a lock held
    * across the whole pass, is what guarantees fairness.
    */
-  private approveAllProjectTargets(trigger: ApproveAllTrigger): { sessions: ChatSession[]; pendingWithoutBody: string[] } {
+  private async approveAllProjectTargets(trigger: ApproveAllTrigger):
+  Promise<{ sessions: ChatSession[]; pendingWithoutBody: string[] }> {
     // Queue order is the fairness authority, and it already lists exactly the
     // sessions that hold history. Reading the summary index here would allocate a
     // projection (and re-sort it) on every pass for no benefit.
@@ -6952,20 +7093,22 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     const pendingWithoutBody: string[] = [];
     for (const entry of queue.entries) {
       if (sessions.length >= APPROVE_ALL_MAX_FOREIGN_SESSIONS) break;
-      const session = this.sessionStore.getSessionById(entry.sessionId);
+      let session = this.sessionStore.getSessionById(entry.sessionId);
       if (!session) {
-        // Compaction keeps only the newest conversations resident, so a queue
-        // entry can name a session whose body is not in memory. Its drafts are
-        // still queryable by id, so the boundary is recorded instead of being
-        // mistaken for "nothing to do"  and no history is hydrated just to look.
-        if (this.changeSets.hasPendingForSession(entry.sessionId)
-          || this.draftRuns.hasPendingForSession(entry.sessionId)) {
-          pendingWithoutBody.push(entry.sessionId);
-          const key = `${entry.sessionId}\u0000session_not_loaded`;
-          if (!this.approveAllDeferredNoted.has(key)) {
-            this.approveAllDeferredNoted.add(key);
-            this.recordApproveAllGate('not_applicable', trigger, { reason: `session_not_loaded:${entry.sessionId}` });
-          }
+        // Compaction (and a fresh startup) keeps only some conversations resident,
+        // so a queue entry can name a session whose body is not in memory. A draft
+        // it still owes must be served anyway: hydrate that one body, and only
+        // after proving it has pending work, so no history is loaded just to look.
+        if (!this.changeSets.hasPendingForSession(entry.sessionId)
+          && !this.draftRuns.hasPendingForSession(entry.sessionId)) continue;
+        session = await this.sessionStore.ensureResidentSession(entry.sessionId);
+      }
+      if (!session) {
+        pendingWithoutBody.push(entry.sessionId);
+        const key = `${entry.sessionId}\u0000session_not_loaded`;
+        if (!this.approveAllDeferredNoted.has(key)) {
+          this.approveAllDeferredNoted.add(key);
+          this.recordApproveAllGate('not_applicable', trigger, { reason: `session_not_loaded:${entry.sessionId}` });
         }
         continue;
       }
@@ -7001,6 +7144,49 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     if (this.projectHasPendingApproveAllWork()) return true;
     const viewed = this.sessionStore.getActiveSession();
     return this.isApproveAllPolicy() && this.sessionHasPendingApproveAllWork(viewed.id);
+  }
+
+  /**
+   * Does any boundary still owe a pass something?
+   *
+   * Adds the one case `projectHasPendingApproveAllWork` cannot see: a session
+   * whose file drafts are still only on disk. Reading that session is what makes
+   * its pending work visible, so the boundary must be allowed to schedule the
+   * pass that reads it. The check itself stays synchronous and index-based, so a
+   * navigation never waits on I/O to decide.
+   */
+  private approveAllBoundaryHasWork(): boolean {
+    if (this.approveAllWorkRemains()) return true;
+    if (!this.isApproveAllPolicy()) return false;
+    const queue = this.sessionStore.getProjectQueue();
+    return Boolean(queue?.entries.some(entry => !this.changeSets.isSessionLoaded(entry.sessionId)
+      && this.changeSets.hasStoredRuntimeForSession(entry.sessionId)));
+  }
+
+  /**
+   * Make the project's stored file drafts visible before a pass judges them.
+   *
+   * A ChangeSet lives in a per-session shard; only the session that was opened is
+   * loaded. Without this step a pass over a project whose drafts belong to a
+   * conversation the user is not reading finds "nothing pending" and the work
+   * waits for a visit  the visibility dependency this pass exists to remove.
+   * The shard read is cached per session, and only sessions the storage index says
+   * own runtime draft state are read at all.
+   */
+  private async warmApproveAllDraftStores(): Promise<void> {
+    if (!this.isApproveAllPolicy()) return;
+    const queue = this.sessionStore.getProjectQueue();
+    if (!queue?.entries.length) return;
+    for (const entry of queue.entries) {
+      if (this.changeSets.isSessionLoaded(entry.sessionId)) continue;
+      if (!this.changeSets.hasStoredRuntimeForSession(entry.sessionId)) continue;
+      try {
+        await this.changeSets.loadSession(entry.sessionId);
+      } catch {
+        // An unreadable shard is not pending work: the draft stays pending and the
+        // next boundary retries, exactly as an unreadable session body does.
+      }
+    }
   }
 
 
@@ -7260,6 +7446,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       }, { post: false });
       this.postState();
       if (historyUse) await this.releaseHistorySessionUse(session.id, historyUse);
+      // The command slot is free again: a decision that was waiting for it runs now.
+      if (!this.activeDraftRunId) this.flushQueuedDraftRunApprovals();
     }
   }
 
@@ -8136,6 +8324,9 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
 
   private async saveAgentCheckpoint(session: ChatSession, message: ChatMessage, checkpoint: RunCheckpoint): Promise<void> {
     if (!this.isCurrentHistoryMessage(session, message)) return;
+    // This session now owns run evidence of the current launch, so its durable
+    // conclusion may describe a history row again (see `sessionRunStatusViews`).
+    this.launchRunEvidenceSessions.add(session.id);
     if (++this.checkpointActivityDepth === 1) this.checkpointActivityTimer = setTimeout(() => {
       if (this.sessionStore.activeSessionId !== session.id) return;
       this.checkpointActivityPrevious = { ...this.agentActivity };

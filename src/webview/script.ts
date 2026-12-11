@@ -3728,9 +3728,14 @@ ${conversationsSessionListFragment.source}
           : draftRun.status === 'needs_replan' ? 'draftRunCloneForCorrectionHint' : 'draftRunCloneHint');
       }
       var allowWhileBusy = action === 'cancelDraftRun' || action === 'cancelDraftRunBatch' || action === 'openDraftRunTerminal';
+      // An approval decision is the user's answer to the card that is on screen.
+      // Hiding or disabling it while a run is in flight is what left a session
+      // showing "awaiting approval" with nothing to press after a session switch;
+      // the host records the decision and runs it at its own next boundary.
+      var approvalDecision = action === 'approveDraftRun' || action === 'rejectDraftRun';
       button.disabled = Boolean(forceDisabled)
-        || (!state.startup?.sideEffectsReady && action !== 'openDraftRunTerminal')
-        || (Boolean(state.isBusy) && !allowWhileBusy)
+        || (!state.startup?.sideEffectsReady && !approvalDecision && action !== 'openDraftRunTerminal')
+        || (Boolean(state.isBusy) && !allowWhileBusy && !approvalDecision)
         || actionPending
         || (action === 'approveDraftRun' && pendingDraftRunApprovals.has(String(draftRun.id || '')));
       return button;
