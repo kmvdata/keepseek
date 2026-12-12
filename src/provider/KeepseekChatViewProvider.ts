@@ -3639,7 +3639,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         this.scheduleRunContextRefresh(targetUris);
         await this.handleAppliedRepairEdits(result.appliedEditIds);
       }
-      this.showChangeSetFailures(result.failed);
+      this.showChangeSetFailures(result.failed, ownerSession);
       const failed = result.failed.length > 0 && result.appliedEditIds.length === 0;
       reason = failed ? result.failed[0]?.error : undefined;
       if (!failed) this.conflictRegenerationBudget.clear();
@@ -3986,7 +3986,9 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
-  private showChangeSetFailures(failures: readonly ChangeSetApplyFailure[] | undefined): void {
+  private showChangeSetFailures(failures: readonly ChangeSetApplyFailure[] | undefined,
+    ownerSession?: ChatSession
+  ): void {
     if (!failures?.length) {
       return;
     }
@@ -3994,10 +3996,13 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       .slice(0, 3)
       .map((failure) => `${failure.label}: ${failure.error}`)
       .join('\n');
-    vscode.window.showWarningMessage(this.t('changeSetOperationFailed', {
-      count: failures.length,
-      details
-    }));
+    // A failure of another conversation still deserves a warning, but this window
+    // shows a different one: name the owner so it cannot read as this chat's error.
+    const owner = ownerSession && ownerSession.id !== this.sessionStore.activeSessionId ? ownerSession : undefined;
+    const title = owner ? (owner.customTitle || owner.title).trim() : '';
+    vscode.window.showWarningMessage(title
+      ? this.t('changeSetOperationFailedInSession', { title, count: failures.length, details })
+      : this.t('changeSetOperationFailed', { count: failures.length, details }));
   }
 
   private async confirmDeleteApply(targets: readonly PendingDeleteTarget[]): Promise<boolean> {
@@ -7192,7 +7197,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     }
     const pending = this.changeSets.hasPendingForSession(session.id)
       ? this.changeSets.toWebviewState(session.id)
-        .filter(item => item.files.some(file => APPROVE_ALL_APPLICABLE.has(file.status)))
+        .filter(item => item.files.some(file => APPROVE_ALL_APPLICABLE.has(file.status))
+          && !this.approveAllDraftWaitsForUser(item.id))
       : [];
     const set = pending.find(item => !this.approveAllAttempted.has(item.id));
     if (set) {
@@ -7214,7 +7220,12 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         // scheduled by whichever operation still owns the slot.
       } else {
         const gate = outcome.rejection ? this.gateForChangeActionRejection(outcome.rejection.phase) : 'preflight_failed';
-        const reason = outcome.reason ?? outcome.rejection?.reason ?? 'not_applied';
+        // A stale base will not become writable on the next boundary: the draft was
+        // prepared against content that is gone. Record it as a terminal conflict so
+        // later windows stop re-attempting it and the card's manual entry is the
+        // only path left (one regeneration per file is still offered separately).
+        const conflict = (outcome.failed ?? []).some(failure => failure.conflict);
+        const reason = conflict ? 'draft_conflict' : outcome.reason ?? outcome.rejection?.reason ?? 'not_applied';
         this.noteApproveAllStop(set.id, gate, trigger, reason);
         // One boundary, one attempt: no retry inside this pass, no back-off storm.
         this.warnApproveAllBlocked(set.id, gate, set.files.map(file => file.label).join(', ') || set.id,
@@ -7229,7 +7240,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       this.noteApproveAllDraftOnce(pending[0].id, 'deferred_to_boundary', trigger, 'attempted_in_this_window');
     }
     const next = this.draftRuns.toWebviewState(session.id).find(run => run.status === 'pending'
-      && run.sessionId === session.id && !this.approveAllAttempted.has(run.id));
+      && run.sessionId === session.id && !this.approveAllAttempted.has(run.id)
+      && !this.approveAllDraftWaitsForUser(run.id));
     if (next) {
       this.approveAllAttempted.add(next.id);
       // The enclosing pass already holds `approveAllInFlight`; toggling it here
@@ -7389,6 +7401,22 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   /**
+   * A draft that already spent its automatic chances waits for the user.
+   *
+   * A stale base (`draft_conflict`), an exhausted wait budget (`wait_exhausted`)
+   * or a campaign that never advanced (`stalled_without_attempt`) will not become
+   * writable at the next boundary, so a new window (navigation, run end, mode
+   * switch) must not re-attempt it and re-report the same failure. The stop stays
+   * on the card, which is also where the manual entry lives. Waits
+   * (`not_queue_head`, `slot_unavailable`, `deferred_to_boundary`) are not
+   * terminal: they are retried by design.
+   */
+  private approveAllDraftWaitsForUser(draftId: string): boolean {
+    const reason = this.approveAllStops.get(draftId)?.reason;
+    return reason === 'draft_conflict' || reason === 'wait_exhausted' || reason === 'stalled_without_attempt';
+  }
+
+  /**
    * Does any boundary still owe a pass something?
    *
    * Adds the one case `projectHasPendingApproveAllWork` cannot see: a session
@@ -7475,7 +7503,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
 
     const set = this.changeSets.toWebviewState(session.id)
       .find(item => item.files.some(file => APPROVE_ALL_APPLICABLE.has(file.status))
-        && !this.approveAllAttempted.has(item.id));
+        && !this.approveAllAttempted.has(item.id)
+        && !this.approveAllDraftWaitsForUser(item.id));
     if (set) {
       this.approveAllBlocked.delete(set.id);
       this.approveAllAttempted.add(set.id);
@@ -7491,7 +7520,10 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         return 'deferred';
       }
       const gate = outcome.rejection ? this.gateForChangeActionRejection(outcome.rejection.phase) : 'preflight_failed';
-      const reason = outcome.reason ?? outcome.rejection?.reason ?? 'not_applied';
+      // Same terminal marker as the viewed-session drain: a stale base is not
+      // retried by the next window.
+      const conflict = (outcome.failed ?? []).some(failure => failure.conflict);
+      const reason = conflict ? 'draft_conflict' : outcome.reason ?? outcome.rejection?.reason ?? 'not_applied';
       this.noteApproveAllStop(set.id, gate, trigger, reason);
       this.warnApproveAllBlocked(set.id, gate, set.files.map(file => file.label).join(', ') || set.id,
         gate === 'not_queue_head' ? reason : undefined);
@@ -7502,7 +7534,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     // project-level decision, and executing it only once its session is opened is
     // exactly the visibility dependency this pass removes.
     const run = this.draftRuns.toWebviewState(session.id).find(item => item.status === 'pending'
-      && item.sessionId === session.id && !this.approveAllAttempted.has(item.id));
+      && item.sessionId === session.id && !this.approveAllAttempted.has(item.id)
+      && !this.approveAllDraftWaitsForUser(item.id));
     if (!run) return 'none';
     // The owner is running its own task; its command waits for that boundary.
     // Only live facilities count: a session whose command *is* this pending draft
