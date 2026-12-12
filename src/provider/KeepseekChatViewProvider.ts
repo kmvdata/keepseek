@@ -586,6 +586,27 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   /**
+   * True when an in-flight file action belongs to this conversation.
+   *
+   * `activeChangeActions` is host-wide because one Apply owns the workspace, but
+   * only the conversation that started it may look busy: another conversation
+   * must stay editable and sendable while it finishes. An entry without an owner
+   * operation is treated as global, because the safe direction is to wait.
+   */
+  private activeChangeActionBelongsTo(sessionId: string): boolean {
+    for (const key of this.activeChangeActions) {
+      const owner = this.changeInteractionOperations?.get(key);
+      if (!owner || owner.sessionId === sessionId) return true;
+    }
+    return false;
+  }
+
+  /** True when the running command batch belongs to this conversation. */
+  private draftRunBatchBelongsTo(sessionId: string): boolean {
+    return this.draftRunBatches?.locked === true && this.draftRunBatches.state?.sessionId === sessionId;
+  }
+
+  /**
    * One display status per listed conversation.
    *
    * Display-only: it reads the run registry, the background coordinator and the
@@ -982,15 +1003,19 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       contextReady: this.runContextReadiness === 'ready' || this.runContextReadiness === 'deferred',
       sessionRecoveryReady: this.sessionRecoveryReady && !sessionStoreFailed,
       // A run in another session is not this session's run: keep this composer idle.
-      mainRunning: this.runBelongsToViewed(sessionId) && this.isBusy, contextRefreshing: this.runContextRefreshInFlight,
+      mainRunning: this.runBelongsToViewed(sessionId) && this.isBusy,
+      // A refresh of another conversation is not this composer's preparation.
+      contextRefreshing: this.runContextRefreshInFlight && this.runContextRefreshSessionId === sessionId,
       // A foreign session's command run must not make this composer look busy.
-      actionRunning: Boolean((this.activeDraftRunId && this.activeDraftRunSessionId === sessionId) || this.activeChangeActions?.size
-        || this.draftRunBatches?.locked),
-      backgroundRunning: this.hasActiveBackgroundRun(),
+      actionRunning: Boolean((this.activeDraftRunId && this.activeDraftRunSessionId === sessionId)
+        || this.activeChangeActionBelongsTo(sessionId)
+        || this.draftRunBatchBelongsTo(sessionId)),
+      // A background repair run of another conversation is not this composer's work.
+      backgroundRunning: this.hasActiveBackgroundRunFor(sessionId),
       // A running command (activeDraftRunId) does not block navigation: it executes in
       // its own session. Actions that mutate the viewed session still do.
-      navigationBlockingAction: Boolean(this.activeChangeActions?.size
-        || this.draftRunBatches?.locked),
+      navigationBlockingAction: Boolean(this.activeChangeActionBelongsTo(sessionId)
+        || this.draftRunBatchBelongsTo(sessionId)),
       cancellable: Boolean(this.runAbortControllers.get(sessionId)?.signal
         && !this.runAbortControllers.get(sessionId)!.signal.aborted
         || this.changeActionAbortController && !this.changeActionAbortController.signal.aborted
@@ -1000,7 +1025,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       // leaves the window on a loading state the user cannot act on.
       failure: this.interactionFailure && (!sessionId || this.interactionFailure.sessionId === sessionId) ? this.interactionFailure.message
         : this.commandSettingsReadiness?.executionMode === 'error' ? this.sessionLoadFailureText()
-        : this.runContextRefreshError ? this.t('runContextRefreshFailed', { message: getErrorMessage(this.runContextRefreshError) })
+        : this.runContextRefreshError && this.runContextRefreshErrorSessionId === sessionId
+          ? this.t('runContextRefreshFailed', { message: getErrorMessage(this.runContextRefreshError) })
         : this.getStartupState().phase === 'startup-error' ? this.startupFailureText() : undefined });
   }
 
@@ -1316,7 +1342,10 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   private changeActionAbortController?: AbortController;
   private runContextRefreshPromise: Promise<void> | undefined;
   private runContextRefreshInFlight = false;
+  /** The conversation whose refresh owns the in-flight flag, and whose failure it is. */
+  private runContextRefreshSessionId: string | undefined;
   private runContextRefreshError: unknown;
+  private runContextRefreshErrorSessionId: string | undefined;
   private startupStatePostCount = 0;
   private firstLightweightStateSent = false;
 
@@ -2704,48 +2733,55 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       case 'retryInteraction':
         await this.retryInteraction();
         return;
-      case 'setApprovalMode':
+      case 'setApprovalMode': {
         if (this.commandSettingsReadiness.approvalMode !== 'ready') {
           this.postStartupSettingsPatch();
           return;
         }
         if (message.mode !== 'ask' && message.mode !== 'approve-all') return;
-        if (message.mode !== 'ask' && (this.isBusy || this.isStartingRun || this.activeDraftRunId || this.activeChangeActions?.size)) {
-          vscode.window.showInformationMessage(this.t('draftRunApprovalBusy')); this.postState(); return;
+        const activeSession = this.sessionStore.getSessionById(this.sessionStore.activeSessionId)
+          ?? this.sessionStore.getActiveSession();
+        // Only this conversation's own in-flight work can make its mode change
+        // unsafe: a run, an Apply or a command batch of another conversation owns
+        // its own session, and that session keeps its own mode.
+        if (message.mode !== 'ask' && (this.isBusyFor(activeSession.id) || this.isStartingRun
+          || (this.activeDraftRunId && this.activeDraftRunSessionId === activeSession.id)
+          || this.activeChangeActionBelongsTo(activeSession.id)
+          || this.draftRunBatchBelongsTo(activeSession.id))) {
+          vscode.window.showInformationMessage(this.t('changeActionBusy')); this.postState(); return;
         }
         if (message.mode !== 'ask' && !vscode.workspace.isTrusted) {
           vscode.window.showWarningMessage(this.t('approvalRequiresTrust'));
           return;
         }
-        {
-          const activeSession = this.sessionStore.getSessionById(this.sessionStore.activeSessionId)
-            ?? this.sessionStore.getActiveSession();
-          if (normalizeApprovalMode(activeSession.approvalMode) === message.mode) return;
-          // Every mode transition revokes queued effects and unconsumed authority.
-          this.draftRunBatches?.cancel();
-          // A remembered click is unconsumed authority: a mode change spends it.
-          this.queuedDraftRunApprovals.clear();
-          this.externalAuthorizationEpoch = (this.externalAuthorizationEpoch ?? 0) + 1;
-          this.externalEffectGrants?.clear();
-          this.authorizedExternalExecutionUris?.clear();
-          if (this.hasActiveBackgroundRun()) await this.stopBackgroundRun();
-          if (message.mode === 'ask') this.abortPrompt();
-          await this.sessionStore.setApprovalMode(message.mode);
-          // Switching this conversation to approve-all is itself a fresh decision
-          // about every draft it still holds pending, so stale attempt/blocked
-          // records must not survive it. These ledgers are project-wide and keyed
-          // by draft id (one window, one attempt per draft), and `mode_switch` is
-          // a window trigger, so clearing keeps them consistent with the window
-          // that is about to start for every conversation.
-          if (message.mode === 'approve-all') {
-            this.approveAllAttempted.clear();
-            this.approveAllBlocked.clear();
-            this.warnedApproveAllReasons.clear();
-            this.scheduleApproveAllExecution('mode_switch');
-          }
-          this.postState();
+        if (normalizeApprovalMode(activeSession.approvalMode) === message.mode) return;
+        // Every mode transition revokes queued effects and unconsumed authority of
+        // this conversation. Another conversation's batch and background run keep
+        // their own mode, so they are left running.
+        if (this.draftRunBatches?.state?.sessionId === activeSession.id) this.draftRunBatches.cancel();
+        // A remembered click is unconsumed authority: a mode change spends it.
+        this.queuedDraftRunApprovals.delete(activeSession.id);
+        this.externalAuthorizationEpoch = (this.externalAuthorizationEpoch ?? 0) + 1;
+        this.externalEffectGrants?.clear();
+        this.authorizedExternalExecutionUris?.clear();
+        if (this.hasActiveBackgroundRunFor(activeSession.id)) await this.stopBackgroundRun();
+        if (message.mode === 'ask') this.abortPrompt();
+        await this.sessionStore.setApprovalMode(message.mode);
+        // Switching this conversation to approve-all is itself a fresh decision
+        // about every draft it still holds pending, so stale attempt/blocked
+        // records must not survive it. These ledgers are project-wide and keyed
+        // by draft id (one window, one attempt per draft), and `mode_switch` is
+        // a window trigger, so clearing keeps them consistent with the window
+        // that is about to start for every conversation.
+        if (message.mode === 'approve-all') {
+          this.approveAllAttempted.clear();
+          this.approveAllBlocked.clear();
+          this.warnedApproveAllReasons.clear();
+          this.scheduleApproveAllExecution('mode_switch');
         }
+        this.postState();
         return;
+      }
       case 'continueAgentTask':
         await this.continueAgentTask(message.messageId);
         return;
@@ -4928,33 +4964,38 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     });
     this.runContextRefreshPromise = refresh;
     this.runContextRefreshInFlight = true;
+    this.runContextRefreshSessionId = session.id;
     this.runContextRefreshError = undefined;
+    this.runContextRefreshErrorSessionId = undefined;
     this.postState({ immediate: true, omitMessages: true });
     void refresh.then(
       () => undefined,
       (error: unknown) => {
         if (this.runContextRefreshPromise !== refresh) return;
         this.runContextRefreshError = error;
+        this.runContextRefreshErrorSessionId = session.id;
         return vscode.window.showWarningMessage(this.t('runContextRefreshFailed', { message: getErrorMessage(error) }));
       }
     ).finally(() => {
       if (this.runContextRefreshPromise !== refresh) return;
       this.runContextRefreshPromise = undefined;
       this.runContextRefreshInFlight = false;
+      this.runContextRefreshSessionId = undefined;
       this.postState({ immediate: true, omitMessages: true });
     });
   }
 
-  private async awaitRunContextRefresh(): Promise<boolean> {
+  private async awaitRunContextRefresh(sessionId: string): Promise<boolean> {
     const pending = this.runContextRefreshPromise;
     if (pending) {
       try {
         await pending;
       } catch {
-        return false;
+        // The rejection belongs to the refresh owner; the owner check below decides
+        // whether THIS conversation has to stop.
       }
     }
-    if (this.runContextRefreshError) {
+    if (this.runContextRefreshError && this.runContextRefreshErrorSessionId === sessionId) {
       vscode.window.showWarningMessage(this.t('runContextRefreshFailed', {
         message: getErrorMessage(this.runContextRefreshError)
       }));
@@ -8979,13 +9020,15 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     const targetCommandActive = Boolean(this.activeDraftRunId && this.activeDraftRunSessionId === targetSessionId);
     const targetContinuationInFlight = this.draftRunAutoContinueInFlight
       && this.draftRunAutoContinueSessionId === targetSessionId;
-    if (targetBusy || targetCommandActive || this.activeChangeActions?.size
-      || (promptTurnIncoming && this.approveAllInFlight)
+    if (targetBusy || targetCommandActive || this.activeChangeActionBelongsTo(targetSessionId)
+      // A pass may be serving this conversation; an `ask` target is never a target
+      // of the pass, so its own send must not wait for a foreign apply.
+      || (promptTurnIncoming && this.approveAllInFlight && this.sessionApprovesAll(targetSession))
       || (!inheritedOperation && targetContinuationInFlight)
-      || (this.hasActiveBackgroundRun() && !incoming?.backgroundRunId)
+      || (this.hasActiveBackgroundRunFor(targetSessionId) && !incoming?.backgroundRunId)
       || (this.interactions.currentFor(targetSessionId) && !this.interactions.owns(inheritedOperation))) return;
-    if (!incoming?.draftRunBatch && this.draftRunBatches?.locked) return;
-    if (incoming?.replaceMessageId && (targetContinuationInFlight || this.hasActiveBackgroundRun())) return;
+    if (!incoming?.draftRunBatch && this.draftRunBatchBelongsTo(targetSessionId)) return;
+    if (incoming?.replaceMessageId && (targetContinuationInFlight || this.hasActiveBackgroundRunFor(targetSessionId))) return;
     // This reservation is synchronous: even an already-resolved context promise
     // yields, so taking it after await would permit duplicate submissions.
     const operation = inheritedOperation ?? this.interactions.begin('task', targetSessionId, 'preparing_task');
@@ -8995,7 +9038,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     const promptOnlyRequested = incoming?.draftRunAutoContinue
       ? false
       : this.promptOnlyTurnRequested(taskSessionForSave, incoming?.skillIds);
-    if (!detached && !incoming?.draftRunBatch && !promptOnlyRequested) this.draftRunBatches?.cancel();
+    if (!detached && !incoming?.draftRunBatch && !promptOnlyRequested
+      && this.draftRunBatches?.state?.sessionId === targetSessionId) this.draftRunBatches.cancel();
     if (promptOnlyRequested) this.promptOnlyPreparation = taskSessionForSave.id;
     else if (this.promptOnlyPreparation === taskSessionForSave.id) this.promptOnlyPreparation = undefined;
     // The turn state is registered here, not derived later from the history: the
@@ -9018,7 +9062,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     this.postState({ immediate: true, omitMessages: true });
     try {
       historyUse = await this.sessionStore.acquireSessionUse(taskSessionForSave.id);
-      if (!detached && !await this.awaitRunContextRefresh()) return;
+      if (!detached && !await this.awaitRunContextRefresh(taskSessionForSave.id)) return;
       if (preparationController.signal.aborted) return;
       const taskSession = this.sessionStore.getSessionById(operation.sessionId) ?? this.sessionStore.getActiveSession();
       if (taskSession.id !== operation.sessionId || !this.interactions.owns(operation)) {
@@ -11244,7 +11288,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
           ? this.draftRunBatches.snapshots(activeSession.id) : [],
         draftRunBatch: this.draftRunBatches.state?.sessionId === activeSession.id ? this.draftRunBatches.state : undefined,
         draftRunBatchHistory: this.draftRuns.toBatchDisplayHistory(activeSession.id),
-        activeDraftRunId: this.activeDraftRunId,
+        // Only the conversation that owns the running command sees it.
+        activeDraftRunId: this.activeDraftRunSessionId === activeSession.id ? this.activeDraftRunId : undefined,
         approvalMode: normalizeApprovalMode(activeSession.approvalMode),
         commandSettingsReadiness: { ...this.commandSettingsReadiness },
         startup: this.getStartupState(),
