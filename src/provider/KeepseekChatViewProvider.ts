@@ -399,6 +399,13 @@ interface ChangeApplyOutcome {
   reason?: string;
   /** Per-file failures, so a conflict can be told apart from a refusal. */
   failed?: readonly ChangeSetApplyFailure[];
+  /**
+   * Set when a stale base was answered with a rebuilt draft round instead of a
+   * refusal. The caller must not latch or warn about this batch: the host already
+   * scheduled the next attempt (the rebuilt draft), and the old card is only
+   * waiting for its replacement.
+   */
+  regenerating?: boolean;
 }
 /** How long a manual approval may wait for the user before it settles itself. */
 /** Host-bound manual approval outcome; 'expired' only comes from the bounded wait. */
@@ -1240,16 +1247,24 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
    * submission in another conversation. */
   private draftRunAutoContinueSessionId: string | undefined;
   /**
-   * Conflict regeneration budget, keyed by session + task + URI.
+   * Conflict regeneration budget, keyed by session + URI.
    *
    * Drafts are prepared without the project write lock, so a stale base is the
    * normal outcome when two sessions propose the same file. Each conflicted file
    * earns exactly one automatic regeneration; a second conflict stops the session
    * instead of looping, because alternating sessions would otherwise rewrite each
    * other's drafts forever.
+   *
+   * The key carries no task id on purpose: a rebuilt draft is prepared by a new
+   * turn, so a task-scoped key would hand out a fresh regeneration every round and
+   * the bound would never be reached. The budget is reset when the user starts a
+   * new turn, which is the only boundary where "try once more" becomes meaningful
+   * again.
    */
   private readonly conflictRegenerationBudget = new Map<string, number>();
-  private conflictRegenerationInFlight = false;
+  /** Conversations with a rebuild round in flight. Per session, not host-wide:
+   * one slow rebuild must not swallow another conversation's conflict. */
+  private readonly conflictRegenerationInFlight = new Set<string>();
   private approveAllTimer: ReturnType<typeof setTimeout> | undefined;
   private approveAllInFlight = false;
   /** Covers selection, failed loading and cancellation before a durable user receipt exists. */
@@ -2640,6 +2655,10 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
           .filter((reference) => reference?.kind !== 'directory')
           .map((reference) => reference.path)
       );
+      // A new user turn is where "one automatic rebuild per file" starts over: the
+      // file may legitimately change between turns, and the conversation still
+      // deserves one rebuild before a draft is handed to the user.
+      this.resetConflictRegenerationBudget(sessionId);
       await this.sendPrompt(message.prompt, {
         ...(message.type === 'editUserPrompt' ? { replaceMessageId: message.messageId } : {}),
         references: message.references, skillIds: message.skillIds, attachments: promptAttachments,
@@ -3365,10 +3384,18 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
             this.scheduleRunContextRefresh(targetUris);
             await this.handleAppliedRepairEdits(result.appliedEditIds);
           }
-          this.showChangeSetFailures(result.failed);
+          // A stale base is the host's own job, never a warning: the draft is
+          // rebuilt from the current content, and a refusal is what gets reported.
+          const conflicts = result.failed.filter(failure => failure.conflict);
+          const rebuildable = this.conflictRegenerationCandidates(session, conflicts);
+          this.showChangeSetFailures(result.failed.filter(failure => !failure.conflict));
           const failed = result.failed.length > 0 && result.appliedEditIds.length === 0;
+          if (!result.failed.length) this.resetConflictRegenerationBudget(session.id);
           this.postChangeActionFeedback(feedbackMessage, failed ? 'failed' : 'complete', failed ? result.failed[0]?.error : undefined);
           this.postState({ immediate: true, omitMessages: true });
+          if (rebuildable.length) {
+            await this.requestConflictRegeneration(session, conflicts, 'manual', operation);
+          }
         } catch (error) {
           const detail = getErrorMessage(error);
           this.postChangeActionFeedback(feedbackMessage, 'failed', detail);
@@ -3615,6 +3642,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     let work: ReturnType<UserTaskClock['enter']> | undefined;
     let applied = false;
     let reason: string | undefined;
+    let conflictFailure = false;
     try {
       const targetUris = this.changeSets.getEditUris([message.id]);
       const deleteTargets = this.changeSets.getPendingDeleteTargetsForEdit(message.id);
@@ -3637,15 +3665,22 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         this.scheduleRunContextRefresh(targetUris);
         await this.handleAppliedRepairEdits(result.appliedEditIds);
       }
-      this.showChangeSetFailures(result.failed);
+      // A stale base is the host's own job, never a warning: the draft is rebuilt
+      // from the current content, and a refusal is the only thing worth telling.
+      const conflicts = result.failed.filter(failure => failure.conflict);
+      conflictFailure = conflicts.length > 0;
+      const rebuildable = this.conflictRegenerationCandidates(session, conflicts);
+      this.showChangeSetFailures(result.failed.filter(failure => !failure.conflict));
       const failed = result.failed.length > 0 && result.appliedEditIds.length === 0;
       reason = failed ? result.failed[0]?.error : undefined;
-      if (!failed) this.conflictRegenerationBudget.clear();
+      if (!result.failed.length) this.resetConflictRegenerationBudget(session.id);
       this.finishChangeAction(message, key, failed ? 'failed' : 'complete', reason);
-      // A stale base is retryable: ask the main agent for one replacement draft
-      // per conflicted file. The batch already ended, so nothing else is pending.
-      if (result.failed.some(failure => failure.conflict)) {
-        await this.requestConflictRegeneration(session, result.failed, 'manual');
+      // The batch already ended, so the rebuilt round is the only thing pending.
+      // The change action's own reservation is handed over: the send path would
+      // refuse a turn that has to take a slot this action still holds.
+      if (rebuildable.length) {
+        await this.requestConflictRegeneration(session, conflicts, 'manual',
+          this.changeInteractionOperations?.get(key));
       }
       return { started: true, applied, reason, failed: result.failed };
     } catch (error) {
@@ -3657,7 +3692,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       if (this.changeActionAbortController === controller) this.changeActionAbortController = undefined;
       work?.finish();
       await this.completeChangeInteraction(key);
-      if (options.manual) this.recordManualApplyOutcome(message.id, ownerSession, applied, reason);
+      if (options.manual) this.recordManualApplyOutcome(message.id, ownerSession, applied, reason, conflictFailure);
     }
   }
 
@@ -3681,6 +3716,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     let work: ReturnType<UserTaskClock['enter']> | undefined;
     let applied = false;
     let reason: string | undefined;
+    let conflictFailure = false;
     try {
       const targetUris = this.changeSets.getChangeSetEditUris(message.id);
       const deleteTargets = this.changeSets.getPendingDeleteTargetsForChangeSet(message.id);
@@ -3705,15 +3741,22 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         this.scheduleRunContextRefresh(targetUris);
         await this.handleAppliedRepairEdits(result.appliedEditIds);
       }
-      this.showChangeSetFailures(result.failed, ownerSession);
+      // A stale base is the host's own job, never a warning: the draft is rebuilt
+      // from the current content, and a refusal is the only thing worth telling.
+      const conflicts = result.failed.filter(failure => failure.conflict);
+      conflictFailure = conflicts.length > 0;
+      const rebuildable = this.conflictRegenerationCandidates(session, conflicts);
+      this.showChangeSetFailures(result.failed.filter(failure => !failure.conflict), ownerSession);
       const failed = result.failed.length > 0 && result.appliedEditIds.length === 0;
       reason = failed ? result.failed[0]?.error : undefined;
-      if (!failed) this.conflictRegenerationBudget.clear();
+      if (!result.failed.length) this.resetConflictRegenerationBudget(session.id);
       this.finishChangeAction(message, key, failed ? 'failed' : 'complete', reason);
-      // A stale base is retryable: ask the main agent for one replacement draft
-      // per conflicted file. The batch already ended, so nothing else is pending.
-      if (result.failed.some(failure => failure.conflict)) {
-        await this.requestConflictRegeneration(session, result.failed, 'manual');
+      // The batch already ended, so the rebuilt round is the only thing pending.
+      // An unattended (approve-all) apply leaves the decision to its caller: the
+      // pass must not be held open for a whole model turn.
+      if (rebuildable.length && !options.unattended) {
+        await this.requestConflictRegeneration(session, conflicts, 'manual',
+          this.changeInteractionOperations?.get(key));
       }
       return { started: true, applied, reason, failed: result.failed };
     } catch (error) {
@@ -3725,7 +3768,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       if (this.changeActionAbortController === controller) this.changeActionAbortController = undefined;
       work?.finish();
       await this.completeChangeInteraction(key);
-      if (options.manual) this.recordManualApplyOutcome(message.id, ownerSession, applied, reason);
+      if (options.manual) this.recordManualApplyOutcome(message.id, ownerSession, applied, reason, conflictFailure);
     }
   }
 
@@ -3833,9 +3876,34 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       // The draft did reach the disk, so its blocked latch is stale by definition.
       this.approveAllBlocked.delete(changeSetId);
       this.approveAllStops.delete(changeSetId);
-    } else if (outcome.started && (outcome.failed ?? []).some(failure => failure.conflict)) {
-      // The automatic boundary regenerates once, then stops and waits for a human.
-      await this.requestConflictRegeneration(session, outcome.failed ?? [], 'auto');
+    }
+    // A stale base is rebuilt by the host, not retried at this boundary: every
+    // conflicted file that still holds its one rebuild allowance gets a fresh
+    // draft, and the old card only waits for its replacement. This runs even when
+    // a sibling file applied, because a partially applied batch is exactly the
+    // case where the remaining file needs the rebuilt draft.
+    const conflicts = (outcome.failed ?? []).filter(failure => failure.conflict);
+    const rebuildable = this.conflictRegenerationCandidates(session, conflicts);
+    if (rebuildable.length) {
+      // The round is a normal model turn of the owning conversation: it must not
+      // hold this pass open, since the pass also serves the rest of the project.
+      this.approveAllBlocked.delete(changeSetId);
+      this.approveAllStops.delete(changeSetId);
+      void this.requestConflictRegeneration(session, conflicts, 'auto').catch(() => undefined);
+      outcome.regenerating = true;
+      return outcome;
+    }
+    if (outcome.started && conflicts.length && this.conflictRegenerationInFlight.has(session.id)) {
+      // A rebuild round already owns this conversation. Nothing is retried here and
+      // nothing is latched: this batch waits for that round's boundary, exactly as
+      // any other wait does.
+      outcome.regenerating = true;
+      return outcome;
+    }
+    if (outcome.started && conflicts.length) {
+      // Allowance spent for every conflicted file: the card states the reason and
+      // the draft stops here. Marking is all that is left to do.
+      void this.requestConflictRegeneration(session, conflicts, 'auto').catch(() => undefined);
     } else if (outcome.started) {
       // The write was attempted and produced nothing: record the store's own
       // reason (already-rejected edits carry their error text) rather than a
@@ -3850,8 +3918,14 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     return outcome;
   }
 
-  /** Manual fallback acted on a recorded draft: clear the latch either way. */
-  private recordManualApplyOutcome(draftId: string, session: ChatSession, applied: boolean, reason?: string): void {
+  /**
+   * Manual fallback acted on a recorded draft: clear the latch either way.
+   *
+   * A stale base is not a refusal the user can act on: the host rebuilds the draft
+   * and the card keeps the reason, so this never becomes a warning.
+   */
+  private recordManualApplyOutcome(draftId: string, session: ChatSession, applied: boolean,
+    reason?: string, conflict = false): void {
     // The manual fallback only exists for a conversation in approve-all.
     if (!this.sessionApprovesAll(session)) return;
     if (applied) {
@@ -3862,7 +3936,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     this.recordApproveAllGate('preflight_failed', 'manual', { draftId, reason: reason ?? 'not_applied' });
-    this.warnApproveAllBlocked(draftId, 'preflight_failed', draftId);
+    if (!conflict) this.warnApproveAllBlocked(draftId, 'preflight_failed', draftId);
   }
 
   private async handleDiscardDraftEdit(message: Extract<WebviewMessage, { type: 'discardDraftEdit' }>): Promise<void> {
@@ -3977,6 +4051,34 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     this.liveTurnUsageBySession.delete(this.sessionStore.activeSessionId);
   }
 
+  private conflictRegenerationKey(sessionId: string, uri: string): string {
+    return `${sessionId}\u0000${uri}`;
+  }
+
+  /** A new user turn starts the per-file rebuild allowance over. */
+  private resetConflictRegenerationBudget(sessionId: string): void {
+    const prefix = `${sessionId}\u0000`;
+    for (const key of [...this.conflictRegenerationBudget.keys()]) {
+      if (key.startsWith(prefix)) this.conflictRegenerationBudget.delete(key);
+    }
+  }
+
+  /**
+   * Failures that earned this conversation's one automatic rebuild.
+   *
+   * Read-only by contract: the allowance is spent by `requestConflictRegeneration`
+   * only once the round actually starts, so asking "would this be rebuilt?" never
+   * consumes the chance it asks about.
+   */
+  private conflictRegenerationCandidates(
+    session: ChatSession,
+    failures: readonly ChangeSetApplyFailure[]
+  ): ChangeSetApplyFailure[] {
+    if (this.conflictRegenerationInFlight.has(session.id)) return [];
+    return failures.filter(failure => failure.conflict
+      && (this.conflictRegenerationBudget.get(this.conflictRegenerationKey(session.id, failure.conflict.uri)) ?? 0) < 1);
+  }
+
   /**
    * One bounded regeneration after a write conflict.
    *
@@ -3986,37 +4088,54 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
    * model turn, and the replacement is a normal DraftEdit that still needs its
    * own approval (or the approve-all boundary).
    *
-   * Returns true when a regeneration was requested; the caller must then stop
-   * its remaining batch, because new drafts supersede the old ones.
+   * A stale base is a normal outcome, not something the user should be asked to
+   * repair: the host does the round by itself and only falls back to the card's
+   * own conflict reason when the allowance is spent.
+   *
+   * Returns true when the round actually started; the caller must then stop its
+   * remaining batch, because new drafts supersede the old ones.
    */
   private async requestConflictRegeneration(
     session: ChatSession,
     failures: readonly ChangeSetApplyFailure[],
-    _trigger: 'manual' | 'auto'
+    _trigger: 'manual' | 'auto',
+    /**
+     * The interaction reservation the caller already holds for this conversation.
+     *
+     * A manual apply keeps the session's slot through its own completion path, and
+     * the send path refuses a turn that would have to take a slot it does not own.
+     * Handing the reservation over is what makes the rebuild run at all instead of
+     * being dropped silently; `auto` callers hold nothing and let the send path
+     * take its own reservation.
+     */
+    owns?: InteractionOperation
   ): Promise<boolean> {
     const conflicts = failures.filter(failure => failure.conflict);
-    if (!conflicts.length || this.conflictRegenerationInFlight) return false;
-    const taskId = session.messages.at(-1)?.userTask?.id ?? 'task';
-    const eligible = conflicts.filter(failure => {
-      const key = JSON.stringify([session.id, taskId, failure.conflict!.uri]);
-      return (this.conflictRegenerationBudget.get(key) ?? 0) < 1;
-    });
-    // Over budget: stop and wait for a human. Nothing is retried automatically.
+    if (!conflicts.length) return false;
+    // One round at a time per conversation: a second request would describe the
+    // same conflict to a model that is already acting on it, and the batch it
+    // belongs to is superseded by the round in flight.
+    if (this.conflictRegenerationInFlight.has(session.id)) return false;
+    const eligible = this.conflictRegenerationCandidates(session, conflicts);
+    // Over budget: stop and wait for a human. Nothing is retried automatically;
+    // the draft keeps the reason on its card instead of a warning.
     for (const failure of conflicts) {
       if (eligible.includes(failure)) continue;
-      const key = JSON.stringify([session.id, taskId, failure.conflict!.uri]);
       this.changeSets.markEditBlockedByConflict?.(failure.editId, this.language === 'en'
         ? 'This draft still conflicts with the file after one regeneration. Resolve it manually.'
         : '该草案在重新生成一次后仍与文件冲突，请人工处理。');
-      this.conflictRegenerationBudget.delete(key);
     }
     if (!eligible.length) return false;
 
     for (const failure of eligible) {
-      const key = JSON.stringify([session.id, taskId, failure.conflict!.uri]);
-      this.conflictRegenerationBudget.set(key, (this.conflictRegenerationBudget.get(key) ?? 0) + 1);
+      this.conflictRegenerationBudget.set(this.conflictRegenerationKey(session.id, failure.conflict!.uri), 1);
     }
-    this.conflictRegenerationInFlight = true;
+    this.conflictRegenerationInFlight.add(session.id);
+    // The rebuild belongs to the conversation that owns the draft, which is not
+    // necessarily the one on screen: an approve-all pass serves drafts of sessions
+    // the user is not reading, and the send path refuses a turn for a session it
+    // does not treat as its target unless the run is declared detached.
+    const detached = session.id !== this.sessionStore.activeSessionId;
     try {
       const lines = eligible.map(failure => [
         `- ${failure.label}`,
@@ -4042,13 +4161,23 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
           '不要重复原有 hunk，也不要复述冲突；直接产出替换草案。',
           '</keepseek-write-conflict>'
         ].join('\n');
-      await this.sendPrompt(prompt, {
+      const response = await this.sendPrompt(prompt, {
         repairLoop: undefined,
-        admittedSessionId: session.id
+        admittedSessionId: session.id,
+        detachedSession: detached,
+        ...(owns ? { interactionOperation: owns } : {})
       });
-      return true;
+      if (!response) {
+        // The round never ran (no usable model, the conversation is busy, or the
+        // turn was cancelled), so it must not consume the one allowance: the next
+        // boundary can still rebuild instead of leaving the draft a dead end.
+        for (const failure of eligible) {
+          this.conflictRegenerationBudget.delete(this.conflictRegenerationKey(session.id, failure.conflict!.uri));
+        }
+      }
+      return Boolean(response);
     } finally {
-      this.conflictRegenerationInFlight = false;
+      this.conflictRegenerationInFlight.delete(session.id);
     }
   }
 
@@ -7276,6 +7405,11 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       if (outcome.applied) {
         this.approveAllStops.delete(set.id);
         this.recordApproveAllGate('applied', trigger, { draftId: set.id });
+      } else if (outcome.regenerating) {
+        // The stale base is being rebuilt by the host itself. That is a wait for a
+        // replacement draft, not a refusal: nothing is latched and nothing is
+        // reported to the user.
+        this.recordApproveAllGate('deferred_to_boundary', trigger, { draftId: set.id, reason: 'draft_rebuild_in_flight' });
       } else if (outcome.rejection?.phase === 'slot_unavailable') {
         // Never attempted: the interaction slot (or context readiness) is still
         // busy, so nothing was written and nothing was refused. This must not
@@ -7290,14 +7424,16 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         const gate = outcome.rejection ? this.gateForChangeActionRejection(outcome.rejection.phase) : 'preflight_failed';
         // A stale base will not become writable on the next boundary: the draft was
         // prepared against content that is gone. Record it as a terminal conflict so
-        // later windows stop re-attempting it and the card's manual entry is the
-        // only path left (one regeneration per file is still offered separately).
+        // later windows stop re-attempting it; the conflict reason on the card is
+        // what tells the user, so it is not repeated as a warning.
         const conflict = (outcome.failed ?? []).some(failure => failure.conflict);
         const reason = conflict ? 'draft_conflict' : outcome.reason ?? outcome.rejection?.reason ?? 'not_applied';
         this.noteApproveAllStop(set.id, gate, trigger, reason);
         // One boundary, one attempt: no retry inside this pass, no back-off storm.
-        this.warnApproveAllBlocked(set.id, gate, set.files.map(file => file.label).join(', ') || set.id,
-          gate === 'not_queue_head' ? reason : undefined);
+        if (!conflict) {
+          this.warnApproveAllBlocked(set.id, gate, set.files.map(file => file.label).join(', ') || set.id,
+            gate === 'not_queue_head' ? reason : undefined);
+        }
       }
       return outcome.rejection?.phase === 'slot_unavailable' ? 'deferred' : 'served';
     }
@@ -7582,6 +7718,12 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         this.recordApproveAllGate('applied', trigger, { draftId: set.id });
         return 'served';
       }
+      if (outcome.regenerating) {
+        // Same rule as the viewed-session drain: the host rebuilds the stale draft
+        // itself, so this is a wait for its replacement, not a refusal.
+        this.recordApproveAllGate('deferred_to_boundary', trigger, { draftId: set.id, reason: 'draft_rebuild_in_flight' });
+        return 'served';
+      }
       if (outcome.rejection?.phase === 'slot_unavailable') {
         this.approveAllAttempted.delete(set.id);
         this.noteApproveAllStop(set.id, 'slot_unavailable', trigger, outcome.rejection.reason);
@@ -7589,12 +7731,15 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       }
       const gate = outcome.rejection ? this.gateForChangeActionRejection(outcome.rejection.phase) : 'preflight_failed';
       // Same terminal marker as the viewed-session drain: a stale base is not
-      // retried by the next window.
+      // retried by the next window. Its reason lives on the card, so it is not
+      // repeated as a warning.
       const conflict = (outcome.failed ?? []).some(failure => failure.conflict);
       const reason = conflict ? 'draft_conflict' : outcome.reason ?? outcome.rejection?.reason ?? 'not_applied';
       this.noteApproveAllStop(set.id, gate, trigger, reason);
-      this.warnApproveAllBlocked(set.id, gate, set.files.map(file => file.label).join(', ') || set.id,
-        gate === 'not_queue_head' ? reason : undefined);
+      if (!conflict) {
+        this.warnApproveAllBlocked(set.id, gate, set.files.map(file => file.label).join(', ') || set.id,
+          gate === 'not_queue_head' ? reason : undefined);
+      }
       return 'blocked';
     }
 
