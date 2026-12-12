@@ -6801,7 +6801,9 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     const run = this.draftRuns.get(draftRunId);
     if (!run || run.status !== 'pending' || run.specHash !== specHash || !run.sessionId) return;
     this.queuedDraftRunApprovals.set(run.sessionId, { draftRunId, specHash, autoContinue, requestedAt: Date.now() });
-    vscode.window.showInformationMessage(this.t('draftRunApprovalQueued'));
+    // No separate notification: the card keeps showing the same pending draft, so a
+    // toast would only repeat a state the user can already see. The remembered
+    // decision is still spent at the next boundary by flushQueuedDraftRunApprovals.
     this.postState({ immediate: true });
   }
 
