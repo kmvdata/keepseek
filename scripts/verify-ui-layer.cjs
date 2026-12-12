@@ -14,10 +14,14 @@ const { getHtmlForWebview } = require('../out-test/src/webview/html');
 const { Uri } = require('../out-test/test/stubs/vscode');
 
 const ROOT = path.resolve(__dirname, '..');
+// Snapshots of the input bundle. The per-conversation command-menu settings
+// (model, approval, threshold, effort) intentionally changed the menu fragments,
+// so the input hashes were refreshed with that change; any further drift still
+// fails this check until it is reviewed and the snapshot is updated.
 const FROZEN_INPUT_HASHES = {
-  getInputScript: '4e06978ec734a03f44ab1bf53b80748504a55701f69a51491db01bf83eced33d',
+  getInputScript: '5d46ecd4855bc1030abb6933ad243c35d6ddf0280a64685e14f3aa85678ddc5d',
   getInputStyles: 'd3505de8a4f086c8f05857c9e84fa793768faa9290f93595712ee5becb59352b',
-  getInputTemplate: '8f3b53da65fc128ea7cb6457d1d70b6061798d76b4d3810f411ff146a6d2100e'
+  getInputTemplate: '381a6ae1146442bef47c51c906ab26534721f2950bd7c4107a4e0fbdc442cea6'
 };
 
 function hash(value) {

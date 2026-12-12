@@ -2,15 +2,11 @@ import { KEEPSEEK_CONFIGURATION_NAMESPACE } from './identity';
 import * as vscode from 'vscode';
 import { normalizeCostLimit, normalizeDuration } from '../agent/executionPolicy';
 import {
-  AgentSettings,
-  CompressionThreshold,
   KeepseekModel,
-  ModelSelection,
   UsageCostRates
 } from './types';
 import { getSupportedDeepSeekV4Models } from './modelProfiles';
 import { isOfficialDeepSeekSource } from '../accounts/sourceCapabilities';
-import { resolveProjectModel } from '../accounts/modelCatalog';
 import {
   DEEPSEEK_FLASH_PRICING_KEY,
   DEEPSEEK_PRO_PRICING_KEY,
@@ -64,8 +60,6 @@ export const MODEL_REQUEST_TIMEOUT_PRESETS = [
   { seconds: 28_800, labelKey: 'requestTimeout8Hours', label: '8 小时' },
   { seconds: 86_400, labelKey: 'requestTimeout24Hours', label: '24 小时' }
 ] as const;
-export const DEFAULT_SELECTED_MODEL_ID = '';
-export const DEFAULT_SELECTED_SOURCE_ID = '';
 export const DEFAULT_TRACE_ENABLED = false;
 export const DEFAULT_TRACE_LEVEL: InteractionTraceLevel = 'full';
 export const DEFAULT_TRACE_LOG_RAW_STREAM = true;
@@ -79,7 +73,6 @@ export const DEFAULT_SLIM_TOOL_MODE_ENABLED = false;
 /** Conservative DeepSeek prompt-cache boundary used before rewriting persisted history. */
 export const DEFAULT_PROMPT_CACHE_TTL_MINUTES = 24 * 60;
 export const DEFAULT_TOTAL_CONTEXT_BUDGET_TOKENS = 32_000;
-export const DEFAULT_COMPRESSION_THRESHOLD: CompressionThreshold = 'balanced';
 export const DEFAULT_MAX_VALIDATION_RUNS = 3;
 export const DEFAULT_MAX_REPAIR_ITERATIONS = 2;
 export const DEFAULT_VALIDATION_TIMEOUT_MS = 120_000;
@@ -166,50 +159,6 @@ export interface PatchSettings {
 
 export function getConfiguredModels(): KeepseekModel[] {
   return getSupportedDeepSeekV4Models();
-}
-
-export function getSavedModelSelection(): ModelSelection {
-  const config = vscode.workspace.getConfiguration(KEEPSEEK_CONFIGURATION_NAMESPACE);
-  const sourceId = getWorkspaceConfigurationString(config, 'selectedSourceId');
-  const modelId = getWorkspaceConfigurationString(config, 'selectedModelId');
-  return { sourceId, modelId };
-}
-
-function getWorkspaceConfigurationString(
-  config: vscode.WorkspaceConfiguration,
-  key: string
-): string {
-  // The main-model choice is project-scoped; user settings cannot override a
-  // new project's global default model selection.
-  const value = config.inspect<string>(key)?.workspaceValue;
-  return typeof value === 'string' ? value.trim() : '';
-}
-
-export function getConfiguredModelSelection(
-  models: readonly KeepseekModel[],
-  defaultSelection?: Partial<ModelSelection>
-): ModelSelection {
-  const selected = resolveProjectModel(models, getSavedModelSelection(), defaultSelection);
-  return {
-    sourceId: selected?.sourceId ?? DEFAULT_SELECTED_SOURCE_ID,
-    modelId: selected?.id ?? DEFAULT_SELECTED_MODEL_ID
-  };
-}
-
-export function getConfiguredAgentSettings(): AgentSettings {
-  const config = vscode.workspace.getConfiguration(KEEPSEEK_CONFIGURATION_NAMESPACE);
-  return normalizeAgentSettings({
-    thinkingEnabled: config.get<boolean>('thinkingEnabled', true),
-    reasoningEffort: config.get<AgentSettings['reasoningEffort']>('reasoningEffort', 'high'),
-    compressionThreshold: getConfiguredCompressionThreshold()
-  });
-}
-
-export function getConfiguredCompressionThreshold(): CompressionThreshold {
-  const configured = vscode.workspace
-    .getConfiguration(KEEPSEEK_CONFIGURATION_NAMESPACE)
-    .get<unknown>('compressionThreshold', DEFAULT_COMPRESSION_THRESHOLD);
-  return normalizeCompressionThreshold(configured);
 }
 
 export function getConfiguredMaxFileBytes(): number {
@@ -553,32 +502,6 @@ export function getConfiguredEvidenceMaxBytes(): number {
     .getConfiguration(KEEPSEEK_CONFIGURATION_NAMESPACE)
     .get<number>('evidenceMaxBytes', DEFAULT_EVIDENCE_MAX_BYTES);
   return normalizeIntegerInRange(configuredLimit, 1_000_000, 1_000_000_000, DEFAULT_EVIDENCE_MAX_BYTES);
-}
-
-export function normalizeAgentSettings(settings: Partial<AgentSettings> | undefined, fallback?: AgentSettings): AgentSettings {
-  return {
-    thinkingEnabled: typeof settings?.thinkingEnabled === 'boolean'
-      ? settings.thinkingEnabled
-      : fallback?.thinkingEnabled ?? true,
-    reasoningEffort: settings?.reasoningEffort === 'max'
-      ? 'max'
-      : settings?.reasoningEffort === 'high'
-        ? 'high'
-        : fallback?.reasoningEffort ?? 'high',
-    compressionThreshold: normalizeCompressionThreshold(
-      settings?.compressionThreshold,
-      fallback?.compressionThreshold ?? DEFAULT_COMPRESSION_THRESHOLD
-    )
-  };
-}
-
-export function normalizeCompressionThreshold(
-  value: unknown,
-  fallback: CompressionThreshold = DEFAULT_COMPRESSION_THRESHOLD
-): CompressionThreshold {
-  return value === 'aggressive' || value === 'balanced' || value === 'cache'
-    ? value
-    : fallback;
 }
 
 export function normalizePositiveInteger(value: unknown): number | undefined {

@@ -21,7 +21,7 @@ const { createModelCatalog, findModelBySelection } = require(path.join(modules, 
 const { SubagentRuntime } = require(path.join(modules, 'src/agent/subagents/runtime'));
 const { UsageLedgerStore } = require(path.join(modules, 'src/agent/usageLedgerStore'));
 const { summarizeUsageLedger } = require(path.join(modules, 'src/agent/usageLedger'));
-const { getConfiguredAgentSettings } = require(path.join(modules, 'src/shared/config'));
+const { DEFAULT_SESSION_AGENT_SETTINGS } = require(path.join(modules, 'src/shared/sessionCommandSettings'));
 const { getCurrentWorkspaceSessionScope } = require(path.join(modules, 'src/sessions/chatSessionStore'));
 const sha = data => createHash('sha256').update(data).digest('hex');
 const batches = {
@@ -53,13 +53,20 @@ const batches = {
     vscode.workspace.workspaceFolders = [{ uri: vscode.Uri.file(root), name: 'keepseek' }];
     vscode.workspace.getConfiguration = (section = 'keepseek') => ({ get: (key, fallback) => config[section + '.' + key] ?? fallback });
     const sourceStore = new ModelSourceStore(vscode.Uri.file(sourceStorage));
-    const model = findModelBySelection(createModelCatalog(await sourceStore.listSources()), {
+    // The main model is a per-conversation setting now, so the workspace settings
+    // no longer carry it. Prefer an explicitly configured pair if this checkout
+    // still has one, otherwise fall back to the same system default the extension
+    // resolves (the first agent-compatible model of the catalog).
+    const catalog = createModelCatalog(await sourceStore.listSources());
+    const model = findModelBySelection(catalog, {
       sourceId: config['keepseek.selectedSourceId'], modelId: config['keepseek.selectedModelId']
-    });
-    if (!model || !config['keepseek.selectedSourceId']) throw new Error('No explicit existing workspace model');
+    }) ?? catalog.find(candidate => candidate.sourceId && candidate.agentCompatible !== false);
+    if (!model?.sourceId) throw new Error('No usable model in the configured storage directory');
     const resolved = await resolveModelSourceConfig(model.sourceId, vscode.Uri.file(sourceStorage), { sourceStore });
     const sourceConfig = { sourceId: resolved.sourceId, provider: resolved.provider, apiKey: resolved.apiKey, baseUrl: resolved.baseUrl, supportsBilling: resolved.supportsBilling };
-    const settings = getConfiguredAgentSettings(), workspaceKey = getCurrentWorkspaceSessionScope().key;
+    // Thinking / effort / auto-compact are per conversation now; this host-side
+    // acceptance run uses the documented session defaults.
+    const settings = { ...DEFAULT_SESSION_AGENT_SETTINGS }, workspaceKey = getCurrentWorkspaceSessionScope().key;
     // Exact profile settings are copied, never credentials or account files.
     const settingsDir = path.join(sourceStorage, 'subagent-settings', 'v1');
     const settingFile = sha(workspaceKey).slice(0, 32) + '.json';

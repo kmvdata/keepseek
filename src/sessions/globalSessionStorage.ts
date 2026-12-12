@@ -15,6 +15,7 @@ import { deriveSessionRunSummaryStatus, normalizeSessionRunSummaryStatus } from 
 import { deleteStorageUri, withStorageCoordinator, writeJsonAtomic } from '../shared/atomicStorage';
 import type { StartupPerformanceTrace } from '../shared/startupPerformance';
 import type { ApprovalMode, ChatSession, ChatSessionSummary, WorkspaceSummary } from '../shared/types';
+import { normalizeSessionApprovalMode } from '../shared/sessionCommandSettings';
 import { ToolEvidenceStore } from '../agent/evidence/store';
 import { SessionObjectReadError, SessionObjectStore } from './sessionObjectStore';
 import { normalizeSessionTitle } from './sessionTitle';
@@ -60,7 +61,15 @@ export interface WorkspaceSessionIndex {
   workspaceName: string;
   workspaceFolders: string[];
   activeSessionId: string;
-  approvalMode: ApprovalMode;
+  /**
+   * Legacy project approval mode, read-only.
+   *
+   * The old design stored the user's project-wide mode here; the approval mode is
+   * a per-conversation value now. It is still parsed so the first load after the
+   * switch can adopt it into the conversations it used to govern, and it is never
+   * written again (the field disappears on the next index commit).
+   */
+  approvalMode?: ApprovalMode;
   sessions: SessionIndexEntry[];
   updatedAt: string;
 }
@@ -142,7 +151,7 @@ export class GlobalSessionStorage implements ChatSessionStorageAdapter {
     const hash = getWorkspaceHash(workspaceScope.key);
     let index = await this.readWorkspaceIndex(hash, workspaceScope);
     if (!index) return { activeSessionId: '', sessions: [], sessionSummaries: [] };
-    if (options.fresh) return { activeSessionId: '', approvalMode: index.approvalMode,
+    if (options.fresh) return { activeSessionId: '', legacyApprovalMode: index.approvalMode,
       sessions: [], sessionSummaries: (await this.getHistoryEntries(index)).map(toPublicSummary) };
 
     index = await this.reconcileWorkspaceIndex(index);
@@ -151,7 +160,7 @@ export class GlobalSessionStorage implements ChatSessionStorageAdapter {
       : undefined;
     return {
       activeSessionId: activeSession?.id ?? '',
-      approvalMode: index.approvalMode,
+      legacyApprovalMode: index.approvalMode,
       sessions: activeSession ? [activeSession] : [],
       sessionSummaries: (await this.getHistoryEntries(index)).map(toPublicSummary)
     };
@@ -233,7 +242,8 @@ export class GlobalSessionStorage implements ChatSessionStorageAdapter {
       workspaceName: workspaceScope.name,
       workspaceFolders: workspaceScope.folderUris,
       activeSessionId: chooseActiveSessionIdFromEntries(sortedEntries, state.activeSessionId, existing?.activeSessionId),
-      approvalMode: normalizeApprovalMode(state.approvalMode ?? existing?.approvalMode),
+      // The project-level approval mode is gone: every conversation carries its
+      // own. A legacy field is deliberately not carried forward.
       sessions: sortedEntries,
       updatedAt: now
     };
@@ -534,7 +544,11 @@ export class GlobalSessionStorage implements ChatSessionStorageAdapter {
     }
     let session: ChatSession | undefined;
     try {
-      session = normalizeStoredSessions({ sessions: [candidate] }, scope)[0];
+      // The index's legacy project mode is adopted into a pre-session-scope body
+      // so a conversation the user never reopened keeps the mode it had.
+      session = normalizeStoredSessions({ sessions: [candidate] }, scope, {
+        legacyApprovalMode: index.approvalMode
+      })[0];
     } catch (error) {
       // Normalization is pure. Any failure here concerns decoded protocol
       // data; read/lock failures above never enter this quarantine path.
@@ -1040,7 +1054,11 @@ function toSessionSummary(session: ChatSession): ChatSessionSummary {
     lastCompletedAt: deriveSessionLastCompletedAt(session) || undefined,
     // Same derivation as the session store, so a row keeps its conclusion whichever
     // builder wrote the index entry.
-    runStatus: deriveSessionRunSummaryStatus(session)
+    runStatus: deriveSessionRunSummaryStatus(session),
+    // Session-owned approval mode mirror: the project-wide approve-all pass reads
+    // it to skip `ask` conversations without decoding their bodies. Written by
+    // both summary builders so a shard save and a summary-only save agree.
+    approvalMode: normalizeSessionApprovalMode(session.approvalMode)
   };
 }
 
@@ -1058,7 +1076,10 @@ function toPublicSummary(entry: SessionIndexEntry): ChatSessionSummary {
     lastCompletedAt: entry.lastCompletedAt,
     // Passed through unvalidated here: `normalizeSessionIndexEntry` already dropped
     // an unusable value when the index was read.
-    runStatus: entry.runStatus
+    runStatus: entry.runStatus,
+    // Session-owned mode mirror: a conversation whose body is not resident still
+    // answers `getSessionApprovalMode` without being decoded.
+    approvalMode: entry.approvalMode
   };
 }
 
@@ -1096,7 +1117,9 @@ function normalizeWorkspaceIndex(value: unknown, fallback?: WorkspaceMetadata | 
     workspaceName,
     workspaceFolders,
     activeSessionId: chooseActiveSessionIdFromEntries(sessions, nonEmptyString(value.activeSessionId), fallbackActiveId),
-    approvalMode: normalizeApprovalMode(value.approvalMode),
+    // Legacy only: parsed so a pre-session-scope body can adopt it once, never
+    // written by `saveWorkspace`.
+    ...(value.approvalMode === 'approve-all' || value.approvalMode === 'ask' ? { approvalMode: value.approvalMode } : {}),
     sessions: sortIndexEntries(sessions),
     updatedAt: isoString(value.updatedAt, sessions[0]?.updatedAt ?? new Date(0).toISOString())
   };
@@ -1122,6 +1145,9 @@ function normalizeSessionIndexEntry(value: unknown, workspaceKey: string, worksp
     // has no conclusion: the row degrades to idle instead of failing the whole
     // workspace index.
     runStatus: normalizeSessionRunSummaryStatus(value.runStatus),
+    // Session-owned approval mode mirror. Absent for an entry written before the
+    // field existed; the project-wide pass then reads the body instead of guessing.
+    ...(value.approvalMode === 'approve-all' || value.approvalMode === 'ask' ? { approvalMode: value.approvalMode } : {}),
     messageCount: nonNegativeInteger(value.messageCount),
     workspaceKey,
     workspaceName: nonEmptyString(value.workspaceName) ?? workspaceName,
@@ -1163,10 +1189,6 @@ function chooseActiveSessionIdFromEntries(entries: readonly SessionIndexEntry[],
 
 function manifestEntryToMetadata(entry: GlobalSessionWorkspaceManifestEntry | undefined): WorkspaceMetadata | undefined {
   return entry ? { key: entry.workspaceKey, name: entry.workspaceName, folderUris: entry.workspaceFolders, activeSessionId: entry.activeSessionId, updatedAt: entry.updatedAt } : undefined;
-}
-
-function normalizeApprovalMode(value: unknown): ApprovalMode {
-  return value === 'approve-all' ? value : 'ask';
 }
 
 function nonEmptyString(value: unknown): string | undefined {

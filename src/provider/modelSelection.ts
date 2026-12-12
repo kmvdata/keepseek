@@ -18,6 +18,8 @@ import {
 export interface PendingModelSelection extends ModelSelection {
   requestedAt: string;
   requestGeneration: number;
+  /** The conversation this switch belongs to; it never applies to another one. */
+  sessionId: string;
   confirmedRiskKeys: string[];
 }
 
@@ -32,70 +34,83 @@ export function isBackgroundModelSelectionLocked(status: BackgroundRunStatus | u
 }
 
 /**
- * Runtime-only coordination for model selection. It deliberately owns no chat
- * messages or persisted session state, so selection feedback can never enter a
- * provider request.
+ * Runtime-only coordination for model selection, one lane per conversation.
+ *
+ * The main model is session-owned: a click in one conversation must neither
+ * invalidate nor be invalidated by a click in another, and a switch queued while
+ * a run is in flight may only be applied to the session that asked for it. The
+ * coordinator therefore keys every piece of state by session id and deliberately
+ * owns no chat messages or persisted session state, so selection feedback can
+ * never enter a provider request.
  */
 export class ModelSelectionTransactionCoordinator {
-  private generation = 0;
-  private currentRun: ModelSelection | undefined;
-  private pending: PendingModelSelection | undefined;
+  private readonly generations = new Map<string, number>();
+  private readonly pendings = new Map<string, PendingModelSelection>();
+  private currentRun: { sessionId: string; selection: ModelSelection } | undefined;
 
-  public beginRequest(): number {
-    this.generation += 1;
-    return this.generation;
+  public beginRequest(sessionId: string): number {
+    const next = (this.generations.get(sessionId) ?? 0) + 1;
+    this.generations.set(sessionId, next);
+    return next;
   }
 
-  public isCurrent(generation: number): boolean {
-    return generation === this.generation;
+  public isCurrent(sessionId: string, generation: number): boolean {
+    return generation === (this.generations.get(sessionId) ?? 0);
   }
 
-  public beginRun(selection: ModelSelection): void {
-    this.currentRun = { ...selection };
+  public beginRun(sessionId: string, selection: ModelSelection): void {
+    this.currentRun = { sessionId, selection: { ...selection } };
   }
 
-  public finishRun(): PendingModelSelection | undefined {
-    this.currentRun = undefined;
-    return this.pending ? { ...this.pending, confirmedRiskKeys: [...this.pending.confirmedRiskKeys] } : undefined;
+  public finishRun(sessionId: string): PendingModelSelection | undefined {
+    if (this.currentRun?.sessionId === sessionId) this.currentRun = undefined;
+    const pending = this.pendings.get(sessionId);
+    return pending ? clonePending(pending) : undefined;
   }
 
-  public queuePending(input: Omit<PendingModelSelection, 'requestGeneration'>, generation: number): boolean {
-    if (!this.isCurrent(generation)) {
+  public queuePending(
+    input: Omit<PendingModelSelection, 'requestGeneration'>,
+    generation: number
+  ): boolean {
+    if (!this.isCurrent(input.sessionId, generation)) {
       return false;
     }
-    this.pending = {
+    this.pendings.set(input.sessionId, {
       ...input,
       confirmedRiskKeys: [...input.confirmedRiskKeys],
       requestGeneration: generation
-    };
+    });
     return true;
   }
 
-  public commit(generation: number): boolean {
-    if (!this.isCurrent(generation)) {
+  public commit(sessionId: string, generation: number): boolean {
+    if (!this.isCurrent(sessionId, generation)) {
       return false;
     }
-    this.pending = undefined;
+    this.pendings.delete(sessionId);
     return true;
   }
 
-  public clearPending(generation = this.beginRequest()): boolean {
-    if (!this.isCurrent(generation)) {
+  public clearPending(sessionId: string, generation = this.beginRequest(sessionId)): boolean {
+    if (!this.isCurrent(sessionId, generation)) {
       return false;
     }
-    this.pending = undefined;
+    this.pendings.delete(sessionId);
     return true;
   }
 
-  public getSnapshot(): ModelSelectionTransactionSnapshot {
+  public getSnapshot(sessionId: string): ModelSelectionTransactionSnapshot {
+    const pending = this.pendings.get(sessionId);
     return {
-      generation: this.generation,
-      currentRun: this.currentRun ? { ...this.currentRun } : undefined,
-      pending: this.pending
-        ? { ...this.pending, confirmedRiskKeys: [...this.pending.confirmedRiskKeys] }
-        : undefined
+      generation: this.generations.get(sessionId) ?? 0,
+      currentRun: this.currentRun?.sessionId === sessionId ? { ...this.currentRun.selection } : undefined,
+      pending: pending ? clonePending(pending) : undefined
     };
   }
+}
+
+function clonePending(pending: PendingModelSelection): PendingModelSelection {
+  return { ...pending, confirmedRiskKeys: [...pending.confirmedRiskKeys] };
 }
 
 export interface ModelSwitchImpact {

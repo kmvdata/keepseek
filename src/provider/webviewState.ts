@@ -100,6 +100,7 @@ export type LightweightStateKey =
 /** Keys `postStartupSettingsPatch()` always sends. */
 export type StartupSettingsStateKey =
   | 'activeSessionId'
+  | 'agentSettings'
   | 'approvalMode'
   | 'backgroundAvailableScripts'
   | 'commandSettingsReadiness'

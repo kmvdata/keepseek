@@ -92,18 +92,6 @@
     "configuration": {
       "title": "KeepSeek",
       "properties": {
-        "kmvdata.keepseek.selectedSourceId": {
-          "type": "string",
-          "default": "",
-          "scope": "window",
-          "markdownDescription": "Source ID paired with `kmvdata.keepseek.selectedModelId` for the selected model. This is model identity, not a globally active source."
-        },
-        "kmvdata.keepseek.selectedModelId": {
-          "type": "string",
-          "default": "",
-          "scope": "window",
-          "markdownDescription": "Selected model for the current workspace. An empty or unavailable value adopts the global default model, or the first available model when no explicit default is valid."
-        },
         "kmvdata.keepseek.gitReleaseGrants": {
           "type": "array",
           "scope": "machine",
@@ -195,33 +183,6 @@
           "scope": "machine",
           "default": "",
           "markdownDescription": "Explicit Python interpreter path that overrides the VS Code selection for `keepseek_run_draft`. Empty means follow the VS Code-selected environment. User settings only. / 显式指定 `keepseek_run_draft` 使用的 Python 解释器路径，优先于 VS Code 的选择。留空表示跟随 VS Code 选中的环境。仅使用用户设置。"
-        },
-        "kmvdata.keepseek.thinkingEnabled": {
-          "type": "boolean",
-          "default": true,
-          "scope": "window",
-          "markdownDescription": "Enable Thinking mode for the current workspace."
-        },
-        "kmvdata.keepseek.reasoningEffort": {
-          "type": "string",
-          "default": "high",
-          "scope": "window",
-          "enum": [
-            "high",
-            "max"
-          ],
-          "markdownDescription": "Thinking effort for the current workspace."
-        },
-        "kmvdata.keepseek.compressionThreshold": {
-          "type": "string",
-          "default": "balanced",
-          "scope": "window",
-          "enum": [
-            "aggressive",
-            "balanced",
-            "cache"
-          ],
-          "markdownDescription": "Automatic history compaction threshold for the current workspace: 70% early cleanup, 80% balanced, or 85% cache first."
         },
         "kmvdata.keepseek.language": {
           "type": "string",

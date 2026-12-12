@@ -26,12 +26,24 @@ import {
   ContextCompressionState,
   HistorySummary,
   HistoryArchiveEntry,
+  type AgentSettings,
   type ApprovalMode,
+  type ModelSelection,
   RepairLoopState,
   SessionRequestProtocol,
   WorkspaceSummary,
   MAX_STORED_EXTERNAL_READ_ROOTS,
 } from '../shared/types';
+import {
+  DEFAULT_SESSION_AGENT_SETTINGS,
+  SESSION_COMMAND_SETTINGS_VERSION,
+  cloneSessionCommandSettings,
+  normalizeSessionAgentSettings,
+  normalizeSessionApprovalMode,
+  normalizeSessionModelSelection,
+  resolveSessionCommandSettings,
+  type SessionCommandSettings
+} from '../shared/sessionCommandSettings';
 import type { ProjectQueueService } from './queue/queueService';
 import { moveToIndex, promoteToFront } from './queue/projectQueue';
 import type { ProjectSessionQueue } from './queue/types';
@@ -64,7 +76,12 @@ export type BoundedSessionSelection =
   | { status: 'timeout' };
 export interface StoredWorkspaceSessionState {
   activeSessionId: string;
-  approvalMode?: ApprovalMode;
+  /**
+   * Pre-session-scope project approval mode, read once from an old workspace
+   * index so conversations written by that design keep their behaviour. It is
+   * never written again: the mode belongs to each session now.
+   */
+  legacyApprovalMode?: ApprovalMode;
   sessions: ChatSession[];
   /** Small index records. Sharded adapters return these without loading message bodies. */
   sessionSummaries?: ChatSessionSummary[];
@@ -123,7 +140,6 @@ export class ChatSessionStore {
   private sessions: ChatSession[] = [];
   private sessionSummaries = new Map<string, ChatSessionSummary>();
   private activeSessionIdValue = '';
-  private approvalModeValue: ApprovalMode = 'ask';
   private readonly stagedTitles = new Map<string, StagedSessionTitle>();
   private readonly titleSessionPins = new Map<string, number>();
   private readonly deletedSessionKeys = new Set<string>();
@@ -392,8 +408,19 @@ export class ChatSessionStore {
     return this.workspaceScope.key;
   }
 
-  public get approvalMode(): ApprovalMode {
-    return this.approvalModeValue;
+  /**
+   * Approval mode for a session that may not be resident.
+   *
+   * The project-wide approve-all pass needs to skip `ask` conversations without
+   * decoding their bodies, so the durable summary carries a mirror. A resident
+   * session's own field always wins; `undefined` means "unknown", which makes the
+   * caller hydrate the body instead of guessing.
+   */
+  public getSessionApprovalMode(sessionId: string): ApprovalMode | undefined {
+    const session = this.getSessionById(sessionId);
+    if (session) return normalizeSessionApprovalMode(session.approvalMode);
+    const summary = this.sessionSummaries.get(sessionId);
+    return summary?.approvalMode ? normalizeSessionApprovalMode(summary.approvalMode) : undefined;
   }
 
   /**
@@ -438,7 +465,10 @@ export class ChatSessionStore {
     // Keep the unused conversation (and its settings) in place. In particular,
     // do not persist it as a history entry just because New was clicked again.
     if (!this.hasUserMessages) return this.getActiveSession();
-    const session = createEmptySession(language, this.workspaceScope, this.approvalModeValue);
+    // A new conversation inherits the four command-menu values of the one the user
+    // is leaving, as a snapshot: later changes to that parent never move it.
+    const inherited = cloneSessionCommandSettings(resolveSessionCommandSettings(this.getActiveSession()));
+    const session = createEmptySession(language, this.workspaceScope, inherited);
     this.sessions.unshift(session);
     this.setActiveSessionId(session.id);
     onSaving?.(session.id);
@@ -452,12 +482,57 @@ export class ChatSessionStore {
   public async setApprovalMode(approvalMode: ApprovalMode): Promise<boolean> {
     if (approvalMode !== 'ask' && approvalMode !== 'approve-all') return false;
     const session = this.getActiveSession();
-    if (this.approvalModeValue === approvalMode && session.approvalMode === approvalMode) {
+    if (normalizeSessionApprovalMode(session.approvalMode) === approvalMode
+      && session.commandSettingsVersion === SESSION_COMMAND_SETTINGS_VERSION) {
       return false;
     }
 
-    this.approvalModeValue = approvalMode;
     session.approvalMode = approvalMode;
+    session.commandSettingsVersion = SESSION_COMMAND_SETTINGS_VERSION;
+    session.updatedAt = new Date().toISOString();
+    await this.persist();
+    return true;
+  }
+
+  /** Thinking / effort / auto-compact threshold of the active conversation. */
+  public async setActiveSessionAgentSettings(settings: AgentSettings): Promise<boolean> {
+    const session = this.getActiveSession();
+    const next = normalizeSessionAgentSettings(settings);
+    const current = normalizeSessionAgentSettings(session.agentSettings);
+    if (session.commandSettingsVersion === SESSION_COMMAND_SETTINGS_VERSION
+      && current.thinkingEnabled === next.thinkingEnabled
+      && current.reasoningEffort === next.reasoningEffort
+      && current.compressionThreshold === next.compressionThreshold) {
+      return false;
+    }
+
+    session.agentSettings = next;
+    session.commandSettingsVersion = SESSION_COMMAND_SETTINGS_VERSION;
+    session.updatedAt = new Date().toISOString();
+    await this.persist();
+    return true;
+  }
+
+  /**
+   * Main model of one conversation.
+   *
+   * `undefined` returns the session to the system default model. The value is a
+   * user decision; a model that is merely unavailable is never written here, so it
+   * can come back when the source does.
+   */
+  public async setSessionModelSelection(sessionId: string, selection: ModelSelection | undefined): Promise<boolean> {
+    const session = this.getSessionById(sessionId);
+    if (!session) return false;
+    const next = normalizeSessionModelSelection(selection);
+    const current = normalizeSessionModelSelection(session.modelSelection);
+    if (session.commandSettingsVersion === SESSION_COMMAND_SETTINGS_VERSION
+      && (next?.sourceId ?? '') === (current?.sourceId ?? '')
+      && (next?.modelId ?? '') === (current?.modelId ?? '')) {
+      return false;
+    }
+
+    session.modelSelection = next;
+    session.commandSettingsVersion = SESSION_COMMAND_SETTINGS_VERSION;
     session.updatedAt = new Date().toISOString();
     await this.persist();
     return true;
@@ -496,7 +571,9 @@ export class ChatSessionStore {
     // sidebar by last activity, so bumping it here would both reorder the list
     // on every click and force the shard's header (and therefore every stale
     // byte beneath it) to be rewritten. Only the catalog's active id changes.
-    session.approvalMode = this.approvalModeValue;
+    //
+    // The command-menu values are NOT copied from anywhere: they belong to this
+    // conversation and survive navigating away from it.
     this.setActiveSessionId(session.id);
     options.onSaving?.(session.id);
     await measureSessionSelection('active-selection-save', session.id, () => this.persistSelection());
@@ -530,7 +607,9 @@ export class ChatSessionStore {
     const copied: ChatSession = {
       ...source,
       pendingHistoryTruncation: undefined,
-      approvalMode: this.approvalModeValue,
+      // The copy keeps the source conversation's command-menu values: a copy is
+      // a copy, and switching its model or approval mode would silently change
+      // what the copied history was produced under.
       id: randomUUID(),
       messages: source.messages.map(copyMessage),
       contextCompression: undefined,
@@ -650,7 +729,7 @@ export class ChatSessionStore {
     }
 
     if (deletedActiveSession) {
-      const session = createEmptySession(this.language, this.workspaceScope, this.approvalModeValue);
+      const session = createEmptySession(this.language, this.workspaceScope, undefined);
       this.sessions.unshift(session);
       this.setActiveSessionId(session.id);
     } else {
@@ -720,7 +799,7 @@ export class ChatSessionStore {
       pending.snapshot.sessionSummaries = pending.snapshot.sessionSummaries?.filter(session => !ids.has(session.id));
     }
     if (ids.has(previousActive)) {
-      const blank = createEmptySession(this.language, this.workspaceScope, this.approvalModeValue);
+      const blank = createEmptySession(this.language, this.workspaceScope, undefined);
       this.sessions.unshift(blank);
       this.setActiveSessionId(blank.id);
     }
@@ -805,7 +884,6 @@ export class ChatSessionStore {
     const revision = ++this.persistRevision;
     const snapshot: StoredWorkspaceSessionState = {
       activeSessionId: this.activeSessionIdValue,
-      approvalMode: this.approvalModeValue,
       // A usable composer is not yet a historical conversation. Settings and
       // navigation still save their metadata without serializing blank shards.
       sessions: selectionOnly ? [] : this.sessions.filter(session => session.messages.length > 0).map(snapshotSession),
@@ -1119,16 +1197,17 @@ export class ChatSessionStore {
     const stored = await this.sessionStorage.loadWorkspace(this.workspaceScope, options);
     // Production activation explicitly starts blank. Adapters may return bodies
     // for deliberate restore callers, but they cannot select them in fresh mode.
-    const sessions = options.fresh ? [] : normalizeStoredSessions({ sessions: stored.sessions }, this.workspaceScope);
+    const sessions = options.fresh ? [] : normalizeStoredSessions(
+      { sessions: stored.sessions },
+      this.workspaceScope,
+      { legacyApprovalMode: stored.legacyApprovalMode }
+    );
 
     this.sessions = sessions.filter((session) => this.isInCurrentWorkspace(session));
     this.sessionSummaries = new Map((stored.sessionSummaries ?? this.sessions.map((session) => toSessionSummary(session, this.language)))
       .filter((summary) => summary.workspaceKey === this.workspaceScope.key)
       .map((summary) => [summary.id, summary]));
     this.activeSessionIdValue = !options.fresh && typeof stored.activeSessionId === 'string' ? stored.activeSessionId : '';
-    const storedActiveSession = this.sessions.find((session) => session.id === this.activeSessionIdValue)
-      ?? this.getCurrentWorkspaceSessions()[0];
-    this.approvalModeValue = normalizeStoredApprovalMode(stored.approvalMode ?? storedActiveSession?.approvalMode);
     this.ensureActiveSession();
     this.compact();
     // Align the project queue with what is actually on disk. A queue failure must
@@ -1142,17 +1221,17 @@ export class ChatSessionStore {
     const currentSessions = this.getCurrentWorkspaceSessions();
     const existing = currentSessions.find((session) => session.id === this.activeSessionIdValue);
     if (existing) {
-      existing.approvalMode = this.approvalModeValue;
       this.setActiveSessionId(existing.id);
       return existing;
     }
 
+    // No conversation to inherit from: the documented defaults apply (Ask, 80 %,
+    // Effort Off) and the model follows the system default.
     const fallback = currentSessions[0]
-      ?? createEmptySession(this.language, this.workspaceScope, this.approvalModeValue);
+      ?? createEmptySession(this.language, this.workspaceScope, undefined);
     if (!currentSessions.length) {
       this.sessions.unshift(fallback);
     }
-    fallback.approvalMode = this.approvalModeValue;
     this.setActiveSessionId(fallback.id);
     return fallback;
   }
@@ -1241,19 +1320,36 @@ export class ChatSessionStore {
   }
 }
 
+/**
+ * A new conversation.
+ *
+ * `inherited` is the resolved snapshot of the conversation it was created from
+ * (the one the user is leaving); `undefined` means there was nothing to inherit,
+ * so the documented defaults apply: Ask, 80 % (balanced), Effort Off, and the
+ * system default model.
+ */
 export function createEmptySession(
   language: KeepseekLanguage = getConfiguredKeepseekLanguage(),
   workspaceScope: WorkspaceSessionScope = getCurrentWorkspaceSessionScope(),
-  approvalMode: ApprovalMode = 'ask'
+  inherited?: SessionCommandSettings
 ): ChatSession {
   const now = new Date().toISOString();
+  const commandSettings = inherited
+    ? cloneSessionCommandSettings(inherited)
+    : {
+      approvalMode: normalizeSessionApprovalMode(undefined),
+      agentSettings: { ...DEFAULT_SESSION_AGENT_SETTINGS }
+    };
   return {
     id: randomUUID(),
     title: localize(language, 'defaultSessionTitle'),
     autoTitle: normalizeSessionTitle(undefined, undefined),
     messages: [],
     executionTime: { version: 2, byTask: {}, incomplete: false },
-    approvalMode,
+    approvalMode: commandSettings.approvalMode,
+    agentSettings: commandSettings.agentSettings,
+    ...(commandSettings.modelSelection ? { modelSelection: commandSettings.modelSelection } : {}),
+    commandSettingsVersion: SESSION_COMMAND_SETTINGS_VERSION,
     activeSkillIds: [],
     requestProtocol: createNewSessionRequestProtocol(now),
     createdAt: now,
@@ -1263,10 +1359,6 @@ export function createEmptySession(
     workspaceFolders: workspaceScope.folderUris,
     isFavorite: false
   };
-}
-
-function normalizeStoredApprovalMode(value: unknown): ApprovalMode {
-  return value === 'approve-all' ? value : 'ask';
 }
 
 export function createSessionTitle(prompt: string, language: KeepseekLanguage = getConfiguredKeepseekLanguage()): string {
@@ -1293,7 +1385,10 @@ function toSessionSummary(session: ChatSession, language: KeepseekLanguage): Cha
     lastCompletedAt: deriveSessionLastCompletedAt(session) || undefined,
     // The durable run conclusion travels with the row, so the index can still
     // describe a conversation whose body is not resident.
-    runStatus: deriveSessionRunSummaryStatus(session)
+    runStatus: deriveSessionRunSummaryStatus(session),
+    // Derived mirror only: the project-wide approve-all pass reads it to skip
+    // `ask` conversations without decoding their bodies.
+    approvalMode: normalizeSessionApprovalMode(session.approvalMode)
   };
 }
 
@@ -1480,7 +1575,23 @@ export function getCurrentWorkspaceSessionScope(): WorkspaceSessionScope {
   };
 }
 
-export function normalizeStoredSessions(value: unknown, workspaceScope: WorkspaceSessionScope): ChatSession[] {
+export interface StoredSessionNormalizationOptions {
+  /**
+   * Project approval mode of an old workspace index.
+   *
+   * A body written by the old design carries only a mirror of that project
+   * decision, so it is not a per-conversation choice: adopting the project value
+   * once keeps the conversation behaving exactly as it did before the switch to
+   * session-scoped settings. Never consulted for a versioned body.
+   */
+  legacyApprovalMode?: ApprovalMode;
+}
+
+export function normalizeStoredSessions(
+  value: unknown,
+  workspaceScope: WorkspaceSessionScope,
+  options: StoredSessionNormalizationOptions = {}
+): ChatSession[] {
   if (!isRecord(value) || !Array.isArray(value.sessions)) {
     return [];
   }
@@ -1517,19 +1628,24 @@ export function normalizeStoredSessions(value: unknown, workspaceScope: Workspac
       ? item.workspaceFolders.filter((folder): folder is string => typeof folder === 'string' && Boolean(folder))
       : workspaceScope.folderUris;
     const autoTitle = normalizeSessionTitle(item.autoTitle, customTitle, { messages });
+    const requestProtocol = normalizeSessionRequestProtocol(item.requestProtocol);
+    const commandSettings = resolveStoredCommandSettings(item, requestProtocol, options.legacyApprovalMode);
 
     sessions.push({
       id: item.id,
       title,
       autoTitle,
       messages,
-      approvalMode: normalizeStoredApprovalMode(item.approvalMode),
+      approvalMode: commandSettings.approvalMode,
+      agentSettings: commandSettings.agentSettings,
+      ...(commandSettings.modelSelection ? { modelSelection: commandSettings.modelSelection } : {}),
+      commandSettingsVersion: SESSION_COMMAND_SETTINGS_VERSION,
       pendingHistoryTruncation: normalizePendingHistoryTruncation(item.pendingHistoryTruncation, item.id, normalizeStoredMessage),
       activeSkillIds: normalizeStringArray(item.activeSkillIds),
       externalReadRoots: normalizeStoredExternalReadRoots(item.externalReadRoots),
       projectScopeUri: normalizeProjectScopeUri(item.projectScopeUri),
       frozenImplicitSkillIds: normalizeStringArray(item.frozenImplicitSkillIds),
-      requestProtocol: normalizeSessionRequestProtocol(item.requestProtocol),
+      requestProtocol,
       historyArchive: normalizeHistoryArchive(item.historyArchive),
       contextCompression: normalizeContextCompressionState(item.contextCompression),
       contextInstructions: typeof item.contextInstructions === 'string'
@@ -1562,6 +1678,38 @@ export function normalizeStoredSessions(value: unknown, workspaceScope: Workspac
   }
 
   return sortSessionsByUpdatedAt(sessions);
+}
+
+/**
+ * The command-menu values of a stored body.
+ *
+ * A versioned body is authoritative. A body from the old project-wide design
+ * adopts the values that were actually in effect for it: the project approval
+ * mode from the workspace index and the model lane its last provider request
+ * used. Thinking / effort and the compact threshold had no per-conversation
+ * source (they were workspace settings that no longer exist), so they take the
+ * documented defaults.
+ */
+function resolveStoredCommandSettings(
+  item: Record<string, unknown>,
+  requestProtocol: SessionRequestProtocol | undefined,
+  legacyApprovalMode: ApprovalMode | undefined
+): { approvalMode: ApprovalMode; agentSettings: AgentSettings; modelSelection?: ModelSelection } {
+  if (item.commandSettingsVersion === SESSION_COMMAND_SETTINGS_VERSION) {
+    return {
+      approvalMode: normalizeSessionApprovalMode(item.approvalMode),
+      agentSettings: normalizeSessionAgentSettings(item.agentSettings),
+      modelSelection: normalizeSessionModelSelection(item.modelSelection)
+    };
+  }
+  return {
+    approvalMode: normalizeSessionApprovalMode(legacyApprovalMode ?? item.approvalMode),
+    agentSettings: { ...DEFAULT_SESSION_AGENT_SETTINGS },
+    modelSelection: normalizeSessionModelSelection({
+      sourceId: requestProtocol?.sourceId,
+      modelId: requestProtocol?.modelId
+    })
+  };
 }
 
 /** Unknown shapes degrade to "no marker" instead of throwing: old data simply has none. */

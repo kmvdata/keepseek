@@ -43,7 +43,7 @@ export function getScript(): string {
         lockedByBackground: false
       },
       agentSettings: {
-        thinkingEnabled: true,
+        thinkingEnabled: false,
         reasoningEffort: 'high',
         compressionThreshold: 'balanced'
       },
@@ -2477,7 +2477,7 @@ ${conversationsSessionListFragment.source}
     function getCurrentAgentSettings() {
       var configured = state.agentSettings || {};
       return {
-        thinkingEnabled: typeof configured.thinkingEnabled === 'boolean' ? configured.thinkingEnabled : true,
+        thinkingEnabled: typeof configured.thinkingEnabled === 'boolean' ? configured.thinkingEnabled : false,
         reasoningEffort: configured.reasoningEffort === 'max' ? 'max' : 'high',
         compressionThreshold: configured.compressionThreshold === 'aggressive' || configured.compressionThreshold === 'cache'
           ? configured.compressionThreshold

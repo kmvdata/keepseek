@@ -183,32 +183,66 @@ function chatCompletionsUrl(baseUrl) {
   return url.toString();
 }
 
+/**
+ * The DeepSeek account this probe may use.
+ *
+ * The main model is a per-conversation setting now, so workspace settings no
+ * longer carry `selectedSourceId/selectedModelId`. An explicitly configured pair
+ * is still honoured when this checkout has one; otherwise the first enabled
+ * DeepSeek account with an API key and a listed model is used.
+ */
 async function readSelectedSource(storageDir) {
-  const settingsText = await fs.readFile(path.join('.vscode', 'settings.json'), 'utf8');
-  const settings = JSON.parse(settingsText);
-  const sourceId = settings['kmvdata.keepseek.selectedSourceId'];
-  const modelId = settings['kmvdata.keepseek.selectedModelId'];
-  if (typeof sourceId !== 'string' || !sourceId.trim() || typeof modelId !== 'string' || !modelId.trim()) {
-    throw new Error('workspace settings lack selectedSourceId/selectedModelId');
-  }
-  const file = path.join(storageDir, 'accounts', 'deepseek', sourceId.trim() + '.json');
+  let settings = {};
+  try { settings = JSON.parse(await fs.readFile(path.join('.vscode', 'settings.json'), 'utf8')); } catch { /* optional */ }
+  const configuredSourceId = typeof settings['kmvdata.keepseek.selectedSourceId'] === 'string'
+    ? settings['kmvdata.keepseek.selectedSourceId'].trim() : '';
+  const configuredModelId = typeof settings['kmvdata.keepseek.selectedModelId'] === 'string'
+    ? settings['kmvdata.keepseek.selectedModelId'].trim() : '';
+  const directory = path.join(storageDir, 'accounts', 'deepseek');
+  const file = configuredSourceId
+    ? path.join(directory, configuredSourceId + '.json')
+    : await firstEnabledDeepSeekAccount(directory);
+  if (!file) throw new Error('no enabled DeepSeek account with a listed model was found');
   const source = JSON.parse(await fs.readFile(file, 'utf8'));
-  if (source.id !== sourceId.trim() || source.provider !== 'deepseek') {
+  const sourceId = typeof source?.id === 'string' ? source.id.trim() : '';
+  if (!sourceId || source.provider !== 'deepseek') {
     throw new Error('account file identity mismatch');
   }
   if (source.enabled === false) throw new Error('selected source is disabled');
   const apiKey = typeof source.apiKey === 'string' ? source.apiKey.trim() : '';
   if (!apiKey) throw new Error('selected source has no api key');
+  const listed = Array.isArray(source.models) ? source.models : [];
+  const modelId = configuredModelId
+    || (listed.find((model) => model && typeof model.id === 'string' && model.id.trim())?.id ?? '').trim();
+  if (!modelId) throw new Error('the selected DeepSeek account lists no model id');
   const baseUrl = typeof source.baseUrl === 'string' && source.baseUrl.trim()
     ? source.baseUrl.trim()
     : DEFAULT_DEEPSEEK_BASE_URL;
   return {
-    sourceId: sourceId.trim(),
-    modelId: modelId.trim(),
+    sourceId,
+    modelId,
     apiKey,
     baseUrl,
-    modelListed: Array.isArray(source.models) && source.models.some((model) => model && model.id === modelId.trim())
+    modelListed: listed.some((model) => model && model.id === modelId)
   };
+}
+
+async function firstEnabledDeepSeekAccount(directory) {
+  let names;
+  try { names = await fs.readdir(directory); } catch { return undefined; }
+  for (const name of names.filter((entry) => entry.endsWith('.json')).sort()) {
+    const file = path.join(directory, name);
+    try {
+      const source = JSON.parse(await fs.readFile(file, 'utf8'));
+      if (source?.enabled === false || source?.provider !== 'deepseek') continue;
+      if (typeof source?.apiKey !== 'string' || !source.apiKey.trim()) continue;
+      if (!Array.isArray(source.models) || !source.models.some((model) => model && typeof model.id === 'string' && model.id.trim())) continue;
+      return file;
+    } catch {
+      // An unreadable account file is simply not a candidate.
+    }
+  }
+  return undefined;
 }
 
 async function postImage({ url, apiKey, modelId, dataUrl }) {

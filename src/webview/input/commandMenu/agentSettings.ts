@@ -46,12 +46,20 @@ export const agentEffortBindingFragment: WebviewFragment = {
   id: 'command-menu.agent-settings.effort-binding',
   source: `
       if (commandEffortSlider) {
+        // Dragging previews the level locally; the value is committed once, when
+        // the slider is released, so a drag never becomes dozens of saves of the
+        // conversation it belongs to.
         commandEffortSlider.addEventListener('input', function() {
           if (state.isBusy) { return; }
           var effortValue = Number(commandEffortSlider.value);
-          updateAgentSettingsFromControls();
+          state.agentSettings = readAgentSettingsFromControls();
           renderCommandMenu();
           setComposerStatus(effortValue <= 0 ? t('thinkingOff') : effortLabels[effortValue >= 2 ? 'max' : 'high']);
+        });
+        commandEffortSlider.addEventListener('change', function() {
+          if (state.isBusy) { return; }
+          updateAgentSettingsFromControls();
+          renderCommandMenu();
         });
       }
 
@@ -148,7 +156,9 @@ export const agentSettingsHelpersFragment: WebviewFragment = {
       function getAgentSettings() {
         var configured = state.agentSettings || {};
         return {
-          thinkingEnabled: typeof configured.thinkingEnabled === 'boolean' ? configured.thinkingEnabled : true,
+          // A conversation starts with Effort off unless the host published its own
+          // value; never fall back to the old workspace default.
+          thinkingEnabled: typeof configured.thinkingEnabled === 'boolean' ? configured.thinkingEnabled : false,
           reasoningEffort: configured.reasoningEffort === 'max' ? 'max' : 'high',
           compressionThreshold: normalizeCompressionThreshold(configured.compressionThreshold)
         };

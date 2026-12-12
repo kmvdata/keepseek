@@ -126,7 +126,7 @@ test('the index persists the order key and restores it after a restart', async (
     id: 'finished', workspaceKey: scope.key, workspaceName: scope.name
   };
   await new GlobalSessionStorage(vscode.Uri.file(root)).saveWorkspace(scope, {
-    activeSessionId: 'finished', approvalMode: 'ask', sessions: [finished]
+    activeSessionId: 'finished', sessions: [finished]
   });
 
   const loaded = await new GlobalSessionStorage(vscode.Uri.file(root)).loadWorkspace(scope);

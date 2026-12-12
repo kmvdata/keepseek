@@ -1,8 +1,5 @@
-import * as vscode from 'vscode';
 import { KEEPSEEK_CONFIGURATION_NAMESPACE } from './identity';
 import type { KeepseekLanguage } from './i18n';
-
-const selectionKeys = ['selectedSourceId', 'selectedModelId'] as const;
 
 /** A stale installed manifest cannot be repaired by writing an unregistered key. */
 export function withConfigurationRegistrationHelp(error: unknown, language: KeepseekLanguage): unknown {
@@ -15,22 +12,22 @@ export function withConfigurationRegistrationHelp(error: unknown, language: Keep
   return new Error(`${help}\n${message}`, { cause: error });
 }
 
-/** Report only registration identities, never configuration/account values. */
+/**
+ * Report only registration identities, never configuration/account values.
+ *
+ * The main model and the thinking / effort / compact threshold are session state
+ * now, so there is no selection key to look for: this attests that the packaged
+ * manifest still declares the runtime namespace and how many keys it carries.
+ */
 export function getConfigurationRegistrationDiagnostics(packageJson: unknown) {
   const manifest = packageJson as { contributes?: { configuration?: unknown } } | undefined;
   const contribution = manifest?.contributes?.configuration;
   const nodes = Array.isArray(contribution) ? contribution : [contribution];
-  const declaredSelectionKeys = selectionKeys.filter(key => nodes.some(node => {
+  const declaredKeys = nodes.flatMap(node => {
     const properties = (node as { properties?: Record<string, unknown> } | undefined)?.properties;
-    return properties && Object.hasOwn(properties, `${KEEPSEEK_CONFIGURATION_NAMESPACE}.${key}`);
-  }));
-  try {
-    const config = vscode.workspace.getConfiguration(KEEPSEEK_CONFIGURATION_NAMESPACE);
-    return { namespace: KEEPSEEK_CONFIGURATION_NAMESPACE, declaredSelectionKeys,
-      missingSelectionDefaults: selectionKeys.filter(key => config.inspect(key)?.defaultValue === undefined),
-      inspectionAvailable: true };
-  } catch {
-    return { namespace: KEEPSEEK_CONFIGURATION_NAMESPACE, declaredSelectionKeys,
-      missingSelectionDefaults: [], inspectionAvailable: false };
-  }
+    return properties
+      ? Object.keys(properties).filter(key => key.startsWith(`${KEEPSEEK_CONFIGURATION_NAMESPACE}.`))
+      : [];
+  });
+  return { namespace: KEEPSEEK_CONFIGURATION_NAMESPACE, declaredKeyCount: declaredKeys.length };
 }

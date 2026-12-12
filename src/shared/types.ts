@@ -1101,7 +1101,24 @@ export interface ChatSession {
   pendingHistoryTruncation?: import('../sessions/historyTruncation').PendingHistoryTruncation;
   userTaskBudgets?: Record<string, import('../sessions/userTaskBudget').UserTaskBudget>;
   executionTime?: import('../sessions/executionTimeStats').SessionExecutionTime;
+  /** Approval mode of this conversation. Session-owned since `commandSettingsVersion: 1`. */
   approvalMode?: ApprovalMode;
+  /**
+   * Version of the session-owned command-menu values.
+   *
+   * `1` means this body was written by the session-scoped design: `approvalMode`,
+   * `agentSettings` and `modelSelection` are this conversation's own decisions.
+   * Absent means a body from the old project-wide design, whose `approvalMode`
+   * was only a mirror of the project choice; loading adopts the legacy value once.
+   */
+  commandSettingsVersion?: number;
+  /** Thinking / effort and the auto-compact threshold of this conversation. */
+  agentSettings?: AgentSettings;
+  /**
+   * Main model of this conversation; absent follows the system default model.
+   * A fallback is never persisted: an unavailable model is resolved at use time.
+   */
+  modelSelection?: ModelSelection;
   /**
    * 本轮 input 产生的外部目录根别名表（持久化）。它只派生子树只读，永不参与写
    * 路径、DraftEdit 目标或 DraftRun cwd（R3）。别名只是展示与解析标签，不构成
@@ -1237,6 +1254,14 @@ export interface ChatSessionSummary {
   workspaceName: string;
   isFavorite: boolean;
   customTitle?: string;
+  /**
+   * Approval-mode mirror of the session row.
+   *
+   * The project-wide approve-all pass reads it to skip `ask` conversations whose
+   * body is not resident. It is derived from the session (`toSessionSummary`) and
+   * is never a second authority: a resident session's own field decides.
+   */
+  approvalMode?: ApprovalMode;
 }
 
 export interface WorkspaceSummary {
