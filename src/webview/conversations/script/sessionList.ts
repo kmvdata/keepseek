@@ -20,6 +20,10 @@ export const conversationsSessionListFragment: WebviewFragment = {
       selectedSessionIds.clear();
       editingSessionTitleId = '';
       sessionMenuOpen = true;
+      // Rows are drawn from the last published band. Asking the Host for a fresh
+      // one on open means a run that settled while the panel was closed is
+      // corrected at once instead of on the next navigation.
+      vscode.postMessage({ type: 'requestSessionRunRows' });
       renderSessionControls();
     }
 
@@ -42,6 +46,28 @@ export const conversationsSessionListFragment: WebviewFragment = {
       return parts.join(',');
     }
 
+    /** What the row itself draws, without the fields that move while a run streams.
+     *
+     * A summary's updatedAt changes on every streamed delta, and the panel is
+     * rebuilt whenever this key changes. Keying on the whole summary therefore
+     * rebuilt the list several times a second while a run was in flight, which
+     * restarted the breathing marker from its bright phase over and over — the
+     * live row looked almost static exactly when the user was watching it. What a
+     * row paints is stable: identity, title, star, count, and the two order keys.
+     * The time cell is excluded on purpose and patched in place instead, so its
+     * seconds keep advancing without rebuilding the panel. */
+    function sessionRowRenderSignature(session) {
+      return JSON.stringify([
+        session.id,
+        session.title || '',
+        session.customTitle || '',
+        session.isFavorite === true,
+        Number(session.messageCount) || 0,
+        session.createdAt || '',
+        session.lastCompletedAt || ''
+      ]);
+    }
+
     function getSessionMenuRenderKey(sessions) {
       // The rows arrive sorted, so a 'move to top' changes this key by itself and
       // the in-memory rank never has to be listed here.
@@ -51,7 +77,7 @@ export const conversationsSessionListFragment: WebviewFragment = {
       return JSON.stringify([getLanguage(), state.activeSessionId,
         sessionMultiSelectMode, state.sessionRangeDays, sessionWithRunOnly, sessionFavoritesOnly,
         sessionLastCompletedOrder, Array.from(selectedSessionIds),
-        editingSessionTitleId, sessions,
+        editingSessionTitleId, sessions.map(sessionRowRenderSignature),
         editingSessionTitleId ? '' : getSessionStatusRenderKey(sessions)]);
     }
 
@@ -249,7 +275,7 @@ export const conversationsSessionListFragment: WebviewFragment = {
 
         var meta = document.createElement('span');
         meta.className = 'session-menu-item-meta';
-        meta.textContent = formatSessionMeta(session);
+        renderSessionMeta(meta, session);
         var activityTitle = formatSessionActivityTitle(session);
         if (activityTitle) meta.title = activityTitle;
 
@@ -573,11 +599,23 @@ export const conversationsSessionListFragment: WebviewFragment = {
       return Number.isFinite(timestamp) ? timestamp : 0;
     }
 
-    function formatSessionMeta(session) {
+    /** The row's second line: the run's time cell (the date an idle row has always
+     * shown, or how long the run took) followed by the message count.
+     *
+     * Only the time cell carries an identity, because it is the one part that
+     * changes while the panel is open; the count is re-rendered with the row and
+     * never patched live. */
+    function renderSessionMeta(meta, session) {
+      meta.textContent = '';
+      var countLabel = formatSessionMessageCount(session);
+      meta.append(applySessionRunTimeNode(document.createElement('span'), session));
+      if (countLabel) meta.append(document.createTextNode(' · ' + countLabel));
+      return meta;
+    }
+
+    function formatSessionMessageCount(session) {
       var count = Number(session.messageCount) || 0;
-      var countLabel = count > 0 ? t('messageCount', { count: count }) : t('emptySession');
-      var timeLabel = formatSessionTime(session.updatedAt || session.createdAt);
-      return timeLabel ? timeLabel + ' · ' + countLabel : countLabel;
+      return count > 0 ? t('messageCount', { count: count }) : t('emptySession');
     }
 
     function formatSessionTime(value) {

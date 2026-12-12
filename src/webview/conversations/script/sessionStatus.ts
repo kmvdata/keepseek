@@ -7,7 +7,13 @@ import type { WebviewFragment } from '../../input/composition';
  * that projection into a marker on the row. It never decides order, selection or
  * capability — the marker is a hint placed beside the favourite star, and the
  * colour mapping is the contract the list relies on: red = failed, orange
- * (flashing) = running, green = completed.
+ * (breathing, with a halo) = running, green = completed.
+ *
+ * The same projection also decides what the row's time cell means: a row that
+ * records a run shows that run's length alone (the usage panel's "本次时间", named
+ * in the tooltip rather than spelled out in the cell) while an idle row keeps the
+ * date it has always shown. A running row's time breathes together with its
+ * marker, so one glance says "still working".
  *
  * It is a separate fragment because the list fragment owns layout, while "what a
  * status looks like" is a rendering concern of its own that must stay out of the
@@ -71,14 +77,64 @@ export const conversationsSessionStatusFragment: WebviewFragment = {
     }
 
     /** One tooltip that explains both why the row sits where it does and when it
-     * was last touched. */
+     * was last touched. A row that records a run leads with the run's length, the
+     * same number its time cell shows. */
     function formatSessionActivityTitle(session) {
       var parts = [];
       var created = formatSessionTime(session.createdAt);
       var lastActive = formatSessionTime(session.updatedAt);
       if (created) parts.push(t('sessionCreatedAt', { time: created }));
       if (lastActive) parts.push(t('sessionLastActiveAt', { time: lastActive }));
+      var elapsed = formatSessionRunElapsed(sessionRunCurrentMs(sessionRunStatusEntry(session.id)));
+      if (elapsed && sessionRunStatusKind(sessionRunStatusEntry(session.id)) !== 'idle') {
+        parts.unshift(t('sessionRunCurrentTime') + ' ' + elapsed);
+      }
       return parts.join(' · ');
+    }
+
+    /** The run's measured duration, in the usage panel's own clock format, so the
+     * two surfaces can never disagree about what "本次时间" looks like. */
+    function formatSessionRunElapsed(value) {
+      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return '';
+      var totalSeconds = Math.floor(value / 1000);
+      var days = Math.floor(totalSeconds / 86400);
+      var clock = [Math.floor(totalSeconds / 3600) % 24, Math.floor(totalSeconds / 60) % 60, totalSeconds % 60]
+        .map(function(part) { return String(part).padStart(2, '0'); }).join(':');
+      return days ? t(days === 1 ? 'usageDurationDay' : 'usageDurationDays', { days: days }) + ' ' + clock : clock;
+    }
+
+    function sessionRunCurrentMs(entry) {
+      var value = entry && entry.currentMs;
+      return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+    }
+
+    /** What the row's time cell says, and whether it breathes with the marker.
+     *
+     * Idle is the one state that asks for a date: nothing is running, so "when was
+     * this last touched" is the useful fact. Every state that records a run shows
+     * the run's length alone — the cell is a clock, and the tooltip is what names
+     * it "本次时间". A legacy row with no measured duration keeps the date rather
+     * than an empty cell; its next save records the value. */
+    function sessionRunTimeView(session) {
+      var date = formatSessionTime(session.updatedAt || session.createdAt);
+      var kind = sessionRunStatusKind(sessionRunStatusEntry(session.id));
+      if (kind === 'idle') return { text: date, live: false };
+      var elapsed = formatSessionRunElapsed(sessionRunCurrentMs(sessionRunStatusEntry(session.id)));
+      // The clock alone: "本次时间" is the tooltip's word for it, not row text.
+      return elapsed
+        ? { text: elapsed, live: kind === 'running' }
+        : { text: date, live: false };
+    }
+
+    /** Patch one time cell in place. The class is only written when it changes, so
+     * a per-second refresh never restarts the breathing animation mid-phase. */
+    function applySessionRunTimeNode(node, session) {
+      var view = sessionRunTimeView(session);
+      if (node.textContent !== view.text) node.textContent = view.text;
+      var className = 'session-menu-item-time' + (view.live ? ' is-live' : '');
+      if (node.className !== className) node.className = className;
+      node.dataset.sessionTimeId = session.id;
+      return node;
     }
 
     function sessionRunStatusEntry(sessionId) {
@@ -176,6 +232,10 @@ export const conversationsSessionStatusFragment: WebviewFragment = {
         var sessionId = sessions[i].id;
         var badge = sessionMenu.querySelector('[data-session-status-id="' + cssEscape(sessionId) + '"]');
         if (badge instanceof HTMLElement) applyRunStatusBadge(badge, sessionRunStatusEntry(sessionId));
+        // The time cell is part of the same live band: its seconds advance while a
+        // run works, and a running row breathes together with the marker above.
+        var timeNode = sessionMenu.querySelector('[data-session-time-id="' + cssEscape(sessionId) + '"]');
+        if (timeNode instanceof HTMLElement) applySessionRunTimeNode(timeNode, sessions[i]);
         // The stop square is part of the same live surface: patch its shape and
         // labels instead of rebuilding the row under an open rename input. Idle
         // rows carry a spacer, so the button selector deliberately misses them.

@@ -4,7 +4,7 @@ import { normalizeUserTaskBudgets } from './userTaskBudget';
 import { normalizeUserTask } from './userTask';
 import { deriveSessionLastCompletedAt } from './sessionActivity';
 import { deriveSessionRunSummaryStatus } from './sessionRunSummary';
-import { reconcileExecutionTime } from './executionTimeStats';
+import { executionTimeView, reconcileExecutionTime } from './executionTimeStats';
 import { normalizeRequestBudget } from '../agent/requestBudget';
 import { normalizeRunDetailsDelegation } from '../agent/logging/subagentDetails';
 import { buildActivityNodes, type ActivityNode } from '../agent/logging/activityNodes';
@@ -1144,6 +1144,19 @@ export class ChatSessionStore {
       .filter((summary) => summary.workspaceKey === this.workspaceScope.key));
   }
 
+  /**
+   * "本次时间" of a conversation whose body is not resident, from its index row.
+   *
+   * A resident session is read through `executionTimeView()` instead, because the
+   * live host clock is authoritative for it; this is only the last measured value
+   * the row was saved with, and never a reason to load a body.
+   */
+  public getSessionExecutionMs(sessionId: string): number | undefined {
+    if (!sessionId) return undefined;
+    const value = this.sessionSummaries.get(sessionId)?.executionMs;
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+  }
+
   public async getAllWorkspaceSummaries(): Promise<WorkspaceSummary[]> {
     return this.sessionStorage.listAllWorkspaceSummaries();
   }
@@ -1386,6 +1399,9 @@ function toSessionSummary(session: ChatSession, language: KeepseekLanguage): Cha
     // The durable run conclusion travels with the row, so the index can still
     // describe a conversation whose body is not resident.
     runStatus: deriveSessionRunSummaryStatus(session),
+    // "本次时间" travels with the row too: a history row that is not resident
+    // still reports the length of its current task instead of a date.
+    executionMs: executionTimeView(session).currentMs,
     // Derived mirror only: the project-wide approve-all pass reads it to skip
     // `ask` conversations without decoding their bodies.
     approvalMode: normalizeSessionApprovalMode(session.approvalMode)

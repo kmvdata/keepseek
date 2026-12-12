@@ -191,6 +191,9 @@ export const conversationsStylesFragment: WebviewFragment = {
       background: transparent;
       text-align: left;
       cursor: pointer;
+      /* One live colour for the whole row: the marker and its time cell read the
+         same value, so they can never drift apart between themes. */
+      --session-live-color: var(--vscode-charts-orange, var(--vscode-editorWarning-foreground, var(--vscode-charts-yellow, var(--vscode-descriptionForeground))));
     }
 
     .session-menu.is-multi-select .session-menu-item {
@@ -379,7 +382,10 @@ export const conversationsStylesFragment: WebviewFragment = {
 
     /* Run-status marker beside the favourite star. Display only: it never reorders
        the list, never expresses a permission and never becomes a write criterion.
-       Red = failed, orange flashing = running, green = completed. */
+       Red = failed, orange breathing with a halo = running, green = completed.
+       The live state must never depend on telling orange from green apart, so it
+       also carries a pulsing halo, a slightly larger dot and a breathing time
+       cell; colour stays the quickest cue, not the only one. */
     .session-status-badge {
       display: block;
       justify-self: center;
@@ -392,8 +398,9 @@ export const conversationsStylesFragment: WebviewFragment = {
     }
 
     .session-status-badge.is-running {
-      background: var(--vscode-charts-orange, var(--vscode-editorWarning-foreground, var(--vscode-charts-yellow, var(--vscode-descriptionForeground))));
-      animation: session-status-pulse 1.2s ease-in-out infinite;
+      background: var(--session-live-color);
+      box-shadow: 0 0 0 2px var(--session-live-color);
+      animation: session-status-breathe 1.9s ease-in-out infinite;
     }
 
     .session-status-badge.is-failed {
@@ -421,13 +428,42 @@ export const conversationsStylesFragment: WebviewFragment = {
       opacity: 0.5;
     }
 
-    @keyframes session-status-pulse {
+    /* A calm 1.9 s breath: strong enough to read at a glance, slow enough that it
+       never flickers or reads as an alarm. Opacity carries most of it and the halo
+       grows, so the live row keeps a shape cue for a red-green colour deficiency. */
+    @keyframes session-status-breathe {
+      0%, 100% {
+        opacity: 1;
+        transform: scale(1);
+        box-shadow: 0 0 0 1px var(--session-live-color), 0 0 4px 0 var(--session-live-color);
+      }
+      50% {
+        opacity: 0.3;
+        transform: scale(1.2);
+        box-shadow: 0 0 0 3px var(--session-live-color), 0 0 8px 2px var(--session-live-color);
+      }
+    }
+
+    /* The row's "本次时间" breathes with its marker: same period and phase, so the
+       pair reads as one live unit instead of two blinking things. */
+    @keyframes session-time-breathe {
       0%, 100% { opacity: 1; }
-      50% { opacity: 0.4; }
+      50% { opacity: 0.35; }
+    }
+
+    .session-menu-item-time.is-live {
+      color: var(--session-live-color);
+      /* A ticking clock must not shift the row's text: equal-width digits. */
+      font-variant-numeric: tabular-nums;
+      animation: session-time-breathe 1.9s ease-in-out infinite;
     }
 
     @media (prefers-reduced-motion: reduce) {
       .session-status-badge.is-running {
+        animation: none;
+        box-shadow: 0 0 0 2px var(--session-live-color);
+      }
+      .session-menu-item-time.is-live {
         animation: none;
       }
     }

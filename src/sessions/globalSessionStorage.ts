@@ -12,6 +12,7 @@ import { isRecord } from '../shared/errors';
 import { getHardRetentionCutoff } from './sessionRetention';
 import { deriveSessionLastCompletedAt } from './sessionActivity';
 import { deriveSessionRunSummaryStatus, normalizeSessionRunSummaryStatus } from './sessionRunSummary';
+import { executionTimeView } from './executionTimeStats';
 import { deleteStorageUri, withStorageCoordinator, writeJsonAtomic } from '../shared/atomicStorage';
 import type { StartupPerformanceTrace } from '../shared/startupPerformance';
 import type { ApprovalMode, ChatSession, ChatSessionSummary, WorkspaceSummary } from '../shared/types';
@@ -1055,6 +1056,9 @@ function toSessionSummary(session: ChatSession): ChatSessionSummary {
     // Same derivation as the session store, so a row keeps its conclusion whichever
     // builder wrote the index entry.
     runStatus: deriveSessionRunSummaryStatus(session),
+    // "本次时间" travels with the row: a non-resident conversation still shows how
+    // long its current task took instead of a date.
+    executionMs: executionTimeView(session).currentMs,
     // Session-owned approval mode mirror: the project-wide approve-all pass reads
     // it to skip `ask` conversations without decoding their bodies. Written by
     // both summary builders so a shard save and a summary-only save agree.
@@ -1077,6 +1081,8 @@ function toPublicSummary(entry: SessionIndexEntry): ChatSessionSummary {
     // Passed through unvalidated here: `normalizeSessionIndexEntry` already dropped
     // an unusable value when the index was read.
     runStatus: entry.runStatus,
+    // Same rule: the index reader keeps only a usable duration.
+    executionMs: entry.executionMs,
     // Session-owned mode mirror: a conversation whose body is not resident still
     // answers `getSessionApprovalMode` without being decoded.
     approvalMode: entry.approvalMode
@@ -1145,6 +1151,9 @@ function normalizeSessionIndexEntry(value: unknown, workspaceKey: string, worksp
     // has no conclusion: the row degrades to idle instead of failing the whole
     // workspace index.
     runStatus: normalizeSessionRunSummaryStatus(value.runStatus),
+    // Optional for the same reason: a row written before the field existed keeps
+    // its date instead of failing the index, and its next save records the value.
+    executionMs: nonNegativeDuration(value.executionMs),
     // Session-owned approval mode mirror. Absent for an entry written before the
     // field existed; the project-wide pass then reads the body instead of guessing.
     ...(value.approvalMode === 'approve-all' || value.approvalMode === 'ask' ? { approvalMode: value.approvalMode } : {}),
@@ -1205,6 +1214,11 @@ function isoString(value: unknown, fallback: string): string {
 
 function nonNegativeInteger(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
+}
+
+/** A millisecond duration, or `undefined` when the stored value is unusable. */
+function nonNegativeDuration(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : undefined;
 }
 
 function getIsoTimestamp(value: string): number {

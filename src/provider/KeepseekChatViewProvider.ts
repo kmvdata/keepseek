@@ -619,6 +619,9 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
    * checkpoint again, while the recovery state itself is never touched.
    */
   private sessionRunStatusViews(): Record<string, SessionRunStatusView> {
+    // "本次时间" is read from the same clock the usage panel samples, so the row can
+    // report a live duration instead of a date without a second accounting path.
+    this.taskClock?.sample();
     const backgroundRun = this.backgroundRunCoordinator.getActiveRun();
     const summaries = this.sessionStore.getSessionSummaries();
     const sessionIds = summaries.map(summary => summary.id);
@@ -637,8 +640,25 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       liveFailures: this.sessionRunFailures,
       durableStatus,
       currentLaunchSessionIds: this.launchRunEvidenceSessions,
-      readLastRun: (sessionId) => this.readLastRunObservation(sessionId)
+      readLastRun: (sessionId) => this.readLastRunObservation(sessionId),
+      readCurrentMs: (sessionId) => this.sessionRunCurrentMs(sessionId)
     });
+  }
+
+  /**
+   * "本次时间" of one conversation's current user task.
+   *
+   * A resident conversation is read through the live host clock; a conversation
+   * whose body is not in memory uses the value its index row carries, so a row
+   * never has to be loaded just to answer "how long did that run take". Neither
+   * path writes, approves or reorders anything.
+   */
+  private sessionRunCurrentMs(sessionId: string): number | undefined {
+    if (!sessionId) return undefined;
+    const session = this.sessionStore.getSessionById(sessionId);
+    if (!session) return this.sessionStore.getSessionExecutionMs(sessionId);
+    const currentMs = executionTimeView(session).currentMs;
+    return currentMs !== undefined && Number.isFinite(currentMs) ? currentMs : undefined;
   }
 
   /**
@@ -1147,6 +1167,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
 
   private taskTimingTimer?: ReturnType<typeof setInterval>;
   private taskClock?: UserTaskClock;
+  /** Deferred single live-status beat; see `scheduleLiveRunStatusBeat()`. */
+  private liveRunStatusTimer?: ReturnType<typeof setTimeout>;
 
   private enterTaskWork(session: ChatSession, link?: UserTaskLink): ReturnType<UserTaskClock['enter']> | undefined {
     if (!link) return undefined;
@@ -1157,6 +1179,11 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         this.taskClock?.sample();
         const current = this.sessionStore.getActiveSession();
         this.postToWebview({ type: 'taskTiming', sessionId: current.id, executionTime: executionTimeView(current) });
+        // Every run owns a live row in the history list, including a conversation
+        // the user is not reading: one beat per second keeps its status and its
+        // "本次时间" following the model's own feedback instead of waiting for the
+        // user to navigate back to it.
+        this.postLiveRunStatuses();
       }, 1000);
       this.taskTimingTimer.unref?.();
     }
@@ -1165,11 +1192,41 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       finish: () => {
         scope.finish();
         if (this.activeTaskScopes.get(session.id) === handle) this.activeTaskScopes.delete(session.id);
-        if (!this.taskClock?.hasScopes) { clearInterval(this.taskTimingTimer); this.taskTimingTimer = undefined; }
+        if (!this.taskClock?.hasScopes) {
+          clearInterval(this.taskTimingTimer);
+          this.taskTimingTimer = undefined;
+          // The last transition must not wait for a navigation either. The run is
+          // still releasing its live facilities inside this synchronous step, so
+          // the beat is deferred until they are gone and it can read the settled
+          // truth instead of re-publishing one more "running".
+          this.scheduleLiveRunStatusBeat();
+        }
       }
     };
     this.activeTaskScopes.set(session.id, handle);
     return handle;
+  }
+
+  /**
+   * Publish the history rows' status band once.
+   *
+   * Display-only, exactly like the projection it carries: it never writes,
+   * approves or reorders. `postState()` also carries this band, but a background
+   * run publishes no view state of its own, so this is the path that keeps its row
+   * live while another conversation is in view.
+   */
+  private postLiveRunStatuses(): void {
+    if (!this.sessionReady || !this.views.size) return;
+    this.postToWebview({ type: 'sessionRunRows', statuses: this.sessionRunStatusViews() });
+  }
+
+  private scheduleLiveRunStatusBeat(): void {
+    if (this.liveRunStatusTimer) return;
+    this.liveRunStatusTimer = setTimeout(() => {
+      this.liveRunStatusTimer = undefined;
+      this.postLiveRunStatuses();
+    }, 0);
+    this.liveRunStatusTimer.unref?.();
   }
 
 
@@ -1488,6 +1545,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     this.pluginSkillPreviews.clear();
     this.changeActionAbortController?.abort();
     clearInterval(this.taskTimingTimer);
+    if (this.liveRunStatusTimer) clearTimeout(this.liveRunStatusTimer);
+    this.liveRunStatusTimer = undefined;
     this.taskClock?.dispose();
     this.draftRunBatches?.cancel();
     this.externalEffectGrants?.clear();
@@ -3076,6 +3135,13 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       case 'requestSkills':
         this.sharedProjectSources.dirty = true;
         await this.refreshSkills();
+        return;
+      case 'requestSessionRunRows':
+        // Opening (or reopening) the history panel is a real boundary: a run that
+        // settled while nobody was looking must be reported from live host state
+        // rather than from whatever the row happened to cache. Display-only, like
+        // the band itself: it never writes, approves or reorders anything.
+        this.postLiveRunStatuses();
         return;
       case 'useSkill':
         await this.useSkill(message.skillId);

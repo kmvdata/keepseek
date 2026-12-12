@@ -44,6 +44,13 @@ export interface SessionRunStatusView {
   detail?: string;
   updatedAt?: string;
   source: 'live' | 'checkpoint' | 'archive';
+  /**
+   * "本次时间" of this conversation's current user task: the same number the usage
+   * panel shows, not a timestamp. The history row replaces its date with it for
+   * every non-idle row, so a run reports how long it took instead of when it was
+   * last touched. Display accounting only, never an ordering or budget authority.
+   */
+  currentMs?: number;
 }
 
 /** Durable proof of how one session's last run ended. */
@@ -95,6 +102,14 @@ export interface SessionRunStatusInput {
    * checkpoints, archives and pending drafts stay exactly as recovery needs them.
    */
   currentLaunchSessionIds?: ReadonlySet<string>;
+  /**
+   * "本次时间" lookup, in milliseconds of the conversation's current user task.
+   *
+   * Read for every row this projection does not leave idle, and only for display:
+   * the row shows the run's length instead of a date. An absent value is honest
+   * ("this row cannot say how long the run took"), so the row keeps its date.
+   */
+  readCurrentMs?: (sessionId: string) => number | undefined;
 }
 
 /**
@@ -112,6 +127,12 @@ export function projectSessionRunStatuses(
   const statuses: Record<string, SessionRunStatusView> = {};
   for (const sessionId of input.sessionIds) {
     if (!sessionId) continue;
+    /** Only a row that records a run replaces its date with the run's length. */
+    const timed = (view: SessionRunStatusView): SessionRunStatusView => {
+      if (view.kind === 'idle' || !input.readCurrentMs) return view;
+      const currentMs = input.readCurrentMs(sessionId);
+      return currentMs !== undefined ? { ...view, currentMs } : view;
+    };
     const background = input.backgroundRun?.sessionId === sessionId ? input.backgroundRun.status : undefined;
     // Evidence written before this launch is recovery state, not this window's
     // history, so nothing durable may describe the row until the session writes
@@ -128,7 +149,7 @@ export function projectSessionRunStatuses(
     const updated = updatedAt ? { updatedAt } : {};
 
     if (running.has(sessionId) || background === 'running' || input.commandRunSessionId === sessionId) {
-      statuses[sessionId] = { kind: 'running', source: 'live', ...updated };
+      statuses[sessionId] = timed({ kind: 'running', source: 'live', ...updated });
       continue;
     }
 
@@ -136,25 +157,25 @@ export function projectSessionRunStatuses(
     const durableWaiting = durable?.kind === 'waiting';
     if (waiting || durableWaiting) {
       const detail = waiting ?? durable?.detail;
-      statuses[sessionId] = { kind: 'waiting', ...(detail ? { detail } : {}), source: durableSource, ...updated };
+      statuses[sessionId] = timed({ kind: 'waiting', ...(detail ? { detail } : {}), source: durableSource, ...updated });
       continue;
     }
 
     if (failure || lastRun?.error || durable?.kind === 'failed') {
       const detail = failure?.detail ?? lastRun?.error ?? durable?.detail;
-      statuses[sessionId] = {
+      statuses[sessionId] = timed({
         kind: 'failed',
         ...(detail ? { detail } : {}),
         source: failure ? 'live' : durableSource,
         ...updated
-      };
+      });
       continue;
     }
 
     if (lastRun?.status === 'interrupted' || lastRun?.status === 'running' || durable?.kind === 'stopped') {
       // A checkpoint still marked `running` outlived the process that wrote it, so
       // it is reported as interrupted instead of claiming a live run forever.
-      statuses[sessionId] = { kind: 'stopped', source: durableSource, ...updated };
+      statuses[sessionId] = timed({ kind: 'stopped', source: durableSource, ...updated });
       continue;
     }
 
@@ -162,7 +183,7 @@ export function projectSessionRunStatuses(
       // `blocked` records a run that paused for the user (pending apply, budget
       // stop). Nothing is pending here any more, so the run is finished — this is
       // the auto-approved case that used to stay blue.
-      statuses[sessionId] = { kind: 'completed', source: durableSource, ...updated };
+      statuses[sessionId] = timed({ kind: 'completed', source: durableSource, ...updated });
       continue;
     }
 

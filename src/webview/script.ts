@@ -1467,6 +1467,16 @@ ${conversationsMenuBindingsFragment.source}
         }
         return;
       }
+      if (message.type === 'sessionRunRows') {
+        // The Host carries the same band postState() does, on its own beat, for
+        // every listed conversation. A run in a conversation the user is not
+        // reading therefore keeps its row honest — status, stop square and
+        // "本次时间" — instead of waiting for a navigation to publish it.
+        if (!message.statuses || typeof message.statuses !== 'object') return;
+        state.sessionRunStatuses = message.statuses;
+        renderSessionMenu();
+        return;
+      }
       if (message.type === 'requestTimeoutSettingsResult') {
         var restoreTimeoutFocus = pendingModelRequestTimeoutFocus && settingsMenuOpen
           && document.activeElement === document.body;

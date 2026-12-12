@@ -122,6 +122,7 @@ export type WebviewMessage =
   | { type: 'stageComposerImage'; clientId: string; sessionId: string; image: PromptImageInput }
   | { type: 'requestReferenceResources'; requestId: string }
   | { type: 'requestSkills' }
+  | { type: 'requestSessionRunRows' }
   | { type: 'selectProjectScope' }
   | { type: 'useSkill'; skillId: string }
   | { type: 'removeActiveSkill'; skillId: string }

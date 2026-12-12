@@ -1249,6 +1249,15 @@ export interface ChatSessionSummary {
     /** Newest timestamp the durable proof carried; the archive form has none. */
     updatedAt?: string;
   };
+  /**
+   * "本次时间" of this conversation's current user task, in milliseconds, from
+   * `executionTimeView().currentMs` — the same number the usage panel shows.
+   *
+   * It travels with the row so a conversation whose body is not resident can
+   * still report how long its run took instead of falling back to a date. Display
+   * accounting only: never a budget, approval or ordering authority.
+   */
+  executionMs?: number;
   messageCount: number;
   workspaceKey: string;
   workspaceName: string;
