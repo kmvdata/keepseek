@@ -238,6 +238,106 @@ export const composerControlsStylesFragment: WebviewFragment = {
       outline-offset: 1px;
     }
 
+    /* 审批模式图标：SVG 用 currentColor 描边，因此以 mask 着色而不是 <img src>。 */
+    .composer-approval-mode-btn {
+      flex: 0 0 auto;
+    }
+
+    .composer-approval-mode-btn[aria-expanded="true"],
+    .composer-approval-mode-btn.is-active {
+      color: var(--vscode-foreground);
+      background: var(--vscode-toolbar-activeBackground, var(--vscode-toolbar-hoverBackground));
+    }
+
+    .composer-approval-mode-icon {
+      display: block;
+      width: 16px;
+      height: 16px;
+      object-fit: contain;
+      background-color: currentColor;
+      -webkit-mask-image: var(--composer-approval-mode-icon, none);
+      mask-image: var(--composer-approval-mode-icon, none);
+      -webkit-mask-repeat: no-repeat;
+      mask-repeat: no-repeat;
+      -webkit-mask-position: center;
+      mask-position: center;
+      -webkit-mask-size: contain;
+      mask-size: contain;
+      pointer-events: none;
+      user-select: none;
+    }
+
+    .composer-approval-mode-menu {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: calc(var(--keepseek-composer-toolbar-height, 30px) + var(--keepseek-region-gap, 4px));
+      z-index: 30;
+      max-height: min(320px, calc(100vh - 96px));
+      overflow-y: auto;
+      padding: 4px;
+      border: 1px solid var(--vscode-widget-border, var(--vscode-panel-border));
+      border-radius: 8px;
+      background: var(--vscode-quickInput-background, var(--vscode-editorWidget-background, var(--vscode-sideBar-background)));
+      color: var(--vscode-quickInput-foreground, var(--vscode-foreground));
+      box-shadow: 0 8px 24px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.28));
+    }
+
+    .composer-approval-mode-option {
+      display: grid;
+      grid-template-columns: 16px minmax(0, 1fr);
+      align-items: center;
+      gap: 8px;
+      width: 100%;
+      min-height: 34px;
+      padding: 5px 8px;
+      border: none;
+      border-radius: 5px;
+      color: var(--vscode-foreground);
+      background: transparent;
+      text-align: left;
+      cursor: pointer;
+    }
+
+    .composer-approval-mode-option[aria-checked="true"] {
+      background: var(--vscode-quickInputList-focusBackground, var(--vscode-list-hoverBackground));
+    }
+
+    .composer-approval-mode-option:hover:not(:disabled),
+    .composer-approval-mode-option:focus-visible:not(:disabled) {
+      color: var(--vscode-quickInputList-focusForeground, var(--vscode-foreground));
+      background: var(--vscode-quickInputList-focusBackground, var(--vscode-list-hoverBackground));
+      outline: none;
+    }
+
+    .composer-approval-mode-option:disabled {
+      opacity: 0.62;
+      cursor: default;
+    }
+
+    .composer-approval-mode-option-copy {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      gap: 1px;
+    }
+
+    .composer-approval-mode-option-label {
+      font-size: 12px;
+      line-height: 1.3;
+    }
+
+    .composer-approval-mode-option[aria-checked="true"] .composer-approval-mode-option-label {
+      font-weight: 600;
+    }
+
+    .composer-approval-mode-option-description {
+      color: var(--vscode-descriptionForeground);
+      font-size: 10px;
+      line-height: 1.25;
+      white-space: normal;
+    }
+
     .composer-toolbar-separator {
       width: 1px;
       height: 14px;
@@ -351,4 +451,3 @@ export const composerStatusStylesFragment: WebviewFragment = {
 
 `.slice(1)
 };
-

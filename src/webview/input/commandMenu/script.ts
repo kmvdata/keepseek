@@ -75,6 +75,7 @@ export const commandMenuImplementationFragment: WebviewFragment = {
 
       function openCommandMenu() {
         if (!commandMenu || !commandMenuButton) { return; }
+        closeComposerApprovalModeMenu();
         commandMenuOpen = true;
         commandMenu.classList.remove('hidden');
         commandMenuButton.classList.add('is-active');
@@ -86,7 +87,6 @@ export const commandMenuImplementationFragment: WebviewFragment = {
         if (!commandMenu || !commandMenuButton) { return; }
         commandMenuOpen = false;
         commandModelListOpen = false;
-        commandApprovalModeListOpen = false;
         commandSkillListOpen = false;
         commandMenu.classList.add('hidden');
         commandMenuButton.classList.remove('is-active');
@@ -120,11 +120,6 @@ export const commandMenuImplementationFragment: WebviewFragment = {
             openCommandModelListAndFocus();
             return;
           }
-          if (target === commandApprovalModeSwitch) {
-            event.preventDefault();
-            openCommandApprovalModeListAndFocus();
-            return;
-          }
           if (target === commandSkillsMainButton || target === commandSkillsButton) {
             event.preventDefault();
             openCommandSkillListAndFocus();
@@ -138,13 +133,6 @@ export const commandMenuImplementationFragment: WebviewFragment = {
             commandModelListOpen = false;
             renderCommandMenu();
             if (commandModelSwitch) { commandModelSwitch.focus(); }
-            return;
-          }
-          if (commandApprovalModeListOpen && commandApprovalModeList && (commandApprovalModeList.contains(target) || target === commandApprovalModeSwitch)) {
-            event.preventDefault();
-            commandApprovalModeListOpen = false;
-            renderCommandMenu();
-            if (commandApprovalModeSwitch) { commandApprovalModeSwitch.focus(); }
             return;
           }
           if (commandSkillListOpen && commandSkillList && (commandSkillList.contains(target) || target === commandSkillsMainButton || target === commandSkillsButton || target === commandCreateSkillButton)) {
@@ -188,26 +176,15 @@ export const commandMenuImplementationFragment: WebviewFragment = {
       function openCommandModelListAndFocus() {
         if (!commandModelSwitch || isModelSelectionLocked()) { return; }
         commandModelListOpen = true;
-        commandApprovalModeListOpen = false;
         commandSkillListOpen = false;
         renderCommandMenu();
         focusFirstCommandMenuControl(commandModelList);
-      }
-
-      function openCommandApprovalModeListAndFocus() {
-        if (!commandApprovalModeSwitch || isApprovalModeSelectionLocked()) { return; }
-        commandApprovalModeListOpen = true;
-        commandModelListOpen = false;
-        commandSkillListOpen = false;
-        renderCommandMenu();
-        focusFirstCommandMenuControl(commandApprovalModeList);
       }
 
       function openCommandSkillListAndFocus() {
         if ((!commandSkillsMainButton && !commandSkillsButton) || !canChangeContext()) { return; }
         commandSkillListOpen = true;
         commandModelListOpen = false;
-        commandApprovalModeListOpen = false;
         vscode.postMessage({ type: 'requestSkills' });
         renderCommandMenu();
         focusFirstCommandMenuControl(commandSkillList);
@@ -284,9 +261,7 @@ export const commandMenuRenderFragment: WebviewFragment = {
         }
         commandMenu.classList.toggle('is-readonly', !canChangeContext());
         commandMenu.classList.toggle('allows-model-selection', Boolean(state.isBusy && !isModelSelectionLocked()));
-        commandMenu.classList.toggle('allows-approval-selection', Boolean(state.isBusy && !isApprovalModeSelectionLocked()));
         renderCommandModel();
-        renderCommandApprovalMode();
         renderCompressionThreshold();
         renderCommandSkillFilter();
         renderCommandSkills();

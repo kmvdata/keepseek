@@ -16,12 +16,14 @@ const { Uri } = require('../out-test/test/stubs/vscode');
 const ROOT = path.resolve(__dirname, '..');
 // Snapshots of the input bundle. The per-conversation command-menu settings
 // (model, approval, threshold, effort) intentionally changed the menu fragments,
-// so the input hashes were refreshed with that change; any further drift still
-// fails this check until it is reviewed and the snapshot is updated.
+// and the approval-mode picker later moved from the command menu to its own
+// composer button, so the input hashes were refreshed with those changes; any
+// further drift still fails this check until it is reviewed and the snapshot is
+// updated.
 const FROZEN_INPUT_HASHES = {
-  getInputScript: '5d46ecd4855bc1030abb6933ad243c35d6ddf0280a64685e14f3aa85678ddc5d',
-  getInputStyles: 'd3505de8a4f086c8f05857c9e84fa793768faa9290f93595712ee5becb59352b',
-  getInputTemplate: '381a6ae1146442bef47c51c906ab26534721f2950bd7c4107a4e0fbdc442cea6'
+  getInputScript: 'cd04e715ff571d7bcaf0f7e297186ca5d8c9a0426031c3873dd55264d833af69',
+  getInputStyles: '92f3dcd1001f4745c03e4c115e8adc6a841f80753622bdc0325696b9050291a8',
+  getInputTemplate: 'a0183cb35c3eec78b167cb87e108b71f74158a0f84710b6770654d7a6c17a97b'
 };
 
 function hash(value) {

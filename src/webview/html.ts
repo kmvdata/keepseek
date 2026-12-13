@@ -20,6 +20,11 @@ export function getHtmlForWebview(input: {
     provider,
     String(input.webview.asWebviewUri(vscode.Uri.joinPath(input.extensionUri, 'resources', `${provider}.svg`)))
   ]));
+  // 两个审批模式图标内部使用 currentColor，Webview 侧以 CSS mask 着色。
+  const approvalModeIconUris = {
+    ask: String(input.webview.asWebviewUri(vscode.Uri.joinPath(input.extensionUri, 'resources', 'approval-mode', 'always-ask.svg'))),
+    'approve-all': String(input.webview.asWebviewUri(vscode.Uri.joinPath(input.extensionUri, 'resources', 'approval-mode', 'approve-all.svg')))
+  };
   return `<!DOCTYPE html>
 <html lang="${input.language === 'en' ? 'en' : 'zh-CN'}">
 <head>
@@ -44,6 +49,7 @@ ${getTemplate(input.extensionInfo)}
 window.keepseekLogoUri = ${JSON.stringify(String(keepseekLogoUri))};
 window.keepseekSkillIconUri = ${JSON.stringify(String(skillIconUri))};
 window.keepseekModelProtocolLogoUris = ${JSON.stringify(modelProtocolLogoUris)};
+window.keepseekApprovalModeIconUris = ${JSON.stringify(approvalModeIconUris)};
 ${getScript()}
   </script>
 </body>

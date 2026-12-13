@@ -159,7 +159,7 @@ function client(hostDefaults) {
     const promptCopyRect = rect(promptMessage + ' button[data-message-action="copy"]');
     check(promptCopyRect.width / scale >= 24 && promptCopyRect.height / scale >= 24,
       'frozen prompt copy action keeps its click target');
-    for (const selector of ['#referenceMenuButton', '#commandMenuButton', '#executionModeButton', '#sendButton']) {
+    for (const selector of ['#referenceMenuButton', '#commandMenuButton', '#composerApprovalModeButton', '#executionModeButton', '#sendButton']) {
       const button = element(selector);
       const bounds = button.getBoundingClientRect();
       check(bounds.width / scale >= 24 && bounds.height / scale >= 24, selector + ' retains click target');
@@ -175,7 +175,7 @@ function client(hostDefaults) {
     const composer = rect('.composer-input-inner');
     close(toolbar.height, 30, label + ': toolbar retains 30px');
     check(input.bottom <= toolbar.top + 0.5, label + ': text does not overlap toolbar');
-    for (const selector of ['#referenceMenuButton', '#commandMenuButton', '#executionModeButton', '#sendButton']) {
+    for (const selector of ['#referenceMenuButton', '#commandMenuButton', '#composerApprovalModeButton', '#executionModeButton', '#sendButton']) {
       const button = rect(selector);
       check(button.top >= input.bottom - 0.5 && button.bottom <= composer.bottom - 0.5,
         label + ': ' + selector + ' stays below text and inside input border');
@@ -189,7 +189,7 @@ function client(hostDefaults) {
     check(menu.top >= 2 && menu.bottom <= doc().documentElement.clientHeight - 2,
       label + ': command menu stays inside vertical viewport');
     check(gap >= 0 && gap <= 8, label + ': command menu clears toolbar with a small gap: ' + gap);
-    for (const selector of ['#referenceMenuButton', '#commandMenuButton', '#executionModeButton', '#sendButton']) {
+    for (const selector of ['#referenceMenuButton', '#commandMenuButton', '#composerApprovalModeButton', '#executionModeButton', '#sendButton']) {
       check(menu.bottom <= rect(selector).top, label + ': command menu does not cover ' + selector);
     }
     return gap;

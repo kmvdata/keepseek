@@ -93,6 +93,7 @@ export const composerRenderFragment: WebviewFragment = {
         renderActiveSkillsBar();
         renderContextProgress();
         renderCommandMenu();
+        renderComposerApprovalMode();
         renderReferenceMenuButton();
         if (referenceMenuOpen && referenceMenuSource === 'skill') {
           renderReferenceMenu();

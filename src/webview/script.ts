@@ -24,6 +24,7 @@ export function getScript(): string {
     const keepseekLogoUri = window.keepseekLogoUri || '';
     const keepseekPluginIconUri = window.keepseekSkillIconUri || '';
     const modelProtocolLogoUris = window.keepseekModelProtocolLogoUris || {};
+    const approvalModeIconUris = window.keepseekApprovalModeIconUris || {};
     const translations = ${JSON.stringify(WEBVIEW_TRANSLATIONS)};
     const requestTimeoutPresets = ${JSON.stringify(MODEL_REQUEST_TIMEOUT_PRESETS.map((preset) => preset.seconds))};
     // One option list for the history range: the panel's renderer, its

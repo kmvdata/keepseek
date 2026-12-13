@@ -59,6 +59,16 @@ export const composerTemplateFragment: WebviewFragment = {
               >
                 <span class="composer-trigger-glyph command-trigger-glyph" aria-hidden="true">/</span>
               </button>
+              <button
+                id="composerApprovalModeButton"
+                type="button"
+                class="composer-icon-btn composer-approval-mode-btn"
+                aria-haspopup="menu"
+                aria-controls="composerApprovalModeMenu"
+                aria-expanded="false"
+              >
+                <img class="composer-approval-mode-icon" alt="" aria-hidden="true" draggable="false">
+              </button>
               <span id="status" class="composer-status" aria-describedby="statusTooltip">
                 <span id="statusText" class="composer-status-text"></span>
                 <button id="interactionRetry" class="composer-status-retry hidden" type="button" data-i18n="interactionRetry">重试</button>
@@ -83,5 +93,12 @@ export const composerTemplateFragment: WebviewFragment = {
             </div>
           </div>
         </div>
+        <div
+          id="composerApprovalModeMenu"
+          class="composer-approval-mode-menu hidden"
+          role="menu"
+          aria-label="审批模式"
+          data-i18n-aria-label="approvalMode"
+        ></div>
 `.slice(1)
 };

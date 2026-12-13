@@ -5,6 +5,7 @@ import * as attachmentStyles from './composer/attachmentStyles';
 import * as attachmentTemplate from './composer/attachmentTemplate';
 import * as attachmentTransform from './composer/attachmentTransform';
 import * as serializationScript from './composer/serialization';
+import * as composerApprovalMode from './composer/approvalMode';
 import * as referenceMenu from './references/menu';
 import * as referenceMention from './references/mention';
 import * as referenceChips from './references/chips';
@@ -13,7 +14,6 @@ import * as referenceCodec from './references/codec';
 import * as skillsScript from './skills/script';
 import * as commandMenuScript from './commandMenu/script';
 import * as commandModels from './commandMenu/models';
-import * as commandApproval from './commandMenu/approval';
 import * as commandAgentSettings from './commandMenu/agentSettings';
 import * as commandSkills from './commandMenu/skills';
 import * as usageScript from './usage/script';
@@ -56,7 +56,7 @@ export const INPUT_SCRIPT_FRAGMENTS = [
   referenceChips.referenceButtonDeclarationFragment,
   commandMenuScript.commandMenuDeclarationFragment,
   commandModels.modelSelectorsDeclarationFragment,
-  commandApproval.approvalDeclarationFragment,
+  composerApprovalMode.approvalModeDeclarationFragment,
   commandModels.modelStatusDeclarationFragment,
   commandAgentSettings.agentSettingsDeclarationFragment,
   commandSkills.commandSkillsDeclarationFragment,
@@ -64,7 +64,7 @@ export const INPUT_SCRIPT_FRAGMENTS = [
   referenceMenu.referenceMenuDeclarationFragment,
   skillsScript.skillsDeclarationFragment,
   commandMenuScript.commandMenuStateFragment,
-  commandApproval.approvalStateFragment,
+  composerApprovalMode.approvalModeStateFragment,
   commandModels.modelControlsStateFragment,
   commandSkills.commandSkillsStateFragment,
   referenceMenu.referenceMenuStateFragment,
@@ -77,7 +77,7 @@ export const INPUT_SCRIPT_FRAGMENTS = [
   referenceMenu.referenceMenuButtonBindingsFragment,
   commandMenuScript.commandMenuTriggerBindingsFragment,
   commandModels.modelSelectorBindingsFragment,
-  commandApproval.approvalBindingsFragment,
+  composerApprovalMode.approvalModeBindingsFragment,
   commandModels.subagentAndPendingBindingsFragment,
   commandAgentSettings.compressionBindingsFragment,
   commandSkills.commandSkillsBindingsFragment,
@@ -102,7 +102,7 @@ export const INPUT_SCRIPT_FRAGMENTS = [
   usageFormatters.usageFormattersFragment,
   commandMenuScript.commandMenuRenderFragment,
   commandModels.modelControlsRenderFragment,
-  commandApproval.approvalRenderFragment,
+  composerApprovalMode.approvalModeRenderFragment,
   commandModels.modelControlsLockingFragment,
   commandAgentSettings.agentSettingsRenderFragment,
   commandSkills.commandSkillsImplementationFragment,
