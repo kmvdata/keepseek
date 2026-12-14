@@ -302,6 +302,11 @@ type ApproveAllGate = 'non_approve_all' | 'pending_truncation' | 'untrusted' | '
   | 'latched' | 'not_applicable' | 'applied' | 'apply_blocked' | 'none_pending';
 type ApproveAllTrigger = 'mode_switch' | 'run_end' | 'checkpoint' | 'change_action'
   | 'session_navigation' | 'continuation' | 'slot_released' | 'manual';
+/** A decision a user already gave for a pending DraftRun; spent at the next boundary. */
+type QueuedDraftRunDecision = 'approve' | 'reject';
+/** Why a remembered decision will never be spent; the card must stop promising it. */
+type QueuedDraftRunDecisionDropReason = 'expired' | 'draft_changed' | 'draft_gone'
+  | 'mode_changed' | 'replaced' | 'session_changed';
 /** Gates that no manual action may override: the precondition must be fixed first. */
 const APPROVE_ALL_HARD_GATES: ReadonlySet<ApproveAllGate> = new Set<ApproveAllGate>([
   'non_approve_all', 'pending_truncation', 'untrusted', 'identity_mismatch', 'untrusted_target', 'not_queue_head'
@@ -1343,6 +1348,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     draftRunId: string;
     specHash: string;
     autoContinue: boolean;
+    decision: QueuedDraftRunDecision;
     requestedAt: number;
   }>();
   /** A queued click older than this is stale: the user has long moved on. */
@@ -2879,8 +2885,9 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         // this conversation. Another conversation's batch and background run keep
         // their own mode, so they are left running.
         if (this.draftRunBatches?.state?.sessionId === activeSession.id) this.draftRunBatches.cancel();
-        // A remembered click is unconsumed authority: a mode change spends it.
-        this.queuedDraftRunApprovals.delete(activeSession.id);
+        // A remembered click is unconsumed authority: a mode change spends it, and
+        // the card is told so instead of quietly reverting to "pending".
+        this.dropQueuedDraftRunDecision(activeSession.id, 'mode_changed', { post: false });
         this.externalAuthorizationEpoch = (this.externalAuthorizationEpoch ?? 0) + 1;
         this.externalEffectGrants?.clear();
         this.authorizedExternalExecutionUris?.clear();
@@ -3257,7 +3264,13 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         return;
       case 'approveDraftRun':
         // A click is only authority for a conversation that asks.
-        if (!this.sessionApprovesAsk(this.sessionStore.getActiveSession())) return;
+        if (!this.sessionApprovesAsk(this.sessionStore.getActiveSession())) {
+          // A visible button that silently does nothing reads as a failure; the
+          // decision never became authority, so say so and repaint the card.
+          this.postDraftRunDecisionNotice(this.sessionStore.activeSessionId, message.id, 'approve', 'mode_changed');
+          this.postState({ immediate: true });
+          return;
+        }
         {
           const session = this.sessionStore.getActiveSession();
           const draftRun = this.draftRuns.get(message.id);
@@ -3276,7 +3289,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
           // boundary of its own session, so switching conversations while the host
           // is busy can never leave a command that nobody is allowed to approve.
           if (!this.canStartDraftRunApproval()) {
-            this.queueDraftRunApproval(draftRun.id, draftRun.specHash, message.autoContinue === true);
+            this.queueDraftRunApproval(draftRun.id, draftRun.specHash, message.autoContinue === true, 'approve');
             return;
           }
           this.activeDraftRunId = draftRun.id;
@@ -3292,7 +3305,32 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         }
         return;
       case 'rejectDraftRun':
-        if (!this.isBusy && !this.isStartingRun && !this.runContextRefreshInFlight && !this.activeDraftRunId) {
+        {
+          const rejectingSession = this.sessionStore.getActiveSession();
+          const rejectingRun = this.draftRuns.get(message.id);
+          if (!rejectingRun || rejectingRun.sessionId !== this.sessionStore.activeSessionId
+            || rejectingRun.status !== 'pending' || rejectingRun.historyInvalidationId
+            || rejectingRun.historyOriginUnverified
+            || this.isHeldApprovalTarget(rejectingSession, rejectingRun.id, rejectingRun)) {
+            // The card is stale. A reject button that silently does nothing is the
+            // same defect as an approve button that does nothing.
+            this.postDraftRunDecisionNotice(this.sessionStore.activeSessionId, message.id, 'reject', 'draft_gone');
+            this.postState({ immediate: true });
+            return;
+          }
+          if (this.isBusy || this.isStartingRun || this.runContextRefreshInFlight || this.activeDraftRunId
+            || this.interactions.currentFor(rejectingSession.id)) {
+            // A rejection given mid-turn is still the user's answer; it is applied
+            // at this conversation's next boundary instead of being swallowed.
+            this.queueDraftRunApproval(rejectingRun.id, rejectingRun.specHash, false, 'reject');
+            return;
+          }
+          // A rejection replaces a remembered approval: leaving that entry behind
+          // would report "the draft is gone" for an answer the user just changed.
+          const queuedDecision = this.queuedDraftRunApprovals.get(rejectingSession.id);
+          if (queuedDecision?.draftRunId === rejectingRun.id) {
+            this.queuedDraftRunApprovals.delete(rejectingSession.id);
+          }
           this.draftRuns.reject(message.id);
           this.postState();
         }
@@ -6978,14 +7016,78 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
    * made for. Execution still goes through the unchanged funnel, which re-checks
    * the draft, its spec hash, the workspace and the slot before anything runs.
    */
-  private queueDraftRunApproval(draftRunId: string, specHash: string, autoContinue: boolean): void {
+  private queueDraftRunApproval(
+    draftRunId: string,
+    specHash: string,
+    autoContinue: boolean,
+    decision: QueuedDraftRunDecision = 'approve'
+  ): void {
     const run = this.draftRuns.get(draftRunId);
-    if (!run || run.status !== 'pending' || run.specHash !== specHash || !run.sessionId) return;
-    this.queuedDraftRunApprovals.set(run.sessionId, { draftRunId, specHash, autoContinue, requestedAt: Date.now() });
-    // No separate notification: the card keeps showing the same pending draft, so a
-    // toast would only repeat a state the user can already see. The remembered
-    // decision is still spent at the next boundary by flushQueuedDraftRunApprovals.
+    if (!run || run.status !== 'pending' || run.specHash !== specHash || !run.sessionId) {
+      // Nothing can be remembered (the draft moved on): repaint, so a button that
+      // already announced a decision does not keep saying it.
+      this.postState({ immediate: true });
+      return;
+    }
+    const previous = this.queuedDraftRunApprovals.get(run.sessionId);
+    // One remembered decision per conversation, and a newer click spends the older
+    // one: that earlier answer must be reported instead of disappearing.
+    if (previous && previous.draftRunId !== draftRunId) {
+      this.postDraftRunDecisionNotice(run.sessionId, previous.draftRunId, previous.decision, 'replaced');
+    }
+    this.queuedDraftRunApprovals.set(run.sessionId, {
+      draftRunId, specHash, autoContinue, decision, requestedAt: Date.now()
+    });
+    // No toast: the card itself now states the remembered decision, and the state
+    // snapshot is what makes the button say "waiting" instead of looking untouched.
+    // The decision is still spent at the next boundary by flushQueuedDraftRunApprovals.
     this.postState({ immediate: true });
+  }
+
+  /**
+   * The decision this conversation already gave, as its card must show it.
+   *
+   * A click the host cannot spend yet is still the user's answer. Leaving the card
+   * looking untouched is what made a remembered decision read as a failed click.
+   */
+  private queuedDraftRunDecisionView(sessionId: string): {
+    draftRunId: string;
+    decision: QueuedDraftRunDecision;
+    autoContinue: boolean;
+    expiresInMinutes: number;
+  } | undefined {
+    const queued = this.queuedDraftRunApprovals.get(sessionId);
+    if (!queued) return undefined;
+    return {
+      draftRunId: queued.draftRunId,
+      decision: queued.decision,
+      autoContinue: queued.autoContinue,
+      expiresInMinutes: Math.max(1, Math.round(this.QUEUED_DRAFT_RUN_APPROVAL_TTL_MS / 60_000))
+    };
+  }
+
+  /** Report a decision the host will never spend, so no card keeps promising it. */
+  private postDraftRunDecisionNotice(
+    sessionId: string,
+    draftRunId: string,
+    decision: QueuedDraftRunDecision,
+    reason: QueuedDraftRunDecisionDropReason
+  ): void {
+    this.postToWebview({ type: 'draftRunDecisionNotice', sessionId, draftRunId, decision, reason });
+  }
+
+  private dropQueuedDraftRunDecision(
+    sessionId: string,
+    reason: QueuedDraftRunDecisionDropReason,
+    options: { post?: boolean } = {}
+  ): void {
+    const queued = this.queuedDraftRunApprovals.get(sessionId);
+    if (!queued) return;
+    this.queuedDraftRunApprovals.delete(sessionId);
+    this.postDraftRunDecisionNotice(sessionId, queued.draftRunId, queued.decision, reason);
+    // A caller that publishes a newer snapshot itself (a mode switch) must not have
+    // the card repainted against the state it is in the middle of replacing.
+    if (options.post !== false) this.postState({ immediate: true });
   }
 
   /**
@@ -7001,13 +7103,38 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       if (onlySessionId && sessionId !== onlySessionId) continue;
       const run = this.draftRuns.get(approval.draftRunId);
       const owner = this.sessionStore.getSessionById(sessionId);
-      const stale = Date.now() - approval.requestedAt > this.QUEUED_DRAFT_RUN_APPROVAL_TTL_MS;
-      if (!run || run.status !== 'pending' || run.specHash !== approval.specHash
-        || run.sessionId !== sessionId || stale
-        // The clicked conversation must still be asking; its mode can change or it
-        // may have been switched to approve-all while the click waited.
-        || !owner || !this.sessionApprovesAsk(owner)) {
+      if (!owner || !run || run.sessionId !== sessionId) {
+        this.dropQueuedDraftRunDecision(sessionId, 'session_changed');
+        continue;
+      }
+      if (run.status !== 'pending') {
+        this.dropQueuedDraftRunDecision(sessionId, 'draft_gone');
+        continue;
+      }
+      if (run.specHash !== approval.specHash) {
+        this.dropQueuedDraftRunDecision(sessionId, 'draft_changed');
+        continue;
+      }
+      // An expired click is dropped off its own card instead of evaporating: the
+      // user already answered, so the card must say why that answer no longer counts.
+      if (Date.now() - approval.requestedAt > this.QUEUED_DRAFT_RUN_APPROVAL_TTL_MS) {
+        this.dropQueuedDraftRunDecision(sessionId, 'expired');
+        continue;
+      }
+      if (approval.decision === 'reject') {
+        // A rejection has no workspace effect: it only waits for this conversation
+        // to stop running, because answering mid-turn would race the proposal the
+        // model is still producing.
+        if (this.interactions.currentFor(sessionId)) continue;
         this.queuedDraftRunApprovals.delete(sessionId);
+        this.draftRuns.reject(run.id);
+        this.postState({ immediate: true });
+        continue;
+      }
+      // The clicked conversation must still be asking; its mode can change or it
+      // may have been switched to approve-all while the click waited.
+      if (!this.sessionApprovesAsk(owner)) {
+        this.dropQueuedDraftRunDecision(sessionId, 'mode_changed');
         continue;
       }
       if (!this.canStartDraftRunForSession(sessionId)) return;
@@ -11330,6 +11457,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         hasOlderMessages: Boolean(activeSession && activeSession.messages.length > messages.length),
         changeSets: [],
         draftRuns: [],
+        queuedDraftRunDecision: activeSession ? this.queuedDraftRunDecisionView(activeSession.id) ?? null : null,
         ...(activeSession ? {
           approvalMode: normalizeApprovalMode(activeSession.approvalMode)
         } : {}),
@@ -11740,6 +11868,10 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         approveAll: this.approveAllViewModel(activeSession.id),
         changeSets: webviewChangeSets,
         draftRuns: webviewDraftRuns,
+        // A decision taken while the run owned the slot is host state, so the card
+        // can say "waiting" from the snapshot instead of a webview-local flag that
+        // the next state patch wipes.
+        queuedDraftRunDecision: this.queuedDraftRunDecisionView(activeSession.id) ?? null,
         draftRunBatchSnapshots: normalizeApprovalMode(activeSession.approvalMode) === 'ask'
           ? this.draftRunBatches.snapshots(activeSession.id) : [],
         draftRunBatch: this.draftRunBatches.state?.sessionId === activeSession.id ? this.draftRunBatches.state : undefined,

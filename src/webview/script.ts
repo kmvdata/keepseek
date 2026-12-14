@@ -716,7 +716,6 @@ export function getScript(): string {
     let planExpanded = false;
     const pendingChangeActions = new Map();
     let changeActionRequestSequence = 0;
-    const pendingDraftRunApprovals = new Set();
     const pendingDraftRunActions = new Set();
     let pendingDraftRunBatchSnapshot = '';
     let retainedDraftRunBatchFocus = null;
@@ -1098,8 +1097,9 @@ ${conversationsStateFragment.source}
       } else if (action === 'approveDraftRun') {
         payload.specHash = String(button.dataset.specHash || '');
         payload.autoContinue = button.dataset.autoContinue === 'true';
-        pendingDraftRunApprovals.add(id);
-        render();
+        acknowledgeDraftRunDecision(button, 'approve');
+      } else if (action === 'rejectDraftRun') {
+        acknowledgeDraftRunDecision(button, 'reject');
       } else if (action === 'cloneDraftRun') {
         pendingDraftRunActions.add(action + ':' + id);
         setTransientStatus(t('draftRunCloneCreating'));
@@ -1108,6 +1108,20 @@ ${conversationsStateFragment.source}
         payload.specHash = String(button.dataset.specHash || '');
       }
       vscode.postMessage(payload);
+    }
+
+    /**
+     * Show the answer on the button the user just pressed.
+     *
+     * The host may only be able to remember the decision until its next boundary
+     * (the model still holds the slot), and the snapshot that follows carries that
+     * remembered decision. Acknowledging here as well means the click never looks
+     * ignored while the model is still reasoning.
+     */
+    function acknowledgeDraftRunDecision(button, decision) {
+      button.disabled = true;
+      button.textContent = decision === 'reject' ? t('draftRunRejectQueued') : t('draftRunRunQueued');
+      setTransientStatus(t('draftRunDecisionRecorded'));
     }
 
     transcript.addEventListener('click', handleDraftRunActionClick);
@@ -1414,7 +1428,7 @@ ${conversationsMenuBindingsFragment.source}
           window.keepseekInputControls.restoreDraft(cleanupDraft);
         }
         if (previousCleanupSessionId === state.activeSessionId) {
-          pendingChangeActions.clear(); pendingDraftRunApprovals.clear(); pendingDraftRunActions.clear();
+          pendingChangeActions.clear(); pendingDraftRunActions.clear();
           pendingDraftRunBatchSnapshot = '';
           if (pendingSubmission?.sessionId === previousCleanupSessionId) pendingSubmission = null;
         }
@@ -1528,7 +1542,6 @@ ${conversationsMenuBindingsFragment.source}
           syncSendButtonAvailability();
           return;
         }
-        pendingDraftRunApprovals.clear();
         pendingDraftRunActions.clear();
         pendingDraftRunBatchSnapshot = '';
         rememberTerminalAgentActivity(state.agentActivity);
@@ -1588,9 +1601,17 @@ ${conversationsMenuBindingsFragment.source}
         renderStatus();
         if (stick) transcript.scrollTop = transcript.scrollHeight;
       } else if (message.type === 'draftRunStateChanged'  || message.type === 'draftRunOutput') {
-        pendingDraftRunApprovals.delete(String(message.draftRun?.id || ''));
         upsertDraftRun(message.draftRun);
         render();
+      } else if (message.type === 'draftRunDecisionNotice') {
+        // A remembered decision was dropped rather than spent. The state patch that
+        // follows repaints the card; the reason belongs on the status line.
+        if (message.sessionId && message.sessionId !== state.activeSessionId) return;
+        var decisionReason = String(message.reason || '');
+        if (['expired', 'draft_changed', 'draft_gone', 'mode_changed', 'replaced', 'session_changed']
+          .indexOf(decisionReason) >= 0) {
+          setTransientStatus(t('draftRunDecisionDropped_' + decisionReason));
+        }
       } else if (message.type === 'draftRunBatchFeedback') {
         pendingDraftRunBatchSnapshot = '';
         render();
@@ -3343,6 +3364,10 @@ ${conversationsSessionListFragment.source}
         displayStatus = 'waiting_approval';
       } else if (statusValue === 'pending' && (needsAuthorization || !externalAuthorized)) {
         displayStatus = 'needs_authorization';
+      } else if (statusValue === 'pending' && getQueuedDraftRunDecision(draftRun.id)) {
+        // The user already answered this card. Reporting "pending" would keep
+        // asking for a decision the host is only waiting to spend.
+        displayStatus = 'queued_decision';
       } else if (statusValue === 'pending' && state.approvalMode !== 'ask'
         && !['manual_required', 'denied', 'review_unavailable', 'needs_authorization'].includes(target?.status)) {
         // Approve all hands the draft to the host automatically; until it starts the
@@ -3676,6 +3701,19 @@ ${conversationsSessionListFragment.source}
       notices.append(note);
     }
 
+    /**
+     * The decision the host already remembers for this pending draft, if any.
+     *
+     * This is host state, not a local flag: the run keeps publishing snapshots
+     * while it reasons, and any local marker would be wiped by the next one.
+     */
+    function getQueuedDraftRunDecision(draftRunId) {
+      var queued = state.queuedDraftRunDecision;
+      if (!queued || typeof queued !== 'object') return null;
+      if (String(queued.draftRunId || '') !== String(draftRunId || '')) return null;
+      return queued;
+    }
+
     function appendDraftRunActions(container, draftRun, notices, target, approvalBlocked, externalAuthorized, needsAuthorization) {
       var statusValue = String(draftRun.status || 'pending');
       var isOwnRunning = String(state.activeDraftRunId || '') === String(draftRun.id || '');
@@ -3694,6 +3732,25 @@ ${conversationsSessionListFragment.source}
         if (approvalBlocked || isHeldDraftRunApproval(target) || (needsAuthorization && externalAuthorized)) {
           var reason = getApprovalDisplayReason(target?.reason);
           if (reason) appendApprovalStateNote(notices, reason);
+          return;
+        }
+        var queuedDecision = getQueuedDraftRunDecision(draftRun.id);
+        if (queuedDecision) {
+          // The user already answered this card. The buttons stay visible but inert
+          // and the card states the remembered decision, because the host can only
+          // spend it at its next boundary while the model still holds the slot.
+          var queuedMinutes = Number(queuedDecision.expiresInMinutes) || 10;
+          if (queuedDecision.decision === 'reject') {
+            container.append(createDraftRunActionButton(t('draftRunRejectQueued'), 'rejectDraftRun', draftRun, true, true));
+            appendApprovalStateNote(notices, t('draftRunRejectQueuedNote', { minutes: queuedMinutes }), true);
+          } else {
+            container.append(createDraftRunActionButton(t('draftRunRunQueued'), 'approveDraftRun', draftRun, false, true,
+              queuedDecision.autoContinue === true));
+            container.append(createDraftRunActionButton(t('draftRunRunOnly'), 'approveDraftRun', draftRun, true, true, false));
+            // The answer stays revisable: rejecting replaces the remembered approval.
+            container.append(createDraftRunActionButton(t('draftRunReject'), 'rejectDraftRun', draftRun, true));
+            appendApprovalStateNote(notices, t('draftRunRunQueuedNote', { minutes: queuedMinutes }), true);
+          }
           return;
         }
         if (!externalAuthorized) {
@@ -3747,8 +3804,7 @@ ${conversationsSessionListFragment.source}
       button.disabled = Boolean(forceDisabled)
         || (!state.startup?.sideEffectsReady && !approvalDecision && action !== 'openDraftRunTerminal')
         || (Boolean(state.isBusy) && !allowWhileBusy && !approvalDecision)
-        || actionPending
-        || (action === 'approveDraftRun' && pendingDraftRunApprovals.has(String(draftRun.id || '')));
+        || actionPending;
       return button;
     }
 
@@ -3766,6 +3822,7 @@ ${conversationsSessionListFragment.source}
         case 'blocked': return t('draftRunTitleBlocked');
         case 'awaiting_submission': return t('draftRunTitleAwaitingSubmission');
         case 'awaiting_manual': return t('approveAllBlockedTitle');
+        case 'queued_decision': return t('draftRunTitleQueuedDecision');
         case 'no_changes': return t('draftRunTitleNoChanges');
         case 'approved':
         case 'running': return t('draftRunTitleRunning');
@@ -3942,6 +3999,7 @@ ${conversationsSessionListFragment.source}
         case 'dependency_blocked': return t('draftRunStatusDependencyBlocked');
         case 'waiting_prerequisite':
         case 'waiting_approval': return t('draftRunStatusNotExecuted');
+        case 'queued_decision': return t('draftRunStatusQueuedDecision');
         case 'awaiting_submission':
         case 'awaiting_manual':
         case 'not_dispatched': return t('draftRunStatusNotExecuted');
