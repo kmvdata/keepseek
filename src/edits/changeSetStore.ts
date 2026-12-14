@@ -1,5 +1,5 @@
 import { writeJsonAtomic } from '../shared/atomicStorage';
-import { SessionDeletionAuthority } from '../sessions/sessionDeletionAuthority';
+import { GATE_DEADLINE_MS, SessionDeletionAuthority } from '../sessions/sessionDeletionAuthority';
 import { hasAssociatedRecordOwner, isMissingAssociatedFile, assertManagedStoragePath, deleteAssociatedUri, readAssociatedJson, withAssociatedStoreGate, withoutDeletedSessions } from '../sessions/sessionAssociatedPersistence';
 import { createHash, randomUUID } from 'node:crypto';
 import { assertWriteAuthorized } from '../sessions/queue/writeGate';
@@ -104,6 +104,13 @@ export class ChangeSetStore {
   private persistenceError?: unknown;
   private persistenceQueue: Promise<void> = Promise.resolve();
   private persistenceScheduled = false;
+  private persistenceSequence = 0;
+  /** Errors of the operations queued so far, keyed by their sequence, so a
+   * caller flushes only its own batch and never throws another session's error. */
+  private readonly persistenceFailures = new Map<number, unknown>();
+  /** Digest of the payload last written per record: steady-state writes touch only
+   * what changed. */
+  private readonly persistedRecordDigests = new Map<string, string>();
   private artifactGcTimer: ReturnType<typeof setTimeout> | undefined;
   private artifactGcQueued = false;
   private readonly activeEditOperations = new Set<string>();
@@ -147,13 +154,33 @@ export class ChangeSetStore {
     this.scheduleArtifactGarbageCollection();
   }
 
+  /**
+   * Waits for the operations queued before this call only.
+   *
+   * The old version drained the shared queue in a `do...while` loop, so one slow
+   * write for an unrelated session could hold this caller for as long as that
+   * write took, and then throw *its* error at this caller. A flush is a promise
+   * about this caller's own work.
+   */
   public async flush(): Promise<void> {
-    let pending: Promise<void>;
-    do {
-      pending = this.persistenceQueue;
-      await pending;
-    } while (pending !== this.persistenceQueue);
-    if (this.persistenceError) throw this.persistenceError;
+    const boundary = this.persistenceSequence;
+    await this.persistenceQueue.catch(() => undefined);
+    let failure: unknown;
+    for (const [sequence, error] of [...this.persistenceFailures]) {
+      if (sequence > boundary) continue;
+      this.persistenceFailures.delete(sequence);
+      failure ??= error;
+    }
+    if (failure !== undefined) throw failure;
+  }
+
+  /** Startup/shutdown barrier: the whole queue and its first error. */
+  public async flushAll(): Promise<void> {
+    await this.persistenceQueue.catch(() => undefined);
+    if (this.persistenceError === undefined) return;
+    const error = this.persistenceError;
+    this.persistenceError = undefined;
+    throw error;
   }
 
   public add(changeSet: ChangeSet): ChangeSet | undefined {
@@ -360,6 +387,8 @@ export class ChangeSetStore {
     this.loadedSessionIds.add(sessionId);
     await this.reconcileInterruptedFiles(sessionId);
     this.supersedeStaleDrafts(sessionId);
+    // The shards just loaded are the comparison basis for later writes.
+    this.seedRecordDigests();
   }
 
   public getProtectedSessionIds(): string[] {
@@ -1279,14 +1308,61 @@ export class ChangeSetStore {
     this.persistenceScheduled = true;
     void this.enqueuePersistence(async () => {
       this.persistenceScheduled = false;
-      await this.writeShardedSnapshot(this.captureShardedSnapshot());
+      await this.flushDirtyRecords();
     }).catch(() => undefined);
   }
 
   private async persistShardedNow(): Promise<void> {
     await this.enqueuePersistence(async () => {
-      await this.writeShardedSnapshot(this.captureShardedSnapshot());
+      await this.flushDirtyRecords();
     });
+  }
+
+  /**
+   * Steady state writes only the records whose payload changed.
+   *
+   * `writeShardedSnapshot` rewrites every runtime, history and checkpoint shard
+   * (416 files on the measured store) for a single edit; it is now reserved for
+   * startup repair. The snapshot capture stays because it owns the in-memory
+   * history trimming, but nothing reaches the disk unless its bytes differ from
+   * what this process last wrote.
+   */
+  private async flushDirtyRecords(): Promise<void> {
+    const snapshot = this.captureShardedSnapshot();
+    const checkpointById = new Map(snapshot.checkpoints.map((checkpoint) => [checkpoint.id, checkpoint]));
+    for (const changeSet of snapshot.changeSets) {
+      const checkpoints = changeSet.files
+        .map((file) => file.checkpointId ? checkpointById.get(file.checkpointId) : undefined)
+        .filter((checkpoint): checkpoint is ChangeCheckpoint => Boolean(checkpoint));
+      const digest = recordDigest(changeSet, checkpoints);
+      if (this.persistedRecordDigests.get(changeSet.id) === digest) continue;
+      if (await this.isSessionTombstoned(changeSet)) continue;
+      const entry = await this.writeRuntimeRecord(changeSet, checkpoints);
+      if (entry) await this.commitIncrementalIndexEntry(entry);
+      this.persistedRecordDigests.set(changeSet.id, digest);
+    }
+    for (const changeSet of snapshot.history) {
+      const digest = recordDigest(changeSet, []);
+      if (this.persistedRecordDigests.get(changeSet.id) === digest) continue;
+      if (await this.isSessionTombstoned(changeSet)) continue;
+      await this.writeHistoryRecord(changeSet);
+      this.persistedRecordDigests.set(changeSet.id, digest);
+    }
+  }
+
+  /** The loaded bytes are what is on disk: seed the comparison basis so a freshly
+   * opened session does not rewrite its own records. */
+  private seedRecordDigests(): void {
+    for (const changeSet of this.changeSets.values()) {
+      if (!requiresRuntimeState(changeSet)) continue;
+      const checkpoints = changeSet.files
+        .map((file) => file.checkpointId ? this.checkpoints.get(file.checkpointId) : undefined)
+        .filter((checkpoint): checkpoint is ChangeCheckpoint => Boolean(checkpoint));
+      this.persistedRecordDigests.set(changeSet.id, recordDigest(changeSet, checkpoints));
+    }
+    for (const changeSet of this.historicalChangeSets.values()) {
+      this.persistedRecordDigests.set(changeSet.id, recordDigest(changeSet, []));
+    }
   }
 
   private captureShardedSnapshot(): {
@@ -1320,44 +1396,27 @@ export class ChangeSetStore {
   }
 
   private async persistJournalIncremental(changeSet: ChangeSet, checkpoint: ChangeCheckpoint): Promise<void> {
-    const storedChangeSet = cloneChangeSet(changeSet);
-    const storedCheckpoint = { ...checkpoint };
+    const stored = { changeSet: cloneChangeSet(changeSet), checkpoint: { ...checkpoint } };
     await this.enqueuePersistence(async () => {
-      if (storedChangeSet.sessionId && await new SessionDeletionAuthority(this.globalStorageUri).isSessionIdDeleted(storedChangeSet.sessionId)) return;
+      if (await this.isSessionTombstoned(stored.changeSet)) return;
       // The checkpoint is committed before its owning runtime shard. The
       // prepared callback cannot return (and mutation cannot begin) until both
-      // records, plus the first index link, are durable.
-      await writeJsonAtomic(
-        vscode.Uri.joinPath(this.checkpointsUri, fileNameForId(storedCheckpoint.id)),
-        { version: 4, checkpoint: storedCheckpoint }
-      );
-      await writeJsonAtomic(
-        vscode.Uri.joinPath(this.runtimeUri, fileNameForId(storedChangeSet.id)),
-        { version: 4, changeSet: storedChangeSet }
-      );
-      const checkpointIds = storedChangeSet.files
-        .map((file) => file.checkpointId)
-        .filter((id): id is string => Boolean(id));
-      const current = this.storageIndex.entries.find((entry) => entry.id === storedChangeSet.id);
-      const needsIndexCommit = !current
-        || current.kind !== 'runtime'
-        || current.sessionId !== storedChangeSet.sessionId
-        || !sameStringSet(current.checkpointIds, checkpointIds);
-      if (needsIndexCommit) {
-        const latest = await this.readShardedIndex() ?? this.storageIndex;
-        const entries = latest.entries.filter((entry) => entry.id !== storedChangeSet.id);
-        entries.push({
-          id: storedChangeSet.id,
-          sessionId: storedChangeSet.sessionId,
-          kind: 'runtime',
-          storageFile: `runtime/${fileNameForId(storedChangeSet.id)}`,
-          checkpointIds,
-          updatedAt: storedChangeSet.updatedAt
-        });
-        const index: ChangeSetStorageIndex = { version: 4, entries: dedupeIndexEntries(entries) };
-        await writeJsonAtomic(this.indexUri, index);
-        this.storageIndex = index;
-      }
+      // records are durable; the index link follows outside the gate.
+      const entry = await this.withSessionStoreGate(stored.changeSet.sessionId, async () => {
+        if (await this.isSessionTombstoned(stored.changeSet)) return undefined;
+        await writeJsonAtomic(
+          vscode.Uri.joinPath(this.checkpointsUri, fileNameForId(stored.checkpoint.id)),
+          { version: 4, checkpoint: stored.checkpoint }
+        );
+        await writeJsonAtomic(
+          vscode.Uri.joinPath(this.runtimeUri, fileNameForId(stored.changeSet.id)),
+          { version: 4, changeSet: stored.changeSet }
+        );
+        return this.changedRuntimeIndexEntry(stored.changeSet,
+          stored.changeSet.files.map((file) => file.checkpointId).filter((id): id is string => Boolean(id)));
+      });
+      if (entry) await this.commitIncrementalIndexEntry(entry);
+      this.persistedRecordDigests.set(stored.changeSet.id, recordDigest(stored.changeSet, [stored.checkpoint]));
     });
   }
 
@@ -1368,7 +1427,36 @@ export class ChangeSetStore {
       .filter((checkpoint): checkpoint is ChangeCheckpoint => Boolean(checkpoint))
       .map((checkpoint) => ({ ...checkpoint }));
     await this.enqueuePersistence(async () => {
-      if (storedChangeSet.sessionId && await new SessionDeletionAuthority(this.globalStorageUri).isSessionIdDeleted(storedChangeSet.sessionId)) return;
+      if (await this.isSessionTombstoned(storedChangeSet)) return;
+      const entry = await this.writeRuntimeRecord(storedChangeSet, checkpoints);
+      if (entry) await this.commitIncrementalIndexEntry(entry);
+      this.persistedRecordDigests.set(storedChangeSet.id, recordDigest(storedChangeSet, checkpoints));
+    });
+  }
+
+  private async persistTerminalHistoryIncremental(changeSet: ChangeSet): Promise<void> {
+    const stored = cloneWebviewChangeSet(toWebviewChangeSet(changeSet));
+    await this.enqueuePersistence(async () => {
+      if (await this.isSessionTombstoned({ sessionId: stored.sessionId })) return;
+      await this.writeHistoryRecord(stored);
+      this.persistedRecordDigests.set(stored.id, recordDigest(stored, []));
+    });
+  }
+
+  private async isSessionTombstoned(record: { sessionId?: string }): Promise<boolean> {
+    if (!record.sessionId) return false;
+    return new SessionDeletionAuthority(this.globalStorageUri).isSessionIdDeleted(record.sessionId);
+  }
+
+  /** Runtime shard plus its checkpoints, inside this session's own gate. Returns
+   * the index entry when the link changed; the caller commits it outside the gate. */
+  private async writeRuntimeRecord(changeSet: ChangeSet,
+    checkpoints: readonly ChangeCheckpoint[]): Promise<ChangeSetIndexEntry | undefined> {
+    return this.withSessionStoreGate(changeSet.sessionId, async () => {
+      // The tombstone check belongs inside the gate: the reclaim takes the same
+      // session scope, so a committed tombstone can no longer be overtaken by a
+      // writer that read it a moment earlier.
+      if (await this.isSessionTombstoned(changeSet)) return undefined;
       for (const checkpoint of checkpoints) {
         await writeJsonAtomic(
           vscode.Uri.joinPath(this.checkpointsUri, fileNameForId(checkpoint.id)),
@@ -1376,42 +1464,47 @@ export class ChangeSetStore {
         );
       }
       await writeJsonAtomic(
-        vscode.Uri.joinPath(this.runtimeUri, fileNameForId(storedChangeSet.id)),
-        { version: 4, changeSet: storedChangeSet }
+        vscode.Uri.joinPath(this.runtimeUri, fileNameForId(changeSet.id)),
+        { version: 4, changeSet }
       );
-      const checkpointIds = checkpoints.map((checkpoint) => checkpoint.id);
-      const current = this.storageIndex.entries.find((entry) => entry.id === storedChangeSet.id);
-      if (!current || current.kind !== 'runtime' || current.sessionId !== storedChangeSet.sessionId
-        || !sameStringSet(current.checkpointIds, checkpointIds)) {
-        await this.commitIncrementalIndexEntry({
-          id: storedChangeSet.id,
-          sessionId: storedChangeSet.sessionId,
-          kind: 'runtime',
-          storageFile: `runtime/${fileNameForId(storedChangeSet.id)}`,
-          checkpointIds,
-          updatedAt: storedChangeSet.updatedAt
-        });
-      }
+      return this.changedRuntimeIndexEntry(changeSet, checkpoints.map((checkpoint) => checkpoint.id));
     });
   }
 
-  private async persistTerminalHistoryIncremental(changeSet: ChangeSet): Promise<void> {
-    const stored = cloneWebviewChangeSet(toWebviewChangeSet(changeSet));
-    await this.enqueuePersistence(async () => {
-      if (stored.sessionId && await new SessionDeletionAuthority(this.globalStorageUri).isSessionIdDeleted(stored.sessionId)) return;
+  private async writeHistoryRecord(changeSet: WebviewChangeSet): Promise<void> {
+    const written = await this.withSessionStoreGate(changeSet.sessionId, async () => {
+      if (await this.isSessionTombstoned(changeSet)) return false;
       await writeJsonAtomic(
-        vscode.Uri.joinPath(this.historyUri, fileNameForId(stored.id)),
-        { version: 4, changeSet: stored }
+        vscode.Uri.joinPath(this.historyUri, fileNameForId(changeSet.id)),
+        { version: 4, changeSet }
       );
-      await this.commitIncrementalIndexEntry({
-        id: stored.id,
-        sessionId: stored.sessionId,
-        kind: 'history',
-        storageFile: `history/${fileNameForId(stored.id)}`,
-        checkpointIds: [],
-        updatedAt: stored.updatedAt
-      });
+      return true;
     });
+    if (!written) return;
+    // Outside the gate: the index is a cache and last writer wins.
+    await this.commitIncrementalIndexEntry({
+      id: changeSet.id,
+      sessionId: changeSet.sessionId,
+      kind: 'history',
+      storageFile: `history/${fileNameForId(changeSet.id)}`,
+      checkpointIds: [],
+      updatedAt: changeSet.updatedAt
+    });
+  }
+
+  /** Undefined when the stored link already matches, so a rewrite writes no index. */
+  private changedRuntimeIndexEntry(changeSet: ChangeSet, checkpointIds: readonly string[]): ChangeSetIndexEntry | undefined {
+    const current = this.storageIndex.entries.find((entry) => entry.id === changeSet.id);
+    if (current && current.kind === 'runtime' && current.sessionId === changeSet.sessionId
+      && sameStringSet(current.checkpointIds, checkpointIds)) return undefined;
+    return {
+      id: changeSet.id,
+      sessionId: changeSet.sessionId,
+      kind: 'runtime',
+      storageFile: `runtime/${fileNameForId(changeSet.id)}`,
+      checkpointIds: [...checkpointIds],
+      updatedAt: changeSet.updatedAt
+    };
   }
 
   private async commitIncrementalIndexEntry(entry: ChangeSetIndexEntry): Promise<void> {
@@ -1425,67 +1518,21 @@ export class ChangeSetStore {
   }
 
   private enqueuePersistence(operation: () => Promise<void>): Promise<void> {
-    const pending = this.persistenceQueue.then(() => withAssociatedStoreGate(this.globalStorageUri, 'change-sets', operation));
+    // In-process sequencing only: the cross-process scope of a write is the
+    // session whose records it touches, taken inside the operation.
+    const sequence = ++this.persistenceSequence;
+    const pending = this.persistenceQueue.then(operation);
     this.persistenceQueue = pending.then(
-      () => { this.persistenceError = undefined; },
-      (error: unknown) => { this.persistenceError = error; }
+      () => { this.persistenceFailures.delete(sequence); },
+      (error: unknown) => { this.persistenceFailures.set(sequence, error); this.persistenceError = error; }
     );
     return pending;
   }
 
-  private async writeShardedSnapshot(input: {
-    changeSets: ChangeSet[];
-    history: WebviewChangeSet[];
-    checkpoints: ChangeCheckpoint[];
-    loadedSessionIds: Set<string>;
-  }): Promise<void> {
-    input.changeSets = await withoutDeletedSessions(this.globalStorageUri, input.changeSets);
-    input.history = await withoutDeletedSessions(this.globalStorageUri, input.history);
-    const keptChangeSetIds = new Set(input.changeSets.map(item => item.id));
-    input.checkpoints = input.checkpoints.filter(item => keptChangeSetIds.has(item.changeSetId));
-    const checkpointById = new Map(input.checkpoints.map((checkpoint) => [checkpoint.id, checkpoint]));
-    await Promise.all(input.checkpoints.map((checkpoint) => writeJsonAtomic(
-      vscode.Uri.joinPath(this.checkpointsUri, fileNameForId(checkpoint.id)),
-      { version: 4, checkpoint }
-    )));
-    await Promise.all(input.changeSets.map((changeSet) => writeJsonAtomic(
-      vscode.Uri.joinPath(this.runtimeUri, fileNameForId(changeSet.id)),
-      { version: 4, changeSet }
-    )));
-    await Promise.all(input.history.map((changeSet) => writeJsonAtomic(
-      vscode.Uri.joinPath(this.historyUri, fileNameForId(changeSet.id)),
-      { version: 4, changeSet }
-    )));
-
-    // Re-read immediately before commit and preserve other windows' sessions.
-    // Orphan reconciliation on the next load recovers the narrow simultaneous
-    // index-write race without ever discarding a record file.
-    const latest = await this.readShardedIndex() ?? this.storageIndex;
-    const entries = await withoutDeletedSessions(this.globalStorageUri, latest.entries.filter((entry) => !input.loadedSessionIds.has(entry.sessionId)));
-    for (const changeSet of input.changeSets) {
-      entries.push({
-        id: changeSet.id,
-        sessionId: changeSet.sessionId,
-        kind: 'runtime',
-        storageFile: `runtime/${fileNameForId(changeSet.id)}`,
-        checkpointIds: changeSet.files.map((file) => file.checkpointId)
-          .filter((id): id is string => typeof id === 'string' && checkpointById.has(id)),
-        updatedAt: changeSet.updatedAt
-      });
-    }
-    for (const changeSet of input.history) {
-      entries.push({
-        id: changeSet.id,
-        sessionId: changeSet.sessionId,
-        kind: 'history',
-        storageFile: `history/${fileNameForId(changeSet.id)}`,
-        checkpointIds: [],
-        updatedAt: changeSet.updatedAt
-      });
-    }
-    const index: ChangeSetStorageIndex = { version: 4, entries: dedupeIndexEntries(entries) };
-    await writeJsonAtomic(this.indexUri, index);
-    this.storageIndex = index;
+  /** One session's shard is the only cross-process scope a write needs. */
+  private withSessionStoreGate<T>(sessionId: string | undefined, work: () => Promise<T>): Promise<T> {
+    return withAssociatedStoreGate(this.globalStorageUri, 'change-sets', changeSetStoreScope(sessionId), work,
+      sessionId ? { sessionId } : undefined);
   }
 
   private async readShardedIndex(recordDiagnostics = false): Promise<ChangeSetStorageIndex | undefined> {
@@ -1616,18 +1663,31 @@ export class ChangeSetStore {
         return;
       }
       this.artifactGcQueued = false;
-      void this.enqueuePersistence(async () => {
-        if (this.activeEditOperations.size) {
-          this.scheduleArtifactGarbageCollection();
-          return;
-        }
-        await this.garbageCollectArtifacts(this.storageIndex);
-      }).catch(() => {
+      void this.garbageCollectArtifactsOutsideGate().catch(() => {
         // GC is fail-closed and best effort. A later startup/terminal-state
         // trigger retries it; journal durability errors remain observable.
       });
     }, ARTIFACT_GC_IDLE_DELAY_MS);
     (this.artifactGcTimer as NodeJS.Timeout).unref?.();
+  }
+
+  /** Artifact GC walks the checkpoints directory, reads shards and deletes blobs.
+   * None of that may happen inside the cross-process store gate: the gate's whole
+   * cost is the work it wraps. In-process sequencing keeps it out of the writers'
+   * way, which is all the old queue provided. */
+  private async garbageCollectArtifactsOutsideGate(): Promise<void> {
+    if (this.activeEditOperations.size) {
+      this.scheduleArtifactGarbageCollection();
+      return;
+    }
+    await this.enqueueLocal(() => this.garbageCollectArtifacts(this.storageIndex));
+  }
+
+  /** Runs after the durable writers without taking the cross-process gate. */
+  private enqueueLocal(operation: () => Promise<void>): Promise<void> {
+    const pending = this.persistenceQueue.then(operation);
+    this.persistenceQueue = pending.catch(() => undefined);
+    return pending;
   }
 
   private async garbageCollectArtifacts(index: ChangeSetStorageIndex): Promise<void> {
@@ -1715,6 +1775,17 @@ function requiresRuntimeState(changeSet: ChangeSet): boolean {
 
 function fileNameForId(id: string): string {
   return `${createHash('sha256').update(id).digest('hex').slice(0, 32)}.json`;
+}
+
+/** Cross-process scope of one session's records. Hashed: an id never shapes a
+ * gate name, and records without a session share one explicit scope. */
+function changeSetStoreScope(sessionId: string | undefined): string {
+  return createHash('sha256').update(sessionId ?? '').digest('hex').slice(0, 32);
+}
+
+/** Content identity of one stored record, used to skip rewrites. */
+function recordDigest(record: unknown, checkpoints: readonly ChangeCheckpoint[]): string {
+  return createHash('sha256').update(JSON.stringify([record, checkpoints])).digest('hex');
 }
 
 function normalizeIndexEntry(value: unknown): ChangeSetIndexEntry | undefined {
@@ -1938,28 +2009,44 @@ function isStoredHistoricalChangeSet(value: unknown): value is WebviewChangeSet 
 /** Reclaim unloaded session records too. Shared content-addressed blobs are
  * deliberately left to ChangeArtifactStore's whole-reference, age-gated GC. */
 export async function deleteStoredChangeSetsForSession(root: vscode.Uri, sessionId: string): Promise<void> {
-  await withAssociatedStoreGate(root, 'change-sets', async () => {
-    const directory = vscode.Uri.joinPath(root, 'change-sets', 'v4');
-    const indexUri = vscode.Uri.joinPath(directory, 'index.json');
+  // The settle window now runs outside every gate, so it may be as long as its own
+  // budget allows. If it ever grew back past the gate deadline, each phase would
+  // time out exactly like the code this replaced.
+  if (SETTLE_WINDOW_MS + RECLAIM_SETTLE_HEADROOM_MS >= GATE_DEADLINE_MS) {
+    throw new Error('ChangeSet reclaim would exceed the storage gate deadline');
+  }
+  const directory = vscode.Uri.joinPath(root, 'change-sets', 'v4');
+  const indexUri = vscode.Uri.joinPath(directory, 'index.json');
+  const markerUri = vscode.Uri.joinPath(directory, 'reclaim', fileNameForId(sessionId));
+  const operationId = randomUUID();
+  // The reclaim and every writer of this session's records share one scope, so a
+  // writer can never slip a shard in between the tombstone and the removal.
+  const scope = changeSetStoreScope(sessionId);
+  // Phase 1 — one short gate: verify the layout and publish the reclaim marker.
+  // It deletes nothing, so it cannot be long.
+  await withAssociatedStoreGate(root, 'change-sets', scope, async () => {
     await assertManagedStoragePath(root, indexUri);
     await assertManagedStoragePath(root, vscode.Uri.joinPath(directory, 'checkpoints'));
-    let value = await readAssociatedJson(indexUri);
+    const value = await readAssociatedJson(indexUri);
     if (value && (value.version !== 4 || !Array.isArray(value.entries))) throw new Error('ChangeSet index is damaged.');
-    let rawEntries = value?.entries as unknown[] ?? [];
-    let entries = rawEntries.map(normalizeIndexEntry).filter((entry): entry is ChangeSetIndexEntry => !!entry);
+    await writeJsonAtomic(markerUri, { version: 1, sessionId, operationId, startedAt: new Date().toISOString() }, { durable: true });
+  }, { sessionId });
+  // Phase 2 — outside every gate: Recycling may begin while an approved batch is
+  // still applying its last edits. That batch holds no long-lived use lease, so
+  // the tombstone is the boundary it checks before every edit, and this settle
+  // step is the last writer of these shards: it waits for the batch to stop
+  // before anything is removed.
+  await settleOwnedChangeSetsForDeletion(directory, sessionId);
+  // Phase 3 — one short gate: re-verify ownership, commit the index, unlink shards.
+  await withAssociatedStoreGate(root, 'change-sets', scope, async () => {
+    const marker = await readAssociatedJson(markerUri);
+    // A second window took over this reclamation; it will finish the same work.
+    if (!marker || marker.operationId !== operationId) return;
+    const value = await readAssociatedJson(indexUri);
+    if (value && (value.version !== 4 || !Array.isArray(value.entries))) throw new Error('ChangeSet index is damaged.');
+    const rawEntries = value?.entries as unknown[] ?? [];
+    const entries = rawEntries.map(normalizeIndexEntry).filter((entry): entry is ChangeSetIndexEntry => !!entry);
     if (entries.length !== rawEntries.length) throw new Error('ChangeSet index ownership is damaged.');
-    // Recycling may begin while an approved batch is still applying its last
-    // edits: that batch runs without a long-held use lease, so the tombstone is
-    // the boundary it checks before every edit. Once the tombstone exists this
-    // settle step is the last writer of these shards and waits for the batch to
-    // stop before anything is removed.
-    if (await settleOwnedChangeSetsForDeletion(directory, sessionId)) {
-      value = await readAssociatedJson(indexUri);
-      if (value && (value.version !== 4 || !Array.isArray(value.entries))) throw new Error('ChangeSet index is damaged.');
-      rawEntries = value?.entries as unknown[] ?? [];
-      entries = rawEntries.map(normalizeIndexEntry).filter((entry): entry is ChangeSetIndexEntry => !!entry);
-      if (entries.length !== rawEntries.length) throw new Error('ChangeSet index ownership is damaged.');
-    }
     const owned = await collectOwnedChangeSets(root, directory, sessionId, entries);
     const retained = entries.filter(entry => entry.sessionId !== sessionId);
     const retainedCheckpoints = new Set(retained.flatMap(entry => entry.checkpointIds));
@@ -1984,12 +2071,25 @@ export async function deleteStoredChangeSetsForSession(root: vscode.Uri, session
         await deleteAssociatedUri(vscode.Uri.joinPath(directory, 'checkpoints', fileNameForId(checkpointId)));
       }
     }
-
-  });
+    await deleteAssociatedUri(markerUri);
+  }, { sessionId });
 }
 
 export async function hasStoredChangeSetsForSession(root: vscode.Uri, sessionId: string): Promise<boolean> {
-  return hasAssociatedRecordOwner(vscode.Uri.joinPath(root, 'change-sets', 'v4', 'index.json'), sessionId, ['entries'], [4]);
+  if (await hasAssociatedRecordOwner(vscode.Uri.joinPath(root, 'change-sets', 'v4', 'index.json'), sessionId, ['entries'], [4])) return true;
+  // The index is a cache, not the authority: a lost entry must not be read as
+  // "this session has no stored drafts", because the caller deletes everything
+  // else on the strength of a blank proof. This is the low-frequency deletion
+  // path, so one directory scan is the right price.
+  const directory = vscode.Uri.joinPath(root, 'change-sets', 'v4');
+  for (const kind of ['runtime', 'history'] as const) {
+    for (const name of await listCleanupJsonFiles(vscode.Uri.joinPath(directory, kind))) {
+      const stored = await readAssociatedJson(vscode.Uri.joinPath(directory, kind, name));
+      const record = stored?.changeSet;
+      if (record && typeof record === 'object' && (record as { sessionId?: unknown }).sessionId === sessionId) return true;
+    }
+  }
+  return false;
 }
 
 /** Owned shards: verified index links plus unlinked shards left by an
@@ -2015,6 +2115,10 @@ async function collectOwnedChangeSets(root: vscode.Uri, directory: vscode.Uri, s
 
 const SETTLE_WINDOW_MS = 30_000;
 const SETTLE_PASS_MS = 100;
+/** How far the settle budget must stay below the gate deadline: settling no
+ * longer holds a gate, so the only gated work left is a marker write or an
+ * index commit. */
+const RECLAIM_SETTLE_HEADROOM_MS = 5_000;
 function isUnsettledFile(file: unknown): boolean {
   return !!file && typeof file === 'object'
     && ['prepared', 'applying'].includes(String((file as { status?: unknown }).status));

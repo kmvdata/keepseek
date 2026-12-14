@@ -5,6 +5,7 @@ import { createReadStream } from 'node:fs';
 import * as vscode from 'vscode';
 import { hasAssociatedDirectoryEntries } from '../../sessions/sessionAssociatedPersistence';
 import { writeBytesAtomic, writeJsonAtomic } from '../../shared/atomicStorage';
+import { isTransientStorageError } from '../../shared/storageErrors';
 import { missing, SessionDeletionAuthority } from '../../sessions/sessionDeletionAuthority';
 import { assertManagedStoragePath } from '../../sessions/sessionAssociatedPersistence';
 import { estimateTokenCount } from '../tokenEstimate';
@@ -20,6 +21,9 @@ const EVIDENCE_VERSION_DIR = 'v1';
 export const DEFAULT_EVIDENCE_PAGE_CHARS = 12_000;
 export const MAX_EVIDENCE_PAGE_CHARS = 48_000;
 const SAFE_ID = /^[A-Za-z0-9._-]{1,160}$/u;
+/** Any tool call writes evidence, so a momentarily busy session gate must not
+ * abort the round: two bounded retries, then fail closed as before. */
+const EVIDENCE_GATE_RETRY_MS: readonly number[] = [250, 750];
 const TEXT_SURFACE_KEYS = ['content', 'result', 'diff', 'patch', 'output', 'text', 'stdout', 'stderr'] as const;
 
 export class ToolEvidencePersistenceError extends Error {
@@ -484,7 +488,18 @@ export class ToolEvidenceStore {
 
   private async withWritable<T>(sessionId: string, work: () => Promise<T>): Promise<T> {
     const run = async () => { await this.assertWritable(sessionId); return work(); };
-    return this.deletionAuthority ? this.deletionAuthority.withSessionIdGate(sessionId, run) : run();
+    const authority = this.deletionAuthority;
+    if (!authority) return run();
+    for (let attempt = 0; ; attempt += 1) {
+      try { return await authority.withSessionIdGate(sessionId, run); }
+      catch (error) {
+        const delay = EVIDENCE_GATE_RETRY_MS[attempt];
+        // A busy gate is contention: nothing was written, so an immediate retry
+        // is safe. A real I/O fault stays fatal.
+        if (!isTransientStorageError(error) || delay === undefined) throw error;
+        await new Promise<void>((resolve) => { const timer = setTimeout(resolve, delay); timer.unref?.(); });
+      }
+    }
   }
 
   private getRootUri(): vscode.Uri {

@@ -6,9 +6,10 @@ import { normalizeCommandRecoveryResponse } from './commandRecovery';
 import { inspectDraftRunDependencies, inspectDraftRunDependencyFacts, inspectGitAncestorPrerequisite } from './draftRunDependencies';
 import { isSuccessfulDraftRunOutcome, normalizeGitQueryResult } from './gitQueryResult';
 import { writeJsonAtomic } from '../shared/atomicStorage';
+import { isTransientStorageError } from '../shared/storageErrors';
 import { SessionDeletionAuthority } from '../sessions/sessionDeletionAuthority';
-import { hasAssociatedRecordOwner, assertManagedStoragePath, readAssociatedJson, withAssociatedStoreGate, withoutDeletedSessions } from '../sessions/sessionAssociatedPersistence';
-import { randomUUID } from 'node:crypto';
+import { assertManagedStoragePath, deleteAssociatedUri, isMissingAssociatedFile, readAssociatedJson, withAssociatedStoreGate } from '../sessions/sessionAssociatedPersistence';
+import { createHash, randomUUID } from 'node:crypto';
 import * as vscode from 'vscode';
 import { getConfiguredDraftRunMaxTranscriptBytes } from '../shared/config';
 import type { KeepseekLanguage } from '../shared/i18n';
@@ -48,6 +49,14 @@ import { prepareRestrictedPythonSyntax, verifyRestrictedPythonSyntax } from './r
 import { isHistoryOriginRemoved, type HistoryTruncationScope } from '../sessions/historyTruncation';
 
 const MAX_DRAFT_RUN_HISTORY = 500;
+/** One session's shard is rewritten whole; a shard that grew past this trims its
+ * oldest terminal records instead of growing without bound. */
+const DRAFT_RUN_SHARD_MAX_BYTES = 8 * 1024 * 1024;
+const DRAFT_RUN_STORAGE_DIRS = ['draft-runs', 'v2', 'sessions'] as const;
+const DRAFT_RUN_LEGACY_FILE = 'draft-runs.json';
+/** The imported legacy file is kept for a human, never read again. */
+const DRAFT_RUN_LEGACY_IMPORTED = 'draft-runs.v1.imported';
+const DRAFT_RUN_SHARD_VERSION = 2;
 const TERMINAL_STATUSES = new Set<DraftRunStatus>(['rejected', 'done', 'cancelled', 'failed', 'needs_replan', 'no_changes']);
 const BATCH_DISPLAY_PHASES = new Set<DraftRunBatchDisplay['phase']>([
   'queued', 'running', 'waiting', 'continuing', 'completed', 'failed', 'cancelled', 'interrupted'
@@ -96,7 +105,13 @@ export class DraftRunStore {
   private readonly batchDisplays = new Map<string, DraftRunBatchDisplay>();
   private readonly cancelRequests = new Set<string>();
   private readonly abortControllers = new Map<string, AbortController>();
-  private readonly storageUri: vscode.Uri;
+  private readonly shardDirectoryUri: vscode.Uri;
+  private readonly legacyStorageUri: vscode.Uri;
+  /** Sessions whose shard must be rewritten by the next debounced persist. */
+  private readonly dirtySessions = new Set<string>();
+  /** Signature of the last payload written per session, so a durable barrier can
+   * still catch a mutation that did not mark its session. */
+  private readonly writtenSignatures = new Map<string, string>();
   private persistenceQueue: Promise<void> = Promise.resolve();
   private persistenceTimer: ReturnType<typeof setTimeout> | undefined;
   private initialized = false;
@@ -110,7 +125,8 @@ export class DraftRunStore {
     private readonly authorization = new DraftRunAuthorizationService(),
     private readonly onEvent?: (event: DraftRunStoreEvent) => void
   ) {
-    this.storageUri = vscode.Uri.joinPath(globalStorageUri, 'draft-runs.json');
+    this.shardDirectoryUri = vscode.Uri.joinPath(globalStorageUri, ...DRAFT_RUN_STORAGE_DIRS);
+    this.legacyStorageUri = vscode.Uri.joinPath(globalStorageUri, DRAFT_RUN_LEGACY_FILE);
   }
 
   public async initialize(): Promise<void> {
@@ -119,20 +135,14 @@ export class DraftRunStore {
     }
     this.initialized = true;
     try {
-      const content = new TextDecoder('utf-8', { fatal: false }).decode(
-        await vscode.workspace.fs.readFile(this.storageUri)
-      );
-      const parsed = JSON.parse(content) as { version?: number; draftRuns?: unknown[]; batchDisplays?: unknown[] };
+      const parsed = await this.loadStoredHistory();
       console.debug('KeepSeek startup: draft-run-storage-read', {
-        bytesRead: Buffer.byteLength(content, 'utf8'),
-        entries: parsed.draftRuns?.length ?? 0
+        shards: this.shardCount,
+        entries: parsed.draftRuns.length
       });
-      if (parsed.version !== 1) {
-        return;
-      }
       let repairedInterruptedRun = false;
       let gitReconciliations = 0;
-      for (const value of Array.isArray(parsed.draftRuns) ? parsed.draftRuns : []) {
+      for (const value of parsed.draftRuns) {
         const draftRun = normalizeStoredDraftRun(value);
         if (!draftRun || (draftRun.sessionId && await new SessionDeletionAuthority(this.globalStorageUri).isSessionIdDeleted(draftRun.sessionId))) {
           continue;
@@ -226,7 +236,7 @@ export class DraftRunStore {
           repairedInterruptedRun = true;
         }
       }
-      const displays = Array.isArray(parsed.batchDisplays) ? parsed.batchDisplays : [];
+      const displays = parsed.batchDisplays;
       for (const display of displays) if (display && typeof display === 'object' && typeof (display as DraftRunBatchDisplay).operationId === 'string') this.knownDisplayIds.add((display as DraftRunBatchDisplay).operationId);
       const repeatedOperationIds = repeatedDisplayIds(displays, 'operationId');
       const repeatedSnapshotIds = repeatedDisplayIds(displays, 'snapshotId');
@@ -238,12 +248,170 @@ export class DraftRunStore {
         if (!TERMINAL_BATCH_DISPLAY_PHASES.has((value as DraftRunBatchDisplay).phase)
           || display.phase !== (value as DraftRunBatchDisplay).phase) repairedInterruptedRun = true;
       }
-      if (repairedInterruptedRun) {
+      // Per-session caps bound each shard; one startup pass keeps the whole store
+      // at the historical global bound. Pending, approval-held, dependent and
+      // non-terminal records are never converged.
+      const converged = this.convergeGlobalHistory();
+      if (repairedInterruptedRun || converged) {
+        // Load-time repairs are durable before anything can act on the records.
+        for (const run of this.draftRuns.values()) this.dirtySessions.add(run.sessionId);
+        for (const display of this.batchDisplays.values()) this.dirtySessions.add(display.sessionId);
         await this.persistNow();
       }
+      this.seedWrittenSignatures();
     } catch {
       // Missing or malformed persistence must not block the chat view.
     }
+  }
+
+  private shardCount = 0;
+
+  private convergeGlobalHistory(): boolean {
+    const total = this.draftRuns.size;
+    if (total <= MAX_DRAFT_RUN_HISTORY) return false;
+    const droppable = [...this.draftRuns.values()]
+      .filter(run => TERMINAL_STATUSES.has(run.status) && !run.approvalHold && !run.dependency)
+      .sort((left, right) => left.updatedAt.localeCompare(right.updatedAt));
+    let dropped = 0;
+    for (const run of droppable) {
+      if (this.draftRuns.size <= MAX_DRAFT_RUN_HISTORY) break;
+      this.draftRuns.delete(run.id);
+      // The shard still holds it: mark it even when the session keeps no run.
+      this.dirtySessions.add(run.sessionId);
+      dropped += 1;
+    }
+    return dropped > 0;
+  }
+
+  /**
+   * Every stored record, from every session shard.
+   *
+   * One shard per session means a write for session A can never touch session
+   * B's file, and the cross-session lock this store used to need is gone. The
+   * in-memory contract is unchanged: all loaded records stay available
+   * synchronously.
+   */
+  private async loadStoredHistory(): Promise<{ draftRuns: unknown[]; batchDisplays: unknown[] }> {
+    if (await this.importLegacyHistory()) {
+      // The import wrote the shards; read them back so a partially written batch
+      // can never masquerade as a complete one.
+    }
+    const draftRuns: unknown[] = [];
+    const batchDisplays: unknown[] = [];
+    let names: string[];
+    try {
+      names = (await vscode.workspace.fs.readDirectory(this.shardDirectoryUri))
+        .filter(([name, type]) => type === vscode.FileType.File && /^[a-f0-9]{64}\.json$/u.test(name))
+        .map(([name]) => name);
+    } catch (error) {
+      if (isMissingAssociatedFile(error)) return { draftRuns, batchDisplays };
+      throw error;
+    }
+    this.shardCount = names.length;
+    for (const name of names) {
+      const parsed = await this.readShard(vscode.Uri.joinPath(this.shardDirectoryUri, name));
+      if (!parsed) continue;
+      draftRuns.push(...parsed.runs);
+      batchDisplays.push(...parsed.displays);
+    }
+    return { draftRuns, batchDisplays };
+  }
+
+  /** A shard that cannot be decoded is isolated, never deleted: its records are
+   * simply unavailable, exactly like a damaged mono-file in the old layout. */
+  private async readShard(uri: vscode.Uri): Promise<{ runs: unknown[]; displays: unknown[] } | undefined> {
+    try {
+      const value = await readAssociatedJson(uri);
+      if (!value || value.version !== DRAFT_RUN_SHARD_VERSION
+        || !Array.isArray(value.draftRuns) || !Array.isArray(value.batchDisplays)) {
+        console.warn('keepseek: command history shard was not recognized and is left in place', { shard: uri.toString() });
+        return undefined;
+      }
+      return { runs: value.draftRuns, displays: value.batchDisplays };
+    } catch (error) {
+      if (isMissingAssociatedFile(error)) return undefined;
+      console.warn('keepseek: command history shard is unreadable and is left in place', { shard: uri.toString() });
+      return undefined;
+    }
+  }
+
+  /**
+   * One-time upgrade from the single `draft-runs.json` document.
+   *
+   * This is the only place the old layout is ever read. The file is renamed only
+   * after every shard was written and re-read with the same record identities;
+   * on any failure the shards written by this run are removed, the old file is
+   * left untouched and the store starts empty — damaged data is isolated, never
+   * deleted. A file that cannot be decoded or has an unsupported version stays
+   * where it is for a human to inspect.
+   */
+  private async importLegacyHistory(): Promise<boolean> {
+    let content: string;
+    try {
+      content = new TextDecoder('utf-8', { fatal: false }).decode(await vscode.workspace.fs.readFile(this.legacyStorageUri));
+    } catch (error) {
+      if (isMissingAssociatedFile(error)) return false;
+      throw error;
+    }
+    let parsed: { version?: number; draftRuns?: unknown[]; batchDisplays?: unknown[] };
+    try { parsed = JSON.parse(content) as typeof parsed; }
+    catch {
+      console.warn('keepseek: command history storage is not decodable; starting empty and leaving the file in place');
+      return false;
+    }
+    if (parsed?.version !== 1) {
+      console.warn('keepseek: command history storage has an unsupported version and is left in place');
+      return false;
+    }
+    const authority = new SessionDeletionAuthority(this.globalStorageUri);
+    const buckets = new Map<string, { runs: DraftRun[]; displays: DraftRunBatchDisplay[] }>();
+    const bucket = (sessionId: string) => {
+      let value = buckets.get(sessionId);
+      if (!value) { value = { runs: [], displays: [] }; buckets.set(sessionId, value); }
+      return value;
+    };
+    for (const value of Array.isArray(parsed.draftRuns) ? parsed.draftRuns : []) {
+      const draftRun = normalizeStoredDraftRun(value);
+      if (!draftRun || typeof draftRun.id !== 'string' || typeof draftRun.sessionId !== 'string' || !draftRun.status) continue;
+      if (draftRun.sessionId && await authority.isSessionIdDeleted(draftRun.sessionId)) continue;
+      bucket(draftRun.sessionId).runs.push(draftRun);
+    }
+    for (const value of Array.isArray(parsed.batchDisplays) ? parsed.batchDisplays : []) {
+      if (!value || typeof value !== 'object') continue;
+      const display = value as DraftRunBatchDisplay;
+      if (typeof display.operationId !== 'string' || typeof display.sessionId !== 'string') continue;
+      if (display.sessionId && await authority.isSessionIdDeleted(display.sessionId)) continue;
+      bucket(display.sessionId).displays.push(display);
+    }
+    const written: Array<{ sessionId: string; runIds: string[] }> = [];
+    try {
+      await vscode.workspace.fs.createDirectory(this.shardDirectoryUri);
+      for (const [sessionId, value] of buckets) {
+        const runs = this.retainSessionRuns(value.runs);
+        await writeJsonAtomic(this.shardUri(sessionId),
+          { version: DRAFT_RUN_SHARD_VERSION, sessionId, draftRuns: runs, batchDisplays: value.displays }, { durable: true });
+        written.push({ sessionId, runIds: runs.map(run => run.id) });
+      }
+      for (const { sessionId, runIds } of written) {
+        const stored = await readAssociatedJson(this.shardUri(sessionId));
+        const storedIds = (Array.isArray(stored?.draftRuns) ? stored.draftRuns : [])
+          .map(run => (run as DraftRun | undefined)?.id).filter((id): id is string => typeof id === 'string');
+        if (stored?.version !== DRAFT_RUN_SHARD_VERSION || storedIds.length !== runIds.length
+          || runIds.some(id => !storedIds.includes(id))) throw new Error('Imported command history did not verify.');
+      }
+      await vscode.workspace.fs.rename(this.legacyStorageUri,
+        vscode.Uri.joinPath(this.globalStorageUri, DRAFT_RUN_LEGACY_IMPORTED), { overwrite: true });
+      return true;
+    } catch (error) {
+      for (const { sessionId } of written) await deleteAssociatedUri(this.shardUri(sessionId));
+      console.warn('keepseek: command history import failed; starting empty and leaving the legacy file in place',
+        error instanceof Error ? error.message : String(error));
+      return false;
+    }
+  }
+
+  private shardUri(sessionId: string): vscode.Uri {
+    return vscode.Uri.joinPath(this.shardDirectoryUri, `${sessionShardName(sessionId)}.json`);
   }
 
   public addProposals(input: {
@@ -306,7 +474,7 @@ export class DraftRunStore {
       this.knownDraftRunIds.add(draftRun.id);
       this.emitState(draftRun);
     }
-    this.schedulePersist();
+    this.schedulePersist(input.sessionId ?? '');
     return added.map(cloneDraftRun);
   }
 
@@ -329,7 +497,7 @@ export class DraftRunStore {
     this.batchDisplays.set(display.operationId, display);
     this.knownDisplayIds.add(display.operationId);
     while (this.batchDisplays.size > MAX_DRAFT_RUN_HISTORY) this.batchDisplays.delete(this.batchDisplays.keys().next().value!);
-    this.schedulePersist();
+    this.schedulePersist(display.sessionId);
   }
 
   public toBatchDisplayHistory(sessionId: string): DraftRunBatchDisplay[] {
@@ -375,7 +543,7 @@ export class DraftRunStore {
       if (unverified) run.autoContinueRequested = undefined;
       changed.push(run.id);
     }
-    if (changed.length) this.schedulePersist();
+    if (changed.length) this.schedulePersist(sessionId);
     return changed;
   }
 
@@ -402,7 +570,7 @@ export class DraftRunStore {
       run.autoContinueRequested = undefined;
     }
     this.releaseResultBindingsForMessages(scope.sessionId, scope.removedMessageIds);
-    this.schedulePersist();
+    this.schedulePersist(scope.sessionId);
     return affected.map(run => run.id);
   }
 
@@ -417,7 +585,7 @@ export class DraftRunStore {
     const run = this.draftRuns.get(id);
     if (!run || isHistoryInactive(run) || run.status !== 'pending' || run.specHash !== specHash || this.approving.has(id)) return false;
     run.gitCommitPlan = structuredClone(plan);
-    this.schedulePersist();
+    this.schedulePersist(run.sessionId);
     return true;
   }
 
@@ -434,7 +602,7 @@ export class DraftRunStore {
     }
     draft.updatedAt = new Date().toISOString();
     this.emitState(draft);
-    this.schedulePersist();
+    this.schedulePersist(draft.sessionId);
     return true;
   }
 
@@ -444,7 +612,7 @@ export class DraftRunStore {
     draft.gitStageEvidence = evidence;
     draft.updatedAt = new Date().toISOString();
     this.emitState(draft);
-    this.schedulePersist();
+    this.schedulePersist(draft.sessionId);
     return true;
   }
 
@@ -458,7 +626,7 @@ export class DraftRunStore {
     draft.status = 'no_changes';
     draft.updatedAt = draft.finishedAt = new Date().toISOString();
     this.emitState(draft);
-    this.schedulePersist();
+    this.schedulePersist(draft.sessionId);
     return true;
   }
 
@@ -466,7 +634,7 @@ export class DraftRunStore {
     const run = this.draftRuns.get(id);
     if (!run || isHistoryInactive(run) || run.status !== 'pending' || run.specHash !== specHash || this.approving.has(id)) return false;
     run.gitPushAttempt = structuredClone(attempt);
-    this.schedulePersist();
+    this.schedulePersist(run.sessionId);
     return true;
   }
 
@@ -481,7 +649,7 @@ export class DraftRunStore {
     draft.gitReleaseEvidence = evidence;
     draft.updatedAt = new Date().toISOString();
     this.emitState(draft);
-    this.schedulePersist();
+    this.schedulePersist(draft.sessionId);
     return true;
   }
 
@@ -492,7 +660,7 @@ export class DraftRunStore {
     draft.error = reason;
     draft.updatedAt = new Date().toISOString();
     this.emitState(draft);
-    this.schedulePersist();
+    this.schedulePersist(draft.sessionId);
   }
 
 
@@ -513,7 +681,7 @@ export class DraftRunStore {
       proposals: [proposal], agentRunId: original.agentRunId, sessionId: original.sessionId, messageId: original.messageId
     });
     this.emitState(original);
-    await this.persistNow();
+    await this.persistBarrier();
     return replacement;
   }
 
@@ -525,7 +693,7 @@ export class DraftRunStore {
     run.finishedAt = new Date().toISOString();
     run.updatedAt = run.finishedAt;
     this.emitState(run);
-    await this.persistNow();
+    await this.persistBarrier();
   }
 
   /** Retire a never-started proposal without issuing any approval or permit. */
@@ -555,7 +723,7 @@ export class DraftRunStore {
     draft.finishedAt ??= draft.updatedAt;
     if (replan) this.releaseUnstartedReplacement(draft);
     this.emitState(draft);
-    this.schedulePersist();
+    this.schedulePersist(draft.sessionId);
     return true;
   }
 
@@ -566,7 +734,7 @@ export class DraftRunStore {
     draft.dependency = normalizeApprovalDependency(dependency);
     draft.updatedAt = new Date().toISOString();
     this.emitState(draft);
-    this.schedulePersist();
+    this.schedulePersist(draft.sessionId);
     return true;
   }
 
@@ -591,7 +759,7 @@ export class DraftRunStore {
     draft.updatedAt = now;
     draft.finishedAt ??= now;
     this.emitState(draft);
-    this.schedulePersist();
+    this.schedulePersist(draft.sessionId);
     return true;
   }
 
@@ -603,7 +771,7 @@ export class DraftRunStore {
     draft.dependency = undefined;
     draft.updatedAt = new Date().toISOString();
     this.emitState(draft);
-    this.schedulePersist();
+    this.schedulePersist(draft.sessionId);
     return true;
   }
 
@@ -618,7 +786,7 @@ export class DraftRunStore {
     draft.approvalHold = normalized;
     draft.updatedAt = now;
     this.emitState(draft);
-    this.schedulePersist();
+    this.schedulePersist(draft.sessionId);
     return true;
   }
 
@@ -636,7 +804,7 @@ export class DraftRunStore {
     draft.commandRecoveryOutcome = normalized;
     draft.updatedAt = new Date().toISOString();
     this.emitState(draft);
-    this.schedulePersist();
+    this.schedulePersist(draft.sessionId);
     return true;
   }
 
@@ -681,6 +849,15 @@ export class DraftRunStore {
   }
 
   public async flush(): Promise<void> {
+    // Durable barrier: a session whose stored payload no longer matches what this
+    // process last wrote is written even if its mutation forgot to mark it.
+    await this.persistBarrier();
+  }
+
+  /** Everything in memory becomes durable, including a mutation that did not mark
+   * its session. Every approval, dispatch and shutdown boundary uses this. */
+  private async persistBarrier(): Promise<void> {
+    this.markChangedSessions();
     await this.persistNow();
   }
 
@@ -927,7 +1104,11 @@ export class DraftRunStore {
           if (draftRun.approvalHold) {
             draftRun.approvalHold = {
               status: 'paused', updatedAt: new Date().toISOString(),
-              failureCode: pausedForPersistence ? 'audit_persistence_failed' : 'approval_revalidation_failed', reason
+              // `storage_busy` is retryable: the next approve-all pass may simply
+              // retry, unlike a failed audit write on a healthy disk.
+              failureCode: pausedForPersistence
+                ? (isTransientStorageError(error) ? 'storage_busy' : 'audit_persistence_failed')
+                : 'approval_revalidation_failed', reason
             };
           }
         } else {
@@ -939,7 +1120,7 @@ export class DraftRunStore {
       draftRun.finishedAt = draftRun.status === 'pending' ? undefined : new Date().toISOString();
       draftRun.updatedAt = new Date().toISOString();
       this.emitState(draftRun);
-      try { await this.persistNow(); }
+      try { await this.persistBarrier(); }
       catch (error) {
         // A write fault can also prevent saving the pause. Preserve the current
         // host's no-dispatch pause and let the caller surface the storage error.
@@ -964,7 +1145,7 @@ export class DraftRunStore {
     draftRun.finishedAt = new Date().toISOString();
     draftRun.updatedAt = draftRun.finishedAt;
     this.emitState(draftRun);
-    this.schedulePersist();
+    this.schedulePersist(draftRun.sessionId);
     return true;
   }
 
@@ -979,7 +1160,7 @@ export class DraftRunStore {
       confirmedAt: audit.confirmedAt };
     draftRun.updatedAt = new Date().toISOString();
     this.emitState(draftRun);
-    this.schedulePersist();
+    this.schedulePersist(draftRun.sessionId);
     return true;
   }
 
@@ -992,7 +1173,7 @@ export class DraftRunStore {
     draftRun.error = redactSensitiveReviewText(reason, 2_000);
     draftRun.updatedAt = new Date().toISOString();
     this.emitState(draftRun);
-    this.schedulePersist();
+    this.schedulePersist(draftRun.sessionId);
     return true;
   }
 
@@ -1023,7 +1204,7 @@ export class DraftRunStore {
     this.draftRuns.set(clone.id, clone);
     this.knownDraftRunIds.add(clone.id);
     this.emitState(clone);
-    this.schedulePersist();
+    this.schedulePersist(clone.sessionId);
     return cloneDraftRun(clone);
   }
 
@@ -1053,7 +1234,7 @@ export class DraftRunStore {
     for (const run of this.draftRuns.values()) {
       if (run.sessionId === sessionId) run.autoContinueRequested = undefined;
     }
-    this.schedulePersist();
+    this.schedulePersist(sessionId);
   }
 
   /**
@@ -1074,7 +1255,7 @@ export class DraftRunStore {
       this.emitState(run);
       changed = true;
     }
-    if (changed) this.schedulePersist();
+    if (changed) this.schedulePersist(sessionId);
   }
 
   public validateApprovalBoundary(id: string, authorizedUris: ReadonlySet<string>, expectedSpecHash: string): DraftRun {
@@ -1137,7 +1318,7 @@ export class DraftRunStore {
       sessionId,
       agentRunId: readyBatch[0]!.agentRunId,
       draftRunIds: readyBatch.map((draftRun) => draftRun.id),
-      persisted: this.persistNow()
+      persisted: this.persistBarrier()
     };
   }
 
@@ -1198,7 +1379,6 @@ export class DraftRunStore {
   }
 
   public bindResultsToMessage(ids: readonly string[], messageId: string): void {
-    let changed = false;
     for (const id of ids) {
       const draftRun = this.draftRuns.get(id);
       if (!draftRun || isHistoryInactive(draftRun) || draftRun.resultBoundMessageId || !TERMINAL_STATUSES.has(draftRun.status)) {
@@ -1206,10 +1386,8 @@ export class DraftRunStore {
       }
       draftRun.resultBoundMessageId = messageId;
       draftRun.updatedAt = new Date().toISOString();
-      changed = true;
-    }
-    if (changed) {
-      this.schedulePersist();
+      // Each run marks its own session: a bound result can belong to any of them.
+      this.schedulePersist(draftRun.sessionId);
     }
   }
 
@@ -1233,7 +1411,7 @@ export class DraftRunStore {
       changed = true;
     }
     if (changed) {
-      this.schedulePersist();
+      this.schedulePersist(sessionId);
     }
   }
 
@@ -1260,12 +1438,20 @@ export class DraftRunStore {
       }
     }
     if (changed) {
-      this.schedulePersist();
+      this.schedulePersist(sessionId);
     }
   }
 
   public async hasSessionHistory(sessionId: string): Promise<boolean> {
-    return hasAssociatedRecordOwner(this.storageUri, sessionId, ['draftRuns', 'batchDisplays'], [1]);
+    const parsed = await this.readShard(this.shardUri(sessionId));
+    // A blank-history proof must never come from an unreadable shard: the caller
+    // would delete the session's other stores on the strength of it.
+    if (!parsed) {
+      if (await this.shardExists(sessionId)) throw new Error('Command history ownership cannot be determined.');
+      return false;
+    }
+    return parsed.runs.some(run => (run as DraftRun | undefined)?.sessionId === sessionId)
+      || parsed.displays.some(display => (display as DraftRunBatchDisplay | undefined)?.sessionId === sessionId);
   }
 
   public async deleteSession(sessionId: string): Promise<void> {
@@ -1273,16 +1459,20 @@ export class DraftRunStore {
       throw new Error('Session command execution is still in use.');
     }
     this.clearSession(sessionId);
+    // Nothing of this session is left to write: its shard is the whole record.
+    this.dirtySessions.delete(sessionId);
+    this.writtenSignatures.delete(sessionId);
     await this.flush();
-    await withAssociatedStoreGate(this.globalStorageUri, 'draft-runs', async () => {
-      await assertManagedStoragePath(this.globalStorageUri, this.storageUri);
-      const stored = await readAssociatedJson(this.storageUri);
-      if (!stored) return;
-      if (stored.version !== 1 || !Array.isArray(stored.draftRuns)) throw new Error('Command history storage is damaged.');
-      await writeJsonAtomic(this.storageUri, { ...stored,
-        draftRuns: stored.draftRuns.filter(run => !run || typeof run !== 'object' || (run as DraftRun).sessionId !== sessionId),
-        batchDisplays: Array.isArray(stored.batchDisplays) ? stored.batchDisplays.filter(display => !display || typeof display !== 'object' || (display as DraftRunBatchDisplay).sessionId !== sessionId) : [] });
-    });
+    const uri = this.shardUri(sessionId);
+    await assertManagedStoragePath(this.globalStorageUri, uri);
+    await withAssociatedStoreGate(this.globalStorageUri, 'draft-runs', sessionShardName(sessionId), async () => {
+      await deleteAssociatedUri(uri);
+    }, { sessionId });
+  }
+
+  private async shardExists(sessionId: string): Promise<boolean> {
+    try { await vscode.workspace.fs.stat(this.shardUri(sessionId)); return true; }
+    catch (error) { if (isMissingAssociatedFile(error)) return false; throw error; }
   }
 
   public clearSession(sessionId: string): void {
@@ -1295,7 +1485,7 @@ export class DraftRunStore {
     for (const [id, display] of this.batchDisplays) {
       if (display.sessionId === sessionId) this.batchDisplays.delete(id);
     }
-    this.schedulePersist();
+    this.schedulePersist(sessionId);
   }
 
   private recordOutput(draftRun: DraftRun, chunk: DraftRunOutputChunk): void {
@@ -1314,7 +1504,7 @@ export class DraftRunStore {
       delta: text,
       stream: chunk.stream
     });
-    this.schedulePersist();
+    this.schedulePersist(draftRun.sessionId);
   }
 
   private emitState(draftRun: DraftRun): void {
@@ -1322,7 +1512,16 @@ export class DraftRunStore {
     this.onEvent?.({ type: 'state', draftRun: toWebviewDraftRun(draftRun) });
   }
 
-  private schedulePersist(): void {
+  /** Mark the shard this change belongs to. Without a session the conservative
+   * answer is "everything in memory", which is always correct and only costs
+   * locality. */
+  private schedulePersist(sessionId?: string): void {
+    if (sessionId === undefined) {
+      for (const run of this.draftRuns.values()) this.dirtySessions.add(run.sessionId);
+      for (const display of this.batchDisplays.values()) this.dirtySessions.add(display.sessionId);
+    } else {
+      this.dirtySessions.add(sessionId);
+    }
     if (this.persistenceTimer) {
       return;
     }
@@ -1338,54 +1537,151 @@ export class DraftRunStore {
       clearTimeout(this.persistenceTimer);
       this.persistenceTimer = undefined;
     }
-    const byRecency = Array.from(this.draftRuns.values()).sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
-    const retainedIds = new Set<string>();
-    const recovery = byRecency.filter(run => !isHistoryInactive(run) && run.status === 'pending' && (run.approvalHold || run.dependency));
-    // Keep parked commands and their explicit evidence before filling the
-    // bounded history with recent terminal results from independent tasks.
-    for (const run of [...recovery, ...byRecency]) {
-      if (retainedIds.size >= MAX_DRAFT_RUN_HISTORY) break;
-      retainDraftRun(run, this.draftRuns, retainedIds, run.status === 'pending');
+    const sessions = [...this.dirtySessions];
+    this.dirtySessions.clear();
+    if (!sessions.length) {
+      // Nothing changed since the last durable write: a barrier costs zero writes.
+      await this.persistenceQueue.catch(() => undefined);
+      return;
     }
-    // Preserve insertion order through persistence, including equal createdAt values.
-    const draftRuns = Array.from(this.draftRuns.values()).filter((run) => retainedIds.has(run.id)).map(cloneDraftRun);
+    const write = this.persistenceQueue.catch(() => undefined).then(async () => {
+      for (const sessionId of sessions) await this.persistSessionShard(sessionId);
+    });
+    this.persistenceQueue = write;
+    await write; // In particular, approval persistence failure must prevent spawn.
+  }
+
+  /** One session, one file: read-merge-write inside that session's own short gate. */
+  private async persistSessionShard(sessionId: string): Promise<void> {
+    const sessionRuns = Array.from(this.draftRuns.values()).filter(run => run.sessionId === sessionId);
+    const sessionDisplays = Array.from(this.batchDisplays.values()).filter(display => display.sessionId === sessionId);
+    const retainedRuns = this.retainSessionRuns(sessionRuns);
+    const retainedIds = new Set(retainedRuns.map(run => run.id));
+    const retainedDisplays = sessionDisplays
+      .filter(display => display.entries.some(entry => retainedIds.has(entry.draftRunId)))
+      .map(display => normalizeBatchDisplay(display, this.draftRuns, false))
+      .filter((display): display is DraftRunBatchDisplay => display !== undefined);
     for (const [id, display] of this.batchDisplays) {
-      if (!display.entries.some((entry) => retainedIds.has(entry.draftRunId))) this.batchDisplays.delete(id);
+      if (display.sessionId === sessionId && !display.entries.some(entry => retainedIds.has(entry.draftRunId))) {
+        this.batchDisplays.delete(id);
+      }
     }
-    const batchDisplays = Array.from(this.batchDisplays.values())
-      .map((record) => normalizeBatchDisplay(record, this.draftRuns, false))
-      .filter((record): record is DraftRunBatchDisplay => record !== undefined);
-    const knownRuns = new Set(this.knownDraftRunIds);
-    const knownDisplays = new Set(this.knownDisplayIds);
-    const retainedDisplayIds = new Set(batchDisplays.map(display => display.operationId));
-    const write = this.persistenceQueue.catch(() => undefined).then(() => withAssociatedStoreGate(this.globalStorageUri, 'draft-runs', async () => {
-      const stored = await readAssociatedJson(this.storageUri);
-      if (stored && (stored.version !== 1 || !Array.isArray(stored.draftRuns))) throw new Error('Command history storage is damaged.');
+    const signature = localShardSignature(sessionId, retainedRuns, retainedDisplays);
+    const knownRuns = this.knownDraftRunIds;
+    const knownDisplays = this.knownDisplayIds;
+    const retainedDisplayIds = new Set(retainedDisplays.map(display => display.operationId));
+    await withAssociatedStoreGate(this.globalStorageUri, 'draft-runs', sessionShardName(sessionId), async () => {
+      // A tombstone is the only deletion authority: a late writer must never
+      // recreate a deleted session's shard.
+      if (sessionId && await new SessionDeletionAuthority(this.globalStorageUri).isSessionIdDeleted(sessionId)) {
+        this.writtenSignatures.delete(sessionId);
+        await deleteAssociatedUri(this.shardUri(sessionId));
+        return;
+      }
+      const stored = await readAssociatedJson(this.shardUri(sessionId));
+      if (stored && (stored.version !== DRAFT_RUN_SHARD_VERSION || !Array.isArray(stored.draftRuns))) {
+        throw new Error('Command history storage is damaged.');
+      }
       const mergedRuns = new Map<string, DraftRun>();
       for (const value of stored?.draftRuns as unknown[] ?? []) {
         if (value && typeof value === 'object' && typeof (value as DraftRun).id === 'string') {
           const run = value as DraftRun;
+          // Records this process never saw survive; its own stale copies do not.
           if (!knownRuns.has(run.id) || retainedIds.has(run.id)) mergedRuns.set(run.id, run);
         }
       }
-      for (const run of draftRuns) mergedRuns.set(run.id, run);
-      const retainedRuns = await withoutDeletedSessions(this.globalStorageUri, [...mergedRuns.values()]);
+      for (const run of retainedRuns) mergedRuns.set(run.id, run);
       const mergedDisplays = new Map<string, DraftRunBatchDisplay>();
       for (const value of (Array.isArray(stored?.batchDisplays) ? stored.batchDisplays : []) as DraftRunBatchDisplay[]) {
-        if (value && typeof value.operationId === 'string' && (!knownDisplays.has(value.operationId) || retainedDisplayIds.has(value.operationId))) mergedDisplays.set(value.operationId, value);
+        if (value && typeof value.operationId === 'string'
+          && (!knownDisplays.has(value.operationId) || retainedDisplayIds.has(value.operationId))) mergedDisplays.set(value.operationId, value);
       }
-      for (const display of batchDisplays) mergedDisplays.set(display.operationId, display);
-      const retainedDisplays = await withoutDeletedSessions(this.globalStorageUri, [...mergedDisplays.values()]);
-      await writeJsonAtomic(this.storageUri, { version: 1, draftRuns: retainedRuns, batchDisplays: retainedDisplays });
-    }));
-    this.persistenceQueue = write;
-    await write; // In particular, approval persistence failure must prevent spawn.
+      for (const display of retainedDisplays) mergedDisplays.set(display.operationId, display);
+      await writeJsonAtomic(this.shardUri(sessionId), this.capShardPayload({
+        version: DRAFT_RUN_SHARD_VERSION, sessionId, draftRuns: [...mergedRuns.values()], batchDisplays: [...mergedDisplays.values()]
+      }));
+      this.writtenSignatures.set(sessionId, signature);
+    }, { sessionId });
+  }
 
+  /** Per-session retention. The rules are the old global ones, applied to one
+   * session: parked commands and their explicit evidence first, then the most
+   * recently updated records. */
+  private retainSessionRuns(runs: readonly DraftRun[]): DraftRun[] {
+    const all = new Map(runs.map(run => [run.id, run]));
+    const byRecency = [...runs].sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+    const retained = new Set<string>();
+    const recovery = byRecency.filter(run => !isHistoryInactive(run) && run.status === 'pending' && (run.approvalHold || run.dependency));
+    for (const run of [...recovery, ...byRecency]) {
+      if (retained.size >= MAX_DRAFT_RUN_HISTORY) break;
+      retainDraftRun(run, all, retained, run.status === 'pending');
+    }
+    // Preserve insertion order through persistence, including equal createdAt values.
+    return runs.filter(run => retained.has(run.id)).map(cloneDraftRun);
+  }
+
+  /** A shard over its byte cap drops its oldest terminal records first; pending,
+   * approval-held and dependent records are never trimmed. */
+  private capShardPayload(payload: { version: 2; sessionId: string; draftRuns: DraftRun[]; batchDisplays: DraftRunBatchDisplay[] }):
+    { version: 2; sessionId: string; draftRuns: DraftRun[]; batchDisplays: DraftRunBatchDisplay[] } {
+    if (Buffer.byteLength(JSON.stringify(payload), 'utf8') <= DRAFT_RUN_SHARD_MAX_BYTES) return payload;
+    const droppable = [...payload.draftRuns]
+      .filter(run => TERMINAL_STATUSES.has(run.status) && !run.approvalHold && !run.dependency)
+      .sort((left, right) => left.updatedAt.localeCompare(right.updatedAt));
+    let trimmed = payload;
+    for (const run of droppable) {
+      if (Buffer.byteLength(JSON.stringify(trimmed), 'utf8') <= DRAFT_RUN_SHARD_MAX_BYTES) break;
+      trimmed = { ...trimmed, draftRuns: trimmed.draftRuns.filter(candidate => candidate.id !== run.id) };
+    }
+    const keptIds = new Set(trimmed.draftRuns.map(run => run.id));
+    return { ...trimmed,
+      batchDisplays: trimmed.batchDisplays.filter(display => display.entries.some(entry => keptIds.has(entry.draftRunId))) };
+  }
+
+  /** Barrier safety net: compare what memory holds with what was last written. */
+  private markChangedSessions(): void {
+    const sessions = new Set<string>();
+    for (const run of this.draftRuns.values()) sessions.add(run.sessionId);
+    for (const display of this.batchDisplays.values()) sessions.add(display.sessionId);
+    for (const sessionId of sessions) {
+      const runs = this.retainSessionRuns(Array.from(this.draftRuns.values()).filter(run => run.sessionId === sessionId));
+      const retainedIds = new Set(runs.map(run => run.id));
+      const displays = Array.from(this.batchDisplays.values())
+        .filter(display => display.sessionId === sessionId && display.entries.some(entry => retainedIds.has(entry.draftRunId)))
+        .map(display => normalizeBatchDisplay(display, this.draftRuns, false))
+        .filter((display): display is DraftRunBatchDisplay => display !== undefined);
+      if (this.writtenSignatures.get(sessionId) !== localShardSignature(sessionId, runs, displays)) {
+        this.dirtySessions.add(sessionId);
+      }
+    }
+  }
+
+  /** Startup baseline: the loaded bytes are what is on disk. */
+  private seedWrittenSignatures(): void {
+    const sessions = new Set<string>();
+    for (const run of this.draftRuns.values()) sessions.add(run.sessionId);
+    for (const display of this.batchDisplays.values()) sessions.add(display.sessionId);
+    for (const sessionId of sessions) {
+      const runs = this.retainSessionRuns(Array.from(this.draftRuns.values()).filter(run => run.sessionId === sessionId));
+      const retainedIds = new Set(runs.map(run => run.id));
+      const displays = Array.from(this.batchDisplays.values())
+        .filter(display => display.sessionId === sessionId && display.entries.some(entry => retainedIds.has(entry.draftRunId)))
+        .map(display => normalizeBatchDisplay(display, this.draftRuns, false))
+        .filter((display): display is DraftRunBatchDisplay => display !== undefined);
+      this.writtenSignatures.set(sessionId, localShardSignature(sessionId, runs, displays));
+    }
   }
 
   private async persistDispatchState(): Promise<void> {
-    try { await this.persistNow(); }
-    catch (error) { throw new DraftRunPersistenceError(error); }
+    try { await this.persistBarrier(); }
+    catch (error) {
+      // A draft is never spawned before its record is durable. A busy gate is
+      // contention rather than a fault, so it gets exactly one more attempt.
+      if (!isTransientStorageError(error)) throw new DraftRunPersistenceError(error);
+      await new Promise<void>((resolve) => { const timer = setTimeout(resolve, 250); timer.unref?.(); });
+      try { await this.persistBarrier(); }
+      catch (retryError) { throw new DraftRunPersistenceError(retryError); }
+    }
   }
 }
 
@@ -1425,6 +1721,17 @@ function retainDraftRun(run: DraftRun, allRuns: ReadonlyMap<string, DraftRun>, r
       if (prior && prior.sessionId === current.sessionId && prior.specHash === prerequisite.specHash) pending.push(prior);
     }
   }
+}
+
+/** Shard file name for a session. Hashed so an id can never shape a path. */
+function sessionShardName(sessionId: string): string {
+  return createHash('sha256').update(sessionId).digest('hex');
+}
+
+/** What this process believes is stored for one session, without foreign records
+ * another window may have written: a stable comparison basis for barriers. */
+function localShardSignature(sessionId: string, runs: readonly DraftRun[], displays: readonly DraftRunBatchDisplay[]): string {
+  return createHash('sha256').update(JSON.stringify([sessionId, runs, displays])).digest('hex');
 }
 
 function takeUtf8Head(value: string, maxBytes: number): string {

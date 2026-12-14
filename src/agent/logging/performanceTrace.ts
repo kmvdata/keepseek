@@ -7,6 +7,11 @@ import { assertManagedStoragePath, readAssociatedJson } from '../../sessions/ses
 import type { AgentInteractionTrace, InteractionTraceEvent } from './interactionTrace';
 
 export interface TraceOwnership { root: vscode.Uri; sessionId: string; }
+/** Identity of a run whose ownership records this process already committed.
+ * The template literal is load-bearing: a double-quoted string would collapse
+ * every run onto one key, so only the first trace of a process ever wrote its
+ * `.owner.json` and later runs became unverified recycling sources. */
+const ownershipKey = (owner: TraceOwnership, runId: string) => `${owner.root.toString()}:${owner.sessionId}:${runId}`;
 export function traceOwnerIndexUri(root: vscode.Uri, sessionId: string): vscode.Uri {
   return vscode.Uri.joinPath(root, 'interaction-logs', 'owners', `${createHash('sha256').update(sessionId).digest('hex')}.json`);
 }
@@ -42,11 +47,12 @@ export async function withOwnedTraceWrite<T>(base: vscode.Uri, runId: string, ow
   };
   // Deletion is checked without the gate; only first-time ownership is gated.
   await authority.assertSessionIdWritable(owner.sessionId);
-  const gateCommit = owner.root.scheme === 'file' && !ownedRuns.has("${owner.sessionId}:${runId}");
+  const key = ownershipKey(owner, runId);
+  const gateCommit = owner.root.scheme === 'file' && !ownedRuns.has(key);
   if (gateCommit) {
     await authority.withSessionIdGate(owner.sessionId, async () => {
       await commitOwnership();
-      ownedRuns.add("${owner.sessionId}:${runId}");
+      ownedRuns.add(key);
     });
   }
   await authority.assertSessionIdWritable(owner.sessionId);
@@ -70,7 +76,8 @@ const KEYS = new Set(['activationId', 'runtimeMarker', 'packageVersion', 'reques
   'loadMs', 'queueMs', 'processingMs', 'queueDepth', 'childId', 'nodesVisited', 'hashMs', 'objectIoMs', 'eventLoopMaxMs', 'eventLoopP95Ms', 'droppedEvents', 'bodyDelivered', 'envelopeBytes', 'modelMaxOutputTokens', 'costKnown',
   'actualMaxOutputTokens', 'estimatedInputTokens', 'inputBudgetTokens', 'safetyTokens', 'effectiveWindowTokens', 'limitSource', 'eventScope',
   'runCloseMs', 'statusLagMs', 'flushStateMs', 'releaseMs', 'persistMs', 'gateWaitMs', 'writerWaitMs', 'queueWaitMs',
-  'continuationRounds', 'phase']);
+  'continuationRounds', 'phase', 'gateKind', 'gateName', 'gateOutcome', 'participants', 'ownProcessCompetitors',
+  'holdMs', 'store', 'attempt']);
 
 /** Independent bounded tail: four 256 KiB segments, at most 256 KiB queued.
  * Only whitelisted scalars enter this log, never history, arguments or output. */

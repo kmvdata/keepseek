@@ -137,7 +137,9 @@ export class ProjectWriteLeaseStore {
   }
 
   private withGate<T>(work: () => Promise<T>): Promise<T> {
-    return withAssociatedStoreGate(vscode.Uri.joinPath(this.leaseUri, '..'), 'write-lease', work);
+    // One lease document per workspace, so the workspace is the whole scope.
+    const parent = vscode.Uri.joinPath(this.leaseUri, '..');
+    return withAssociatedStoreGate(parent, 'write-lease', `workspace:${parent.path.split('/').filter(Boolean).pop() ?? 'root'}`, work);
   }
 
   private async readRaw(): Promise<unknown | undefined> {

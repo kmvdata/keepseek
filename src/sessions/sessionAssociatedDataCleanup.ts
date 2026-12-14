@@ -55,7 +55,9 @@ export class SessionAssociatedDataCleanup {
       ['usage-ledger', ['usage-ledger'], () => ledger.deleteSession(sessionId)],
       ['change-sets', ['change-sets', 'change-sets.json'], () => this.live.changeSets
         ? this.live.changeSets.deleteSession(sessionId) : deleteStoredChangeSetsForSession(this.root, sessionId)],
-      ['draft-runs', ['draft-runs.json'], () => runs.deleteSession(sessionId)],
+      // Per-session shards live under the store directory; the deleted session's
+      // shard is the whole record.
+      ['draft-runs', ['draft-runs'], () => runs.deleteSession(sessionId)],
       ['attachments', [...PREVIEW_ROOT_SEGMENTS], () => previews.deleteSession(sessionId)],
       ['interaction-traces', ['interaction-logs'], async () => {
         const traces = await this.traces.cleanup(sessionId);

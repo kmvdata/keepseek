@@ -29,7 +29,7 @@ bun run reset:data
 
 开发调试按 F5。市场包只用 `bun run package:market`，禁止 `vsce package --no-dependencies`。
 
-`package.json` 的 scripts 是命令的唯一权威（当前 12 项）。除上面的常用项外还有 `watch`（tsc -watch）、`eval:agent:live` / `eval:agent:score`、`package`（等价 `package:market`）、`reinstall:vsix`、`reset:data`、`vscode:prepublish`。`scripts/` 下另有 26 个未挂 npm script 的脚本，按前缀分四类，运行前先读脚本头部确认副作用与凭据需求：`benchmark-*`（性能基准：p0 持久化、p1 委派、p1 result reader、session-open/select、history-cleanup、long-task、field-result-acceptance）、`verify-*` 与 `check-*`（宿主侧静态核查：configuration、vsix、approval-card-layout、webview-layout、ui-layer、codex-shared-config）、`field-acceptance-*` 与 `accept-long-task-live.js`（现场验收）、其余打包/回放/重置与夹具（`pack-vsix.cjs`、`clean.js`、`replay-output-truncation.cjs`、`compare-p1-persistence.cjs`、`child-runner*`）。行为评估的用例与说明在 `eval/agent-behavior/`（`cases.json`、`README.md`），实现侧是 `src/agent/behaviorEvaluation.ts`。这些脚本都不在 `bun run test` 内，也不属于固定验证。
+`package.json` 的 scripts 是命令的唯一权威（当前 12 项）。除上面的常用项外还有 `watch`（tsc -watch）、`eval:agent:live` / `eval:agent:score`、`package`（等价 `package:market`）、`reinstall:vsix`、`reset:data`、`vscode:prepublish`。`scripts/` 下另有 26 个未挂 npm script 的脚本，按 `benchmark-*`（性能基准）、`verify-*`/`check-*`（宿主侧静态核查）、`field-acceptance-*`/`accept-long-task-live.js`（现场验收）、其余打包/回放/重置与夹具分四类，运行前先读脚本头部确认副作用与凭据需求；这些脚本都不在 `bun run test` 内，也不属于固定验证。行为评估的用例与说明在 `eval/agent-behavior/`，实现侧是 `src/agent/behaviorEvaluation.ts`。
 
 调试脚本、探针、一次性测试输出和备份一律写到系统临时目录或已忽略的 `out-test/`，不得在仓库内创建 `.tmp-*` 文件；`.gitignore` 与 `.vscodeignore` 里的 `.tmp-*` 只是兜底，不是存放位置。
 
@@ -104,6 +104,7 @@ eval/                  行为评估用例与说明（agent-behavior/）
 - 命令执行走「完全权限」：模型提交的命令字符串按原样交给平台 shell 执行，静态效果未知（卡片如实标注），静态语法覆盖、启动证据、Git 过滤器/子模块/includes、执行环境隔离、外部范围与依赖顺序只写入审计，不再阻止派发。仍会拒绝的只有三条——工作区未受信任、`specHash` 已变化（点到的已不是那条命令）、取消信号。DraftEdit 的 L2 硬边界与写入复核不受此影响。
 - 外部读取授权（R1–R3）：只有用户把路径放进 input 才产生授权——拖入、选择菜单、`@` 引用、在 composer 里手打或粘贴路径，四者等价；模型、配置项与审批模式都不得扩权。目录授权等于其子树，文件授权只等于该文件，不向上、不横向、不跨符号链接，判定必须在 canonical 路径上完成，字面前缀不算授权。扩展 `globalStorage` 下的 `dropped-file-references` 与图片暂存**永远不能成为授权根**，必须有代码级断言。授权只读：外部条目在任何审批模式下都不可写、不可作 DraftEdit 目标；读取授权集合永不授权 DraftRun 执行，执行只认真实用户操作（`ask` 点击一次性绑定该草稿与 `specHash`，`approve-all` 依所选模式），`executionBoundary` 对外部 cwd 仍按精确 URI 匹配。
 - 内联阈值（T1–T4）：阈值只从模型声明窗口（`contextWindowTokens` + `contextWindowSource`）派生，禁止读取 `learnedEffectiveWindowTokens`、校准值、历史 context-too-long 观测或任务 token 预算配置；来源为 `guessed`/`fallback` 时取各阈值下限，但不得完全禁用内联；决策单位统一为字符（字节只用于廉价预筛与 IPC 体积上限）；每条引用的决策在提交时一次完成并随 `expandedContent` 落盘，不做跨轮重算。指针可执行必须先于默认指针策略：`ext-` 别名的工具侧解析、Provider 侧 roots 传递与持久化先落地并验证，之后才切换默认指针。
+- **存储门锁**（`sessions/sessionDeletionAuthority.ts` 的 `withGate` 是唯一跨进程原语）：锁粒度 = 数据归属，`session:<id>` 与 `associated-store:<store>:<scope>`（scope 是会话/工程哈希，`draft-runs`、`change-sets` 一律分片，禁止整店一把锁），index/manifest 门不得与 session 门同时持有。门内禁止 sleep、轮询、扫目录、删目录树、等别的写者：单次持锁 > 1 s 即缺陷（`storage_gate_hold`），> 2 s 判定失败。门锁繁忙是可重试的瞬时状态（`StorageGateBusyError` + `isTransientStorageError`），不是存储故障——`change-sets`/`draft-runs`/`queue`/`manifest`/trace 等次要持久化繁忙**永不中止模型轮次**（`persistSecondary` + 退避台账），只有主状态会话分片 fail-closed 且有界重试（250/750/2000 ms）。同 key 重入立即抛 `StorageGateReentrancyError`。删除仍只认墓碑；墓碑提交后回收字节一律在门外做（settle 在门外、`reclaim/<hash>.json` 分段），孤儿由启动 sweep 收敛。
 
 ### 3.4 审批与子代理
 
@@ -131,7 +132,7 @@ eval/                  行为评估用例与说明（agent-behavior/）
 - `webview/input/composition.ts` 的 fragment 顺序是运行时契约；样式、模板、行为放各自 fragment。共享编辑器快捷键只放 `richTextShortcuts.ts`。
 - 共享文件只读：`.agents/skills`、`~/.agents/skills`、`CODEX_HOME` 配置/指令；任务作用域冻结，变更仅在受控刷新边界生效，标准策略不扩大权限。`.agents/` 未入 `.gitignore`（项目 Skill 随仓库共享），`.workbuddy-ai/` 已忽略（本地记忆不共享），稳定知识须上移为项目 Skill 或本文件条款。
 - 写入分级：受信任工作区内默认允许 DraftEdit 目标（含 `.agents/**`、`AGENTS.md`、`.env*`），`approve-all` 下与其他文件同权；L2 硬边界为 `.git` 全段、`.npmrc`/`.netrc`/`.pypirc`/`.git-credentials`/`id_rsa*`/`credentials`/`cookies` 与 OS 核心路径，任何模式与来源都不得写入且无人工回退；工作区外仍逐 URI 精确授权。
-- 引用与上下文文件共用一条字符预算链：引用展开的 `smallFileChars`/`perReferenceChars`/`perMessageChars` 与上下文文件的单文件/合计闸都由 `context/references/referenceInlineBudget.ts` 从模型声明窗口派生，只存在一套公式；上下文文件闸判定对象是解码后的字符数，依次短路单文件闸 → 合计闸 → 文件数闸，超限必须拒绝并给出可读提示，不得静默丢弃。`kmvdata.keepseek.maxFileBytes` 只保留 IPC 体积语义（webview 拖入副本与图片），不再作为引用展开或上下文文件的阈值。
+- 上下文文件闸的判定对象是解码后的字符数，依次短路单文件闸 → 合计闸 → 文件数闸，超限必须拒绝并给出可读提示，不得静默丢弃；`kmvdata.keepseek.maxFileBytes` 只保留 IPC 体积语义（webview 拖入副本与图片），不再作为引用展开或上下文文件的阈值。
 - 新持久化字段必须有当前协议校验与恢复；优先 `writeJsonAtomic()`，业务层不拼 globalStorage 版本路径。
 
 ## 4. 改动路由
@@ -167,6 +168,7 @@ eval/                  行为评估用例与说明（agent-behavior/）
 - 改 edits/runs/approvals：验证两模式与非法审计拒绝、人工请求生命周期、hash 冲突、恢复、取消/超时/重复点击、删除/外部路径、依赖与跨平台 shell 派发（含 shell 身份变化）。
 - 改 approve-all 调度/边界：验证 pass 期间触发排队不丢、每个边界只尝试一次、槽位释放后同一草稿被应用、失败原因在 ledger 与视图模型中精确可读、blocked 草稿跨重启可见且人工入口可用、未信任/待截断仍是硬阻断。
 - 改写租约/串行化：验证两窗口同工程只出一个写者、TTL 过期但 pid 存活不被抢占、pid 死亡后可回收、epoch 过期操作失效、嵌套批次释放不提前放锁、空闲租约不被闸门拒绝、冲突只重生一次后转 blocked，且草稿生成全程不持锁。
+- 改存储门锁/分片：验证同 key 重入 < 50 ms 失败、门等待（含超时）都有 `storage_gate_wait`、持锁 < 1 s、次要持久化繁忙不中止轮次、`draft-runs` 单次变更只写 1 个分片且跨会话零干扰。
 - 改 Webview fragment：验证首次 ready、输入/拖拽/@、会话、设置、Apply/Discard 和键盘/焦点。
 - 改 Webview fragment/样式：验证 fragment 顺序、顶层标识符唯一、根级 DOM id 唯一、getStyles() 选择器相对顺序，且 new Function(getScript()) 可编译。
 - `test/runTests.ts` 自动发现 `test/*.test.ts`，没有用例时 `bun run test` 直接退出；删除文件即完成清理，不需要改登记表。
@@ -179,11 +181,3 @@ eval/                  行为评估用例与说明（agent-behavior/）
 
 - `SUBAGENTS.md`：子代理架构、安全、恢复与用量
 - `eval/agent-behavior/README.md`：行为评估用例格式、评分方式与运行前提
-
-## 附录 A. 按需测试约定
-
-`test/` 只保存当下正在使用的一次性用例，不保存历史回归套件；旧版本用例已按用户要求删除。
-
-- `test/runTests.ts`：唯一入口。自动加载 `test/*.test.ts`（由 `tsconfig.test.json` 编译到 `out-test/`）后运行；没有用例时直接退出，`bun run build:test && bun run test` 仍可用。
-- `test/registerVscodeStub.ts` 与 `test/stubs/vscode.ts`：`scripts/` 下基准、核查与现场验收脚本共用的 VS Code API stub，必须保留。
-- 用例只守当前版本的行为契约；删除用例文件不需要改任何清单，也不要为“长期回归”新增套件。

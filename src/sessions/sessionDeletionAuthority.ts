@@ -1,8 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { mkdir, readdir, readFile, lstat, unlink } from 'node:fs/promises';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { withStorageCoordinator, writeJsonAtomic } from '../shared/atomicStorage';
+import { GateKey, gateKeyId, StorageGateBusyError, StorageGateReentrancyError, StorageGateUnverifiableError } from '../shared/storageErrors';
+export type { GateKey, GateKeyKind, GateParticipant } from '../shared/storageErrors';
+export { StorageGateBusyError, StorageGateReentrancyError, StorageGateUnverifiableError } from '../shared/storageErrors';
 
 export interface SessionDeletionRecord {
   version: 1; workspaceKey: string; sessionId: string; operationId: string; confirmedAt: string;
@@ -55,12 +59,36 @@ const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, m
 class GateObservationRace extends Error {}
 const GATE_OBSERVE_ATTEMPTS = 20;
 const GATE_OBSERVE_BACKOFF_MS = 5;
+/** Hard ceiling for one acquisition. Never raise it to hide a slow critical
+ * section: move the work out of the gate instead. */
+export const GATE_DEADLINE_MS = 30_000;
+/** A single hold above this is a defect worth reporting, never a normal cost. */
+export const GATE_HOLD_WARN_MS = 1_000;
 
-/** Lock-wait observation. An injected hook keeps this storage module free of
- * the agent logging layer, which imports it back. */
-type GateWaitObserver = (sessionId: string, gateWaitMs: number) => void;
+export type GateWaitOutcome = 'acquired' | 'timeout' | 'unverifiable';
+/** Structured lock-wait observation. An injected hook keeps this storage module
+ * free of the agent logging layer, which imports it back. */
+export interface GateWaitObservation {
+  readonly key: GateKey; readonly waitedMs: number; readonly outcome: GateWaitOutcome;
+  readonly participants: number; readonly ownProcessCompetitors: number; readonly sessionId?: string;
+}
+/** Structured hold observation for a critical section that ran too long. */
+export interface GateHoldObservation {
+  readonly key: GateKey; readonly holdMs: number; readonly failed: boolean; readonly sessionId?: string;
+}
+type GateWaitObserver = (observation: GateWaitObservation) => void;
+type GateHoldObserver = (observation: GateHoldObservation) => void;
 let gateWaitObserver: GateWaitObserver | undefined;
+let gateHoldObserver: GateHoldObserver | undefined;
 export function setGateWaitObserver(observer: GateWaitObserver | undefined): void { gateWaitObserver = observer; }
+export function setGateHoldObserver(observer: GateHoldObserver | undefined): void { gateHoldObserver = observer; }
+
+export interface GateAcquireOptions { readonly deadlineMs?: number; readonly sessionId?: string }
+
+/** Gates the current call chain already holds. The bakery is not reentrant and
+ * the process coordinator queues same-key work behind itself, so a nested
+ * acquisition would otherwise stall until the deadline. */
+const heldGates = new AsyncLocalStorage<ReadonlySet<string>>();
 
 
 /** Shared deletion authority. Lock order: session gate -> object writer lock;
@@ -76,18 +104,26 @@ export class SessionDeletionAuthority {
     this.validate(workspaceKey, sessionId);
     return this.withSessionIdGate(sessionId, work);
   }
-  public async withSessionIdGate<T>(sessionId: string, work: () => Promise<T>): Promise<T> {
+  public async withSessionIdGate<T>(sessionId: string, work: () => Promise<T>, options?: GateAcquireOptions): Promise<T> {
     if (!sessionId || sessionId.length > 4096) throw new Error('Invalid session identity');
     // Gate wait is the user-visible 'cannot send' window on slow shares.
-    const started = performance.now();
-    const result = await this.withGate(`session:${sessionId}`, work);
-    gateWaitObserver?.(sessionId, performance.now() - started);
-    return result;
+    return this.withGate({ kind: 'session', name: sessionId }, work, { ...options, sessionId });
   }
   public async withIndexGate<T>(workspaceKey: string, work: () => Promise<T>): Promise<T> {
-    return this.withGate(`index:${workspaceKey}`, work);
+    return this.withGate({ kind: 'index', name: workspaceKey }, work);
   }
-  public async withManifestGate<T>(work: () => Promise<T>): Promise<T> { return this.withGate('manifest', work); }
+  public async withManifestGate<T>(work: () => Promise<T>): Promise<T> {
+    return this.withGate({ kind: 'manifest', name: 'global' }, work);
+  }
+  /** `scope` names the one shared document this gate protects: a session hash, a
+   * workspace hash or an operation id. Stores that hold unrelated records must
+   * not share a scope, because that recreates a cross-session lock. */
+  public async withAssociatedStoreGate<T>(store: string, scope: string, work: () => Promise<T>, options?: GateAcquireOptions): Promise<T> {
+    return this.withGate({ kind: 'associated-store', name: `${store}:${scope}` }, work, options);
+  }
+  public async withPlanHandoffGate<T>(workspaceHash: string, work: () => Promise<T>): Promise<T> {
+    return this.withGate({ kind: 'plan-handoff', name: workspaceHash }, work);
+  }
   private recordUri(sessionId: string): vscode.Uri { return vscode.Uri.joinPath(this.root, 'deleted', `${hash(sessionId)}.json`); }
   private useDirectory(sessionId: string): vscode.Uri { return vscode.Uri.joinPath(this.root, 'uses', hash(sessionId)); }
   private validate(workspaceKey: string, sessionId: string): void {
@@ -140,16 +176,24 @@ export class SessionDeletionAuthority {
     await writeJsonAtomic(this.recordUri(record.sessionId), old ?? record, { durable: true });
   }
   public async updateDeletion(sessionId: string, phase: SessionDeletionRecord['phase'], pendingReasons?: string[]): Promise<void> {
+    let workspaceKey: string | undefined;
     await this.withSessionIdGate(sessionId, async () => {
       const record = await this.readRecord(sessionId);
       if (!record) throw new Error('Deletion intent missing');
       if (phase === 'reclaimed' && this.storageUri.scheme === 'file') {
         if (await this.inspectUse(record.workspaceKey, sessionId)) throw new Error('Session use ownership prevents final reclamation');
         await this.verifyLocalPath(this.useDirectory(sessionId));
-        await Promise.resolve(vscode.workspace.fs.delete(this.useDirectory(sessionId), { recursive: true, useTrash: false })).catch(error => { if (!missing(error)) throw error; });
+        workspaceKey = record.workspaceKey;
       }
       await writeJsonAtomic(this.recordUri(sessionId), { ...record, phase, pendingReasons }, { durable: true });
     });
+    // The use directory is a small journal, but removing a tree inside the gate
+    // is exactly the work this lock cannot afford. It is deleted after the phase
+    // is durable; the tombstone already makes the session unreachable and
+    // `inspectUse` re-checks the same directory on the next reclamation.
+    if (workspaceKey === undefined) return;
+    await Promise.resolve(vscode.workspace.fs.delete(this.useDirectory(sessionId), { recursive: true, useTrash: false }))
+      .catch(error => { if (!missing(error)) throw error; });
   }
   /** A read reports what is there: the absence of the journal directory means
    * no deletion was ever recorded, never a damaged journal. */
@@ -253,9 +297,35 @@ export class SessionDeletionAuthority {
       if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('Unsafe storage directory');
     }
   }
-  private async withGate<T>(key: string, work: () => Promise<T>): Promise<T> {
-    if (this.storageUri.scheme !== 'file') return withStorageCoordinator(`${this.root.toString()}:${key}`, work);
-    const directory = vscode.Uri.joinPath(this.root, 'gates', hash(key));
+  private async withGate<T>(key: GateKey, work: () => Promise<T>, options?: GateAcquireOptions): Promise<T> {
+    const id = gateKeyId(key);
+    const held = heldGates.getStore();
+    // Fail in milliseconds instead of waiting out the deadline: the bakery has
+    // no way to unblock a call chain that is competing with itself.
+    if (held?.has(id)) throw new StorageGateReentrancyError(key);
+    const next = new Set(held ?? []);
+    next.add(id);
+    // One in-process participant per key. Sibling calls in this process cannot
+    // make progress against each other through the cross-process bakery, and
+    // serializing them here avoids a readdir/lstat storm per sibling. The key
+    // sits outside every URI key `writeJsonAtomic` uses.
+    const queueKey = this.storageUri.scheme === 'file'
+      ? `storage-gate\u0000${id}`
+      : `${this.root.toString()}\u0000${id}`;
+    return withStorageCoordinator(queueKey, () => heldGates.run(next, () => this.withExclusiveGate(key, work, options)));
+  }
+  private async withExclusiveGate<T>(key: GateKey, work: () => Promise<T>, options?: GateAcquireOptions): Promise<T> {
+    const started = performance.now();
+    const deadlineMs = options?.deadlineMs ?? GATE_DEADLINE_MS;
+    // A workspace-file-system root has no cross-process participants; the
+    // coordinator above is the whole lock.
+    if (this.storageUri.scheme !== 'file') {
+      const observation = { key, waitedMs: 0, outcome: 'acquired' as const,
+        participants: 0, ownProcessCompetitors: 0, sessionId: options?.sessionId };
+      try { return await work(); }
+      finally { gateWaitObserver?.({ ...observation, waitedMs: performance.now() - started }); }
+    }
+    const directory = vscode.Uri.joinPath(this.root, 'gates', hash(gateKeyId(key)));
     await this.ensureLocalDirectory(directory);
     const token = randomUUID(), uri = vscode.Uri.joinPath(directory, `${token}.json`);
     const own: Participant = { version: 1, pid: process.pid, token, choosing: true, ticket: 0 };
@@ -297,25 +367,52 @@ export class SessionDeletionAuthority {
           if (attempt + 1 < GATE_OBSERVE_ATTEMPTS) await pause(GATE_OBSERVE_BACKOFF_MS * (attempt + 1));
         }
       }
-      throw new Error('Storage gate ownership cannot be verified: '
-        + String((lastError as { message?: unknown })?.message ?? lastError));
+      throw new StorageGateUnverifiableError(key, String((lastError as { message?: unknown })?.message ?? lastError));
     };
     await writeJsonAtomic(uri, own);
+    let outcome: GateWaitOutcome = 'acquired';
+    let contenders: Participant[] = [];
+    // Wait time excludes the hold: the acquisition is what a caller is stuck on.
+    let acquiredWaitMs: number | undefined;
     try {
       own.ticket = Math.max(0, ...(await observe()).map(item => item.ticket)) + 1;
       own.choosing = false;
       await writeJsonAtomic(uri, own);
-      const deadline = Date.now() + 30_000;
+      const deadline = Date.now() + deadlineMs;
       // Back off instead of polling every 10 ms: each attempt costs a readdir
       // plus one lstat/readFile per participant, which is expensive on shares.
       let backoffMs = 10;
-      while ((await observe()).some(other => other.token !== token && (other.choosing
-        || other.ticket < own.ticket || (other.ticket === own.ticket && other.token < token)))) {
-        if (Date.now() > deadline) throw new Error('Storage gate is busy; retry cleanup later');
+      for (;;) {
+        contenders = (await observe()).filter(other => other.token !== token);
+        const blocked = contenders.some(other => other.choosing
+          || other.ticket < own.ticket || (other.ticket === own.ticket && other.token < token));
+        if (!blocked) break;
+        if (Date.now() > deadline) {
+          outcome = 'timeout';
+          throw new StorageGateBusyError(key, performance.now() - started, contenders.map(other => ({
+            pid: other.pid, ticket: other.ticket, ownProcess: other.pid === process.pid })));
+        }
         await pause(backoffMs);
         backoffMs = Math.min(backoffMs * 2, 200);
       }
-      return await work();
-    } finally { await unlink(uri.fsPath).catch(error => { if (!missing(error)) throw error; }); }
+      acquiredWaitMs = performance.now() - started;
+      const holdStarted = performance.now();
+      let holdFailed = false;
+      try { return await work(); }
+      catch (error) { holdFailed = true; throw error; }
+      finally {
+        const holdMs = performance.now() - holdStarted;
+        if (holdMs >= GATE_HOLD_WARN_MS) gateHoldObserver?.({ key, holdMs, failed: holdFailed, sessionId: options?.sessionId });
+      }
+    } catch (error) {
+      if (error instanceof StorageGateUnverifiableError) outcome = 'unverifiable';
+      throw error;
+    } finally {
+      await unlink(uri.fsPath).catch(error => { if (!missing(error)) throw error; });
+      gateWaitObserver?.({ key, waitedMs: acquiredWaitMs ?? performance.now() - started, outcome,
+        participants: contenders.length,
+        ownProcessCompetitors: contenders.filter(other => other.pid === process.pid).length,
+        sessionId: options?.sessionId });
+    }
   }
 }

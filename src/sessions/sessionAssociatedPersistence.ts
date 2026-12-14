@@ -1,13 +1,14 @@
 import * as vscode from 'vscode';
-import { describeErrorChain, SessionDeletionAuthority } from './sessionDeletionAuthority';
-import { withStorageCoordinator } from '../shared/atomicStorage';
+import { describeErrorChain, GateAcquireOptions, SessionDeletionAuthority } from './sessionDeletionAuthority';
 
 /** Shared file writers and targeted recyclers take the same short cross-process
  * gate. After logical deletion every writer filters the durable authority while
- * holding this gate, so a stale process cannot recreate physically reclaimed data. */
-export async function withAssociatedStoreGate<T>(root: vscode.Uri, store: string, work: () => Promise<T>): Promise<T> {
-  if (root.scheme !== 'file') return withStorageCoordinator(`${root.toString()}:associated-store:${store}`, work);
-  return new SessionDeletionAuthority(root).withSessionIdGate(`associated-store:${store}`, work);
+ * holding this gate, so a stale process cannot recreate physically reclaimed data.
+ * `scope` is the one shared document being protected; stores that hold unrelated
+ * records must pass a per-record scope instead of a single store-wide one. */
+export async function withAssociatedStoreGate<T>(root: vscode.Uri, store: string, scope: string,
+  work: () => Promise<T>, options?: GateAcquireOptions): Promise<T> {
+  return new SessionDeletionAuthority(root).withAssociatedStoreGate(store, scope, work, options);
 }
 
 export async function readAssociatedJson(uri: vscode.Uri): Promise<Record<string, unknown> | undefined> {

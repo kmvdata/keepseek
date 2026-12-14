@@ -109,7 +109,10 @@ export class ProjectQueueStore {
   }
 
   public withOrderLock<T>(work: () => Promise<T>): Promise<T> {
-    return withAssociatedStoreGate(vscode.Uri.joinPath(this.queueUri, '..'), 'queue', work);
+    // One document per workspace, so the workspace is the whole scope: two
+    // projects must never queue behind each other's queue writes.
+    const parent = vscode.Uri.joinPath(this.queueUri, '..');
+    return withAssociatedStoreGate(parent, 'queue', `workspace:${parent.path.split('/').filter(Boolean).pop() ?? 'root'}`, work);
   }
 
   public async withVerifiedHead<T>(workspaceKey: string, sessionId: string, work: (queue: ProjectSessionQueue) => Promise<T>): Promise<T> {

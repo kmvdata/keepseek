@@ -188,7 +188,7 @@ export class FileHistoryCleanupJournal implements HistoryCleanupJournal {
   }
   public async save(record: HistoryCleanupJournalRecord, changedIndex?: number): Promise<void> {
     const operationId = record.state.operationId;
-    await withAssociatedStoreGate(this.globalStorageUri, `history-cleanup:${operationId}`, async () => {
+    await withAssociatedStoreGate(this.globalStorageUri, 'history-cleanup', operationId, async () => {
       const previous = await this.readJson(this.file(operationId, '.state.json'));
       if (isRecord(previous) && isRecord(previous.state) && previous.state.status === 'running'
         && typeof previous.ownerPid === 'number' && previous.ownerPid !== record.ownerPid && processMayBeAlive(previous.ownerPid)) throw new HistoryCleanupError('cleanup_busy');

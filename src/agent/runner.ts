@@ -71,6 +71,7 @@ import {
   requiresModelSourceApiKey
 } from '../accounts/sourceCapabilities';
 import { formatBytes } from '../shared/format';
+import { describeStorageError } from '../shared/storageErrors';
 import { decodeRollbackSafeUtf8Text } from '../shared/safeTextSnapshot';
 import {
   getAgentRuntimeProfile,
@@ -500,7 +501,17 @@ export class AgentLoop {
         recordLocalPerformance({ type: 'checkpoint_save', sessionId: request.sessionId, taskId: cp.taskId,
           snapshotMs: copied - start, durationMs: performance.now() - start });
       }
-      catch (error) { cp.status = 'blocked'; cp.stopReason = String(error).includes('resource limit') ? 'resource_limit' : 'storage_failure'; cp.error = String(error); controller.abort(error); throw error; }
+      // Main state is fail-closed: a stale checkpoint would let an already
+      // finished tool run again, so a checkpoint that cannot be saved blocks the
+      // task. Transient "gate busy" contention is retried inside the checkpoint
+      // callback (bounded) and for secondary stores never surfaces at all.
+      catch (error) {
+        cp.status = 'blocked';
+        cp.stopReason = String(error).includes('resource limit') ? 'resource_limit' : 'storage_failure';
+        cp.error = describeStorageError(error);
+        controller.abort(error);
+        throw error;
+      }
     };
     const snapshotBudget = (): import('../sessions/userTaskBudget').UserTaskBudget => {
       const usedMs = ownClock.usedMs;

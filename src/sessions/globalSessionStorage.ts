@@ -39,6 +39,9 @@ const manifestRefreshes = new Map<string, {
   timer?: ReturnType<typeof setTimeout>;
 }>();
 const MANIFEST_REFRESH_DEBOUNCE_MS = 100;
+/** A reclaim marker only matters while its reclamation runs; anything older was
+ * left by a crash and is worthless to keep. */
+const RECLAIM_MARKER_STALE_MS = 60 * 60 * 1000;
 
 export interface GlobalSessionManifest {
   version: 2;
@@ -706,7 +709,7 @@ export class GlobalSessionStorage implements ChatSessionStorageAdapter {
   }
 
   public withPlanHandoffGate<T>(workspaceKey: string, work: () => Promise<T>): Promise<T> {
-    return this.deletionAuthority.withSessionIdGate('plan-handoff:' + getWorkspaceHash(workspaceKey), work);
+    return this.deletionAuthority.withPlanHandoffGate(getWorkspaceHash(workspaceKey), work);
   }
   public isSessionInUse(workspaceKey: string, sessionId: string, onlyExclusive = false): Promise<boolean> {
     return this.deletionAuthority.inspectUse(workspaceKey, sessionId, onlyExclusive);
@@ -850,6 +853,7 @@ export class GlobalSessionStorage implements ChatSessionStorageAdapter {
   public async deleteHistoryCleanupTarget(target: HistoryCleanupCatalogEntry, operationId: string): Promise<HistoryCleanupTargetResult> {
     if (this.globalStorageUri.scheme !== 'file') return { status: 'unavailable', reason: 'storage_ownership_unavailable' };
     let committed = false;
+    let removedShard: vscode.Uri | undefined;
     try {
       const result = await this.deletionAuthority.withSessionGate(target.workspaceKey, target.id, async (): Promise<HistoryCleanupTargetResult | undefined> => {
         const existing = await this.deletionAuthority.readRecord(target.id);
@@ -893,11 +897,17 @@ export class GlobalSessionStorage implements ChatSessionStorageAdapter {
         committed = true;
         // Every canonical main writer shares this same session gate.
         await this.deleteFile(shard);
-        await this.objects(shard).deleteObjects();
         this.objectStores.delete(shard.toString());
+        removedShard = shard;
         return undefined;
       });
       if (result) return result;
+      // Physical object removal is a directory tree (tens of thousands of files
+      // on a long-lived workspace). It must never run inside the session gate:
+      // the tombstone above is already durable and every reader filters it, so a
+      // directory that survives here is invisible and the startup sweep finishes
+      // it.
+      if (removedShard) await this.deleteSessionObjects(removedShard);
       await this.deletionAuthority.withIndexGate(target.workspaceKey, async () => {
         const uri = this.getWorkspaceIndexUri(getWorkspaceHash(target.workspaceKey));
         const raw = await this.readCleanupJson(uri, 'cleanup index');
@@ -916,6 +926,58 @@ export class GlobalSessionStorage implements ChatSessionStorageAdapter {
       const code = isRecord(error) && typeof error.code === 'string' && /^[A-Za-z_]+$/u.test(error.code) ? error.code : 'unavailable';
       return { status: committed ? 'removedPendingCleanup' : 'failedBeforeCommit', reason: `session_storage:${code}` };
     }
+  }
+
+  /** Best-effort, outside the session gate. The tombstone is the authority, so a
+   * failure here only leaves an unreachable directory for the startup sweep. */
+  private async deleteSessionObjects(shard: vscode.Uri): Promise<void> {
+    try { await this.objects(shard).deleteObjects(); }
+    catch { /* swept at startup; the shard and its readers already see a deletion */ }
+  }
+
+  /**
+   * Startup convergence for bytes a committed tombstone already made unreachable.
+   *
+   * Deletion commits the tombstone first and removes data afterwards, so a crash
+   * in between leaves an object directory whose shard is gone, and a reclaim that
+   * died leaves its marker. Both are invisible to readers; without this they would
+   * simply accumulate. Budgeted, idempotent and never on the startup path.
+   */
+  public async sweepOrphanedStorage(budgetMs = 5_000): Promise<{ objects: number; markers: number }> {
+    const result = { objects: 0, markers: 0 };
+    if (this.globalStorageUri.scheme !== 'file') return result;
+    const deadline = Date.now() + budgetMs;
+    // Reclaim markers are meaningful only while their operation runs.
+    const reclaimDirectory = vscode.Uri.joinPath(this.globalStorageUri, 'change-sets', 'v4', 'reclaim');
+    try {
+      if (Date.now() < deadline) {
+        for (const [name, type] of await vscode.workspace.fs.readDirectory(reclaimDirectory)) {
+          if (type !== vscode.FileType.File) continue;
+          const uri = vscode.Uri.joinPath(reclaimDirectory, name);
+          const stat = await vscode.workspace.fs.stat(uri);
+          if (Date.now() - stat.mtime < RECLAIM_MARKER_STALE_MS) continue;
+          await Promise.resolve(vscode.workspace.fs.delete(uri, { useTrash: false })).catch(() => undefined);
+          result.markers += 1;
+        }
+      }
+    } catch (error) { if (!isFileNotFoundError(error)) throw error; }
+    const deleted = await this.deletionAuthority.listPending().catch(() => []);
+    for (const record of deleted) {
+      if (Date.now() > deadline) break;
+      const shard = this.getSessionUri(getWorkspaceHash(record.workspaceKey), record.sessionId);
+      if (await this.sessionShardExists(shard)) continue;
+      await this.deleteSessionObjects(shard);
+      result.objects += 1;
+    }
+    if (result.objects || result.markers) {
+      console.warn(`keepseek: swept ${result.objects} orphaned object directories and ${result.markers} stale reclaim markers`);
+    }
+    return result;
+  }
+
+  private async sessionShardExists(shard: vscode.Uri): Promise<boolean> {
+    try { await vscode.workspace.fs.stat(shard); return true; }
+    catch (error) { if (isFileNotFoundError(error)) return false; throw error; }
   }
 
   private async readCleanupJson(uri: vscode.Uri, _description: string): Promise<unknown | undefined> {

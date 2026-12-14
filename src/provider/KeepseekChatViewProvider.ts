@@ -168,6 +168,7 @@ import {
 } from '../shared/sessionCommandSettings';
 import { getAgentRuntimeProfile } from '../shared/modelProfiles';
 import { getErrorMessage } from '../shared/errors';
+import { describeStorageError, isTransientStorageError } from '../shared/storageErrors';
 import { formatBytes } from '../shared/format';
 import { expandPromptReferencesInPrompt } from '../context/references/promptReferences';
 import { resolveReferenceInlineLimits } from '../context/references/referenceInlineBudget';
@@ -355,6 +356,15 @@ const APPROVE_ALL_SLOT_RETRY_MS = 1500;
  * of the project from losing its next attempt and must never turn a running task
  * into a tight poll. It does not consume the continuation cap. */
 const APPROVE_ALL_LIVE_RUN_RETRY_MS = 5_000;
+/** Secondary persistence keeps retrying a busy gate instead of failing the turn:
+ * 1/2/4/8/15/30 s, then every 30 s, for at most eight attempts. */
+const DEFERRED_PERSIST_DELAYS_MS: readonly number[] = [1_000, 2_000, 4_000, 8_000, 15_000, 30_000];
+const DEFERRED_PERSIST_MAX_ATTEMPTS = 8;
+/** Main state may not be deferred: retry a busy gate briefly, then fail closed.
+ * A stale checkpoint would let an already finished tool run again. */
+const MAIN_STATE_RETRY_DELAYS_MS: readonly number[] = [250, 750, 2_000];
+/** Stores whose writes only delay operability, never the round itself. */
+type DeferredPersistStore = 'change-set' | 'draft-run';
 /** What one session contributed to a project-wide approve-all pass. */
 type ApproveAllUnitResult = 'served' | 'deferred' | 'blocked' | 'none';
 interface ApproveAllLedgerEntry {
@@ -383,8 +393,14 @@ interface ApproveAllViewModel {
   scheduled: boolean;
 }
 /** Why a change action never started; the drain maps it to an exact gate. */
-type ChangeActionRejectionPhase = 'slot_unavailable' | 'busy' | 'untrusted'
+/** `gate_busy` is a momentary storage-gate contention: nothing was written and
+ * nothing was refused, so the draft keeps its attempt and waits for a retry. */
+type ChangeActionRejectionPhase = 'slot_unavailable' | 'busy' | 'gate_busy' | 'untrusted'
   | 'pending_truncation' | 'mode_denied' | 'not_pending' | 'not_queue_head';
+/** Rejections that never attempted a write, so the draft keeps its attempt. */
+const APPROVE_ALL_DEFERRED_REJECTIONS: ReadonlySet<ChangeActionRejectionPhase> = new Set<ChangeActionRejectionPhase>([
+  'slot_unavailable', 'gate_busy'
+]);
 type BeginChangeActionResult =
   | { ok: true; key: string }
   | { ok: false; phase: ChangeActionRejectionPhase; reason: string };
@@ -870,8 +886,12 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     //    the flush is what stops the cards coming back after a reload.
     this.changeSets.discardPendingForSession(sessionId);
     this.draftRuns.rejectPendingForSession(sessionId);
-    await this.changeSets.flush();
-    await this.draftRuns.flush();
+    // Stop must never fail because a gate is momentarily busy.
+    await this.persistSecondary(sessionId, 'change-set', () => this.changeSets.flush());
+    await this.persistSecondary(sessionId, 'draft-run', () => this.draftRuns.flush());
+    // A stopped session owns no retry schedule any more; both stores keep their
+    // own debounce, which is the remaining attempt if the flush above was busy.
+    this.clearDeferredPersistsForSession(sessionId);
 
     //  A blocked repair loop is the other source of "waiting", and it is durable,
     //    so dropping the drafts is not enough. `stopReason` keeps its existing
@@ -1338,6 +1358,17 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   private approveAllPendingSignature = '';
   private deferredContinuationFallback: ReturnType<typeof setTimeout> | undefined;
   /**
+   * Deferred secondary persistence, keyed by `<sessionId>:<store>`.
+   *
+   * A busy storage gate is transient: it delays operability, not the round. The
+   * stores keep their own durable debounce, so a card is never lost here — this
+   * ledger only schedules the retry and makes the deferral observable.
+   */
+  private readonly deferredPersists = new Map<string, {
+    sessionId: string; store: DeferredPersistStore; attempts: number;
+    timer?: ReturnType<typeof setTimeout>; run: () => Promise<void>;
+  }>();
+  /**
    * Live usage meters, per session.
    *
    * A model run can be admitted for a conversation that is not on screen, so a
@@ -1590,6 +1621,13 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       this.approveAllTimer = undefined;
     }
     this.approveAllRerun = undefined;
+    // One last best-effort attempt, then drop the schedule: nothing can service a
+    // retry once the view is gone.
+    for (const state of [...this.deferredPersists.values()]) {
+      if (state.timer) clearTimeout(state.timer);
+      void state.run().catch(() => undefined);
+    }
+    this.deferredPersists.clear();
     this.draftRuns.dispose();
     this.draftDiffService.dispose();
     this.backgroundRunStatusBar.dispose();
@@ -2696,7 +2734,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       this.runContextRefreshError = undefined;
       this.interactionFailure = undefined;
     } catch (error) {
-      this.interactionFailure = { sessionId: session.id, message: this.t('runStorageFailed') + ': ' + getErrorMessage(error) };
+      this.interactionFailure = { sessionId: session.id, message: this.storageFailureMessage(error) };
     } finally {
       this.interactions.finish(operation);
       this.postState({ immediate: true });
@@ -2749,7 +2787,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       }
       try { await this.recoverHistoryTruncation(this.sessionStore.getActiveSession()); }
       catch (error) {
-        vscode.window.showErrorMessage(this.t('runStorageFailed') + ': ' + getErrorMessage(error));
+        vscode.window.showErrorMessage(this.storageFailureMessage(error));
         return;
       }
     }
@@ -3516,7 +3554,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     this.interactions.update(operation, 'saving');
     this.postState({ immediate: true, omitMessages: true });
     try { await this.sessionStore.persist(); }
-    catch (error) { this.interactionFailure = { sessionId: operation.sessionId, message: this.t('runStorageFailed') + ': ' + getErrorMessage(error) }; }
+    catch (error) { this.interactionFailure = { sessionId: operation.sessionId, message: this.storageFailureMessage(error) }; }
     finally {
       this.changeInteractionOperations?.delete(key);
       this.activeChangeActions.delete(key);
@@ -3856,6 +3894,10 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         if (!this.titleLifecycleDisposed && !this.approveAllTimer) this.startApproveAllTimer('slot_released', 2_000);
         return refuse('slot_unavailable', getErrorMessage(error));
       }
+      // A busy storage gate is contention, not a refusal: the session queue lock
+      // or a session shard gate was held for a moment. Nothing was applied, so the
+      // draft keeps its attempt and waits for the next boundary.
+      if (isTransientStorageError(error)) return refuse('gate_busy', describeStorageError(error));
       return refuse('busy', getErrorMessage(error));
     }
     let outcome: ChangeApplyOutcome;
@@ -7420,6 +7462,13 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         // A wait is not a warning: the user must not be told a write was refused
         // when the host has not tried yet, and the next boundary is already
         // scheduled by whichever operation still owns the slot.
+      } else if (outcome.rejection?.phase === 'gate_busy') {
+        // Storage contention, not a refusal: nothing was written. Keep the
+        // attempt for the next boundary and schedule that boundary here, because
+        // the contention may outlive every event that would otherwise emit one.
+        this.approveAllAttempted.delete(set.id);
+        this.noteApproveAllStop(set.id, 'deferred_to_boundary', trigger, outcome.rejection.reason);
+        if (!this.approveAllTimer && !this.approveAllRerun) this.startApproveAllTimer('continuation', APPROVE_ALL_SLOT_RETRY_MS);
       } else {
         const gate = outcome.rejection ? this.gateForChangeActionRejection(outcome.rejection.phase) : 'preflight_failed';
         // A stale base will not become writable on the next boundary: the draft was
@@ -7435,7 +7484,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
             gate === 'not_queue_head' ? reason : undefined);
         }
       }
-      return outcome.rejection?.phase === 'slot_unavailable' ? 'deferred' : 'served';
+      return outcome.rejection && APPROVE_ALL_DEFERRED_REJECTIONS.has(outcome.rejection.phase) ? 'deferred' : 'served';
     }
     if (pending.length) {
       // Pending, but this draft already spent its attempt in this window. State
@@ -7729,6 +7778,14 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         this.noteApproveAllStop(set.id, 'slot_unavailable', trigger, outcome.rejection.reason);
         return 'deferred';
       }
+      if (outcome.rejection?.phase === 'gate_busy') {
+        // Same rule as the viewed-session drain: a busy storage gate is a wait.
+        // Nothing was applied, so the attempt is returned and a retry scheduled.
+        this.approveAllAttempted.delete(set.id);
+        this.noteApproveAllStop(set.id, 'deferred_to_boundary', trigger, outcome.rejection.reason);
+        if (!this.approveAllTimer && !this.approveAllRerun) this.startApproveAllTimer('continuation', APPROVE_ALL_SLOT_RETRY_MS);
+        return 'deferred';
+      }
       const gate = outcome.rejection ? this.gateForChangeActionRejection(outcome.rejection.phase) : 'preflight_failed';
       // Same terminal marker as the viewed-session drain: a stale base is not
       // retried by the next window. Its reason lives on the card, so it is not
@@ -7813,7 +7870,9 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       case 'not_queue_head': return 'not_queue_head';
       // A busy host or a refused mode is transient; "preflight_failed" is the
       // existing bucket for "the write did not happen for a stated reason".
+      // A busy storage gate never reaches this map: it is a wait, handled above.
       case 'busy':
+      case 'gate_busy':
       case 'mode_denied':
       case 'not_pending': return 'preflight_failed';
     }
@@ -7953,7 +8012,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       this.interactions.update(operation, 'saving');
       this.postState({ immediate: true });
       try { await this.sessionStore.persist(); } catch (error) {
-        this.interactionFailure = { sessionId: session.id, message: this.t('runStorageFailed') + ': ' + getErrorMessage(error) };
+        this.interactionFailure = { sessionId: session.id, message: this.storageFailureMessage(error) };
       }
       if (this.activeDraftRunId === id) {
         this.activeDraftRunId = undefined;
@@ -8060,7 +8119,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         if (operation) this.interactions.update(operation, 'saving');
         this.postState({ immediate: true });
         try { await this.sessionStore.persist(); } catch (error) {
-          this.interactionFailure = { sessionId: this.sessionStore.activeSessionId, message: this.t('runStorageFailed') + ': ' + getErrorMessage(error) };
+          this.interactionFailure = { sessionId: this.sessionStore.activeSessionId, message: this.storageFailureMessage(error) };
         }
         this.activeDraftRunId = undefined;
       this.activeDraftRunSessionId = undefined;
@@ -8545,7 +8604,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         this.postState();
       }
     } catch (error) {
-      this.interactionFailure = { sessionId, message: this.t('runStorageFailed') + ': ' + getErrorMessage(error) };
+      this.interactionFailure = { sessionId, message: this.storageFailureMessage(error) };
     } finally {
       this.interactions.finish(operation);
       this.postState({ immediate: true });
@@ -8955,7 +9014,9 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       if (checkpoint.finalResponse && message.userTask && normalizeApprovalMode(session.approvalMode) === 'ask') {
         await this.markAskDraftRunCorrections(session, checkpoint.taskId, message.userTask.id, draftRuns.map(run => run.id));
       }
-      if (draftEdits.length) await this.changeSets.flush();
+      // Draft cards and their command history are secondary: a busy gate may only
+      // delay them, never end the turn.
+      if (draftEdits.length) await this.persistSecondary(session.id, 'change-set', () => this.changeSets.flush());
       // Registration only. A checkpoint is a running boundary: the interaction
       // slot is held by the run, so an apply here could only be refused. Record
       // the deferral and let the slot-release/run-end boundary do the write.
@@ -8964,9 +9025,10 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
           this.noteApproveAllDraftOnce(draft.id, 'deferred_to_boundary', 'checkpoint', 'run_in_progress');
         }
       }
-      if (draftRuns.length) await this.draftRuns.flush();
-      // Proposals are durable before the task can be marked completed.
-      await this.sessionStore.persist('agent_checkpoint');
+      if (draftRuns.length) await this.persistSecondary(session.id, 'draft-run', () => this.draftRuns.flush());
+      // Proposals are durable before the task can be marked completed. The
+      // session shard is main state: fail closed, after a bounded retry.
+      await this.persistMainState(() => this.sessionStore.persist('agent_checkpoint'));
       this.postState();
     } finally {
       if (tracksCheckpointActivity && --this.checkpointActivityDepth === 0) {
@@ -8978,6 +9040,103 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         this.checkpointActivityPrevious = undefined;
         this.checkpointActivitySequence = undefined;
       }
+    }
+  }
+
+  /**
+   * Secondary persistence never ends a model turn.
+   *
+   * A busy storage gate is a transient state: the draft stays on screen and the
+   * write is retried with backoff. A real I/O failure is still thrown, because a
+   * broken disk cannot be deferred into existence.
+   */
+  private async persistSecondary(sessionId: string, store: DeferredPersistStore, run: () => Promise<void>): Promise<void> {
+    try {
+      await run();
+      this.clearDeferredPersist(`${sessionId}:${store}`);
+    } catch (error) {
+      if (!isTransientStorageError(error)) throw error;
+      this.noteDeferredPersist(sessionId, store, run);
+    }
+  }
+
+  /** One wording for a storage failure: a busy gate is retryable, a fault is not.
+   * The detail carries the gate identity and wait, never session content. */
+  private storageFailureMessage(error: unknown): string {
+    return (isTransientStorageError(error) ? this.t('storageBusyRetry') : this.t('runStorageFailed'))
+      + ': ' + describeStorageError(error);
+  }
+
+  /**
+   * Main state (session shards) is not deferrable: a stale checkpoint would let
+   * an already finished tool run again. A busy gate is retried a bounded number
+   * of times, then the turn blocks exactly as a real storage fault does.
+   */
+  private async persistMainState(run: () => Promise<void>): Promise<void> {
+    for (let attempt = 0; ; attempt += 1) {
+      try { return await run(); }
+      catch (error) {
+        const delay = MAIN_STATE_RETRY_DELAYS_MS[attempt];
+        if (!isTransientStorageError(error) || delay === undefined) throw error;
+        recordLocalPerformance({ type: 'storage_persist_deferred', store: 'session', attempt: attempt + 1, status: 'retrying' });
+        await new Promise<void>((resolve) => { const timer = setTimeout(resolve, delay); timer.unref?.(); });
+      }
+    }
+  }
+
+  /** Record one deferral and schedule its next attempt; one event per entry. */
+  private noteDeferredPersist(sessionId: string, store: DeferredPersistStore, run: () => Promise<void>): void {
+    const key = `${sessionId}:${store}`;
+    const first = !this.deferredPersists.has(key);
+    this.scheduleDeferredPersist(key, sessionId, store, run, (this.deferredPersists.get(key)?.attempts ?? 0) + 1, first);
+  }
+
+  private scheduleDeferredPersist(key: string, sessionId: string, store: DeferredPersistStore,
+    run: () => Promise<void>, attempts: number, announce: boolean): void {
+    const existing = this.deferredPersists.get(key);
+    if (existing?.timer) clearTimeout(existing.timer);
+    const delay = DEFERRED_PERSIST_DELAYS_MS[Math.min(attempts - 1, DEFERRED_PERSIST_DELAYS_MS.length - 1)]!;
+    const timer = setTimeout(() => { void this.retryDeferredPersist(key); }, delay);
+    timer.unref?.();
+    this.deferredPersists.set(key, { sessionId, store, attempts, timer, run });
+    if (announce) {
+      recordLocalPerformance({ type: 'storage_persist_deferred', sessionId, store, attempt: attempts, status: 'entered' });
+    }
+  }
+
+  private async retryDeferredPersist(key: string): Promise<void> {
+    const state = this.deferredPersists.get(key);
+    if (!state) return;
+    state.timer = undefined;
+    try {
+      await state.run();
+      this.deferredPersists.delete(key);
+      recordLocalPerformance({ type: 'storage_persist_deferred', sessionId: state.sessionId, store: state.store,
+        attempt: state.attempts, status: 'recovered' });
+      this.postState();
+    } catch (error) {
+      if (!isTransientStorageError(error) || state.attempts >= DEFERRED_PERSIST_MAX_ATTEMPTS) {
+        this.deferredPersists.delete(key);
+        recordLocalPerformance({ type: 'storage_persist_deferred', sessionId: state.sessionId, store: state.store,
+          attempt: state.attempts, status: 'abandoned' });
+        return;
+      }
+      this.scheduleDeferredPersist(key, state.sessionId, state.store, state.run, state.attempts + 1, false);
+    }
+  }
+
+  /** A store that just flushed has nothing left to retry. */
+  private clearDeferredPersist(key: string): void {
+    const state = this.deferredPersists.get(key);
+    if (!state) return;
+    if (state.timer) clearTimeout(state.timer);
+    this.deferredPersists.delete(key);
+  }
+
+  /** Stop, deletion and view teardown must not keep retrying a dead session. */
+  private clearDeferredPersistsForSession(sessionId: string): void {
+    for (const key of [...this.deferredPersists.keys()]) {
+      if (key.startsWith(`${sessionId}:`)) this.clearDeferredPersist(key);
     }
   }
 
@@ -9210,8 +9369,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
           await this.sessionStore.persist();
         }
         catch (error) {
-          this.interactionFailure = { sessionId: session.id, message: this.t('runStorageFailed') + ': ' + getErrorMessage(error) };
-          vscode.window.showErrorMessage(this.t('runStorageFailed') + ': ' + getErrorMessage(error));
+          this.interactionFailure = { sessionId: session.id, message: this.storageFailureMessage(error) };
+          vscode.window.showErrorMessage(this.storageFailureMessage(error));
         }
       } finally {
         try { await recoveryUse?.release(); }
@@ -9322,7 +9481,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       }
       if (taskSession.pendingHistoryTruncation) {
         try { await this.recoverHistoryTruncation(taskSession); }
-        catch (error) { vscode.window.showErrorMessage(this.t('runStorageFailed') + ': ' + getErrorMessage(error)); return; }
+        catch (error) { vscode.window.showErrorMessage(this.storageFailureMessage(error)); return; }
       }
       if (options?.replaceMessageId && !taskSession.messages.some(message => message.id === options.replaceMessageId && message.role === 'user')) return;
       let sendOptions = options ?? {};
@@ -9408,7 +9567,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         if (userTask) await this.sessionStore.persist();
         if (userTask && this.interactionFailure?.sessionId === taskSessionForSave.id && !taskSessionForSave.pendingHistoryTruncation) this.interactionFailure = undefined;
       } catch (error) {
-        this.interactionFailure = { sessionId: taskSessionForSave.id, message: this.t('runStorageFailed') + ': ' + getErrorMessage(error) };
+        this.interactionFailure = { sessionId: taskSessionForSave.id, message: this.storageFailureMessage(error) };
         vscode.window.showErrorMessage(this.interactionFailure.message);
       } finally {
         if (!inheritedOperation) this.interactions.finish(operation);
@@ -9438,12 +9597,13 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         this.changeSets.invalidateHistory(scope);
         this.draftRuns.invalidateHistory(scope);
         this.draftRunBatches.invalidateHistory(scope);
-        await this.changeSets.flush();
-        await this.draftRuns.flush();
+        // Truncation is a view/history boundary, not a reason to fail a turn.
+        await this.persistSecondary(session.id, 'change-set', () => this.changeSets.flush());
+        await this.persistSecondary(session.id, 'draft-run', () => this.draftRuns.flush());
       },
       commitOperations: async (plan: PendingHistoryTruncation) => {
         if (plan.resultRunIds?.length) this.draftRuns.bindResultsToMessage(plan.resultRunIds, plan.replacement.id);
-        await this.draftRuns.flush();
+        await this.persistSecondary(session.id, 'draft-run', () => this.draftRuns.flush());
       },
       commitContext: (current: ChatSession, scope: HistoryTruncationScope) => {
         // Capture spent time before removing checkpoints; the ledger/task high
@@ -9476,8 +9636,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       await recoverPendingHistoryTruncation(session, this.historyTruncationHooks(session));
       this.changeSets.reconcileHistoryOrigins(session.id, session.messages);
       this.draftRuns.reconcileHistoryOrigins(session.id, session.messages);
-      await this.changeSets.flush();
-      await this.draftRuns.flush();
+      await this.persistSecondary(session.id, 'change-set', () => this.changeSets.flush());
+      await this.persistSecondary(session.id, 'draft-run', () => this.draftRuns.flush());
     })();
     this.historyTruncationRecovery = recovery;
     try { await recovery; }
@@ -10366,7 +10526,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       if (!failedSession) return;
       if (failedSession.pendingHistoryTruncation) {
         // Preserve the journal's exact history for retry/restart reconciliation.
-        vscode.window.showErrorMessage(this.t('runStorageFailed') + ': ' + getErrorMessage(error));
+        vscode.window.showErrorMessage(this.storageFailureMessage(error));
         return;
       }
       const failedCacheReasons = this.applyPromptCacheDiagnostics(
@@ -10497,7 +10657,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         await this.sessionStore.persist();
       } catch (error) {
         // Retain the in-memory result. The outer durability barrier retries a complete revision before releasing its owner.
-        this.interactionFailure = { sessionId: admissionSessionId, message: this.t('runStorageFailed') + ': ' + getErrorMessage(error) };
+        this.interactionFailure = { sessionId: admissionSessionId, message: this.storageFailureMessage(error) };
         console.warn('[KeepSeek] Failed to persist session after Agent run:', getErrorMessage(error));
       }
       recordLocalPerformance({ type: 'run_finalize_persist', sessionId: admissionSessionId,
@@ -10729,7 +10889,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
             catch (error) {
               ready = false;
               this.safetyRecoveryFailure = getErrorMessage(error);
-              vscode.window.showErrorMessage(this.t('runStorageFailed') + ': ' + getErrorMessage(error));
+              vscode.window.showErrorMessage(this.storageFailureMessage(error));
             }
           }
         }
@@ -11267,7 +11427,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         // preserve the draft. Retry can then persist the replacement safely.
         replaceBlank();
         this.interactionFailure = { sessionId: this.sessionStore.activeSessionId,
-          message: this.t('runStorageFailed') + ': ' + getErrorMessage(error) };
+          message: this.storageFailureMessage(error) };
       }
       throw error;
     } finally {

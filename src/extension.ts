@@ -3,7 +3,7 @@ import * as vscode from 'vscode';
 import { KeepseekChatViewProvider } from './provider/KeepseekChatViewProvider';
 import { GlobalSessionStorage } from './sessions/globalSessionStorage';
 import { abortFromToken, backupOrphans, formatReport, gcMessage, listTargets, sweepAll } from './sessions/sessionObjectGc';
-import { setGateWaitObserver } from './sessions/sessionDeletionAuthority';
+import { setGateHoldObserver, setGateWaitObserver } from './sessions/sessionDeletionAuthority';
 import { recordLocalPerformance } from './agent/logging/performanceTrace';
 import { ChatSessionStore, getCurrentWorkspaceSessionScope } from './sessions/chatSessionStore';
 import { ProjectQueueService } from './sessions/queue/queueService';
@@ -20,7 +20,27 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   const startupTrace = new StartupPerformanceTrace();
   startupTrace.mark('activate-start');
   // Storage lock waits are the user-visible 'cannot send' window on slow shares.
-  setGateWaitObserver((sessionId, gateWaitMs) => recordLocalPerformance({ type: 'storage_session_gate', sessionId, gateWaitMs }));
+  // The observation names the gate itself, so an associated-store stall is no
+  // longer reported under a borrowed session identity, and a timeout is reported
+  // at all (it used to be silent).
+  setGateWaitObserver((observation) => recordLocalPerformance({
+    type: 'storage_gate_wait',
+    sessionId: observation.sessionId,
+    gateKind: observation.key.kind,
+    gateName: observation.key.name,
+    gateWaitMs: observation.waitedMs,
+    gateOutcome: observation.outcome,
+    participants: observation.participants,
+    ownProcessCompetitors: observation.ownProcessCompetitors
+  }));
+  setGateHoldObserver((observation) => recordLocalPerformance({
+    type: 'storage_gate_hold',
+    sessionId: observation.sessionId,
+    gateKind: observation.key.kind,
+    gateName: observation.key.name,
+    holdMs: observation.holdMs,
+    gateOutcome: observation.failed ? 'failed' : 'completed'
+  }));
   initializeRuntimeIdentity({ extensionUri: context.extensionUri, extensionMode: context.extensionMode,
     version: readPackageString(context.extension.packageJSON.version, '0.0.0'), remoteName: vscode.env.remoteName });
 
@@ -58,6 +78,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   });
   startupTrace.mark('provider-registered');
   startSessionInitialization?.();
+  // Bytes a committed tombstone already made unreachable (an interrupted
+  // deletion, a reclaim that died) converge here, off the startup path.
+  void globalSessionStorage.sweepOrphanedStorage().catch(() => undefined);
 
   context.subscriptions.push(
     provider,
