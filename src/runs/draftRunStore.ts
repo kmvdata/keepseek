@@ -7,6 +7,7 @@ import { inspectDraftRunDependencies, inspectDraftRunDependencyFacts, inspectGit
 import { isSuccessfulDraftRunOutcome, normalizeGitQueryResult } from './gitQueryResult';
 import { writeJsonAtomic } from '../shared/atomicStorage';
 import { isTransientStorageError } from '../shared/storageErrors';
+import { diag } from '../shared/diagLog';
 import { SessionDeletionAuthority } from '../sessions/sessionDeletionAuthority';
 import { assertManagedStoragePath, deleteAssociatedUri, isMissingAssociatedFile, readAssociatedJson, withAssociatedStoreGate } from '../sessions/sessionAssociatedPersistence';
 import { createHash, randomUUID } from 'node:crypto';
@@ -134,6 +135,7 @@ export class DraftRunStore {
       return;
     }
     this.initialized = true;
+    diag('draft-runs:initialize:begin');
     try {
       const parsed = await this.loadStoredHistory();
       console.debug('KeepSeek startup: draft-run-storage-read', {
@@ -261,6 +263,8 @@ export class DraftRunStore {
       this.seedWrittenSignatures();
     } catch {
       // Missing or malformed persistence must not block the chat view.
+    } finally {
+      diag('draft-runs:initialize:end');
     }
   }
 
@@ -849,9 +853,12 @@ export class DraftRunStore {
   }
 
   public async flush(): Promise<void> {
+    const started = performance.now();
     // Durable barrier: a session whose stored payload no longer matches what this
     // process last wrote is written even if its mutation forgot to mark it.
     await this.persistBarrier();
+    const elapsed = performance.now() - started;
+    if (elapsed > 1_000) diag('draft-runs:flush:slow', { ms: Math.round(elapsed) });
   }
 
   /** Everything in memory becomes durable, including a mutation that did not mark

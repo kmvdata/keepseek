@@ -169,6 +169,7 @@ import {
 import { getAgentRuntimeProfile } from '../shared/modelProfiles';
 import { getErrorMessage } from '../shared/errors';
 import { describeStorageError, isTransientStorageError } from '../shared/storageErrors';
+import { diag, diagBounded } from '../shared/diagLog';
 import { formatBytes } from '../shared/format';
 import { expandPromptReferencesInPrompt } from '../context/references/promptReferences';
 import { resolveReferenceInlineLimits } from '../context/references/referenceInlineBudget';
@@ -281,6 +282,9 @@ const INITIAL_VISIBLE_MESSAGE_COUNT = 30;
 const MESSAGE_PAGE_SIZE = 50;
 /** The startup history read may delay the composer by at most this long. */
 const STARTUP_COMPOSER_PROJECTION_TIMEOUT_MS = 600;
+/** One startup storage step must not hold the whole window forever: a step that
+ * exceeds this becomes a stated safety-recovery failure instead of a spinner. */
+const STARTUP_STAGE_BUDGET_MS = 60_000;
 const MAX_DELETE_CONFIRMATION_PATHS = 10;
 /** Session-scoped copies of dropped files that carried no absolute path. */
 const DROPPED_FILE_REFERENCE_STORAGE_DIR = 'dropped-file-references';
@@ -4735,7 +4739,9 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     if (this.startupInitializationPromise) {
       // Store initialization can replace in-memory history. Model, context and
       // display work are deliberately outside this navigation barrier.
-      if (!this.startupNavigationReadyPromise && !this.sessionReady) await this.sessionInitialization;
+      if (!this.startupNavigationReadyPromise && !this.sessionReady) {
+        await this.startupStage('navigation:session-store', () => this.sessionInitialization);
+      }
       await this.startupNavigationReadyPromise;
       // Only failures that make the composer unusable block navigation. A session store
       // failure keeps its own visible cause and a usable blank conversation, so it must
@@ -4747,7 +4753,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     if (this.sessionReady) return;
     // Session loading can replace the complete in-memory store. Navigation must
     // cross that barrier, independently of model discovery and request context.
-    await this.sessionInitialization;
+    await this.startupStage('navigation:session-store', () => this.sessionInitialization);
     this.sessionReady = true;
     this.commandSettingsReadiness.executionMode = 'ready';
   }
@@ -5335,15 +5341,19 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     this.sessionRecoveryReady = false;
     this.postState({ immediate: true, omitMessages: true });
     const generation = this.sessionContextGeneration ?? 0;
-    await this.measureInteractionStage('operation-records', session.id, () => Promise.all([
-      this.changeSets.loadSession?.(session.id), this.draftRuns.loadSession?.(session.id)
-    ]));
+    diag('recovery:begin', { generation });
+    await this.measureInteractionStage('operation-records', session.id,
+      () => this.startupStage('recovery:load-session', () => Promise.all([
+        this.changeSets.loadSession?.(session.id), this.draftRuns.loadSession?.(session.id)
+      ])));
     this.assertSessionContextOwner(session, generation);
-    await this.measureInteractionStage('history-recovery', session.id, () => this.recoverHistoryTruncation(session));
+    await this.measureInteractionStage('history-recovery', session.id,
+      () => this.startupStage('recovery:history', () => this.recoverHistoryTruncation(session)));
     this.assertSessionContextOwner(session, generation);
     // 切换会话后按该会话持久化的根重建；截断恢复会清空内存集合，重建在其后。
     this.restoreSessionExternalReadRoots(session);
     this.sessionRecoveryReady = true;
+    diag('recovery:ready');
     this.postState({ immediate: true, omitMessages: true });
   }
 
@@ -9056,6 +9066,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       this.clearDeferredPersist(`${sessionId}:${store}`);
     } catch (error) {
       if (!isTransientStorageError(error)) throw error;
+      diag('persist:secondary:deferred', { sessionId: `${sessionId.slice(0, 8)}…`, store,
+        message: describeStorageError(error) });
       this.noteDeferredPersist(sessionId, store, run);
     }
   }
@@ -9065,6 +9077,18 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   private storageFailureMessage(error: unknown): string {
     return (isTransientStorageError(error) ? this.t('storageBusyRetry') : this.t('runStorageFailed'))
       + ': ' + describeStorageError(error);
+  }
+
+  /** One bounded startup stage: a step that never finishes becomes a stated
+   * safety-recovery failure instead of an endless spinner. */
+  private async startupStage<T>(event: string, work: () => Promise<T>): Promise<T> {
+    const result = await diagBounded(event, work, STARTUP_STAGE_BUDGET_MS);
+    if (result === 'timeout') {
+      throw new Error(this.language === 'en'
+        ? `Startup step ${event} did not finish within ${STARTUP_STAGE_BUDGET_MS / 1000}s.`
+        : `启动步骤 ${event} 在 ${STARTUP_STAGE_BUDGET_MS / 1000} 秒内未完成。`);
+    }
+    return result;
   }
 
   /**
@@ -9077,7 +9101,11 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       try { return await run(); }
       catch (error) {
         const delay = MAIN_STATE_RETRY_DELAYS_MS[attempt];
-        if (!isTransientStorageError(error) || delay === undefined) throw error;
+        if (!isTransientStorageError(error) || delay === undefined) {
+          diag('persist:main-state:failed', { attempt: attempt + 1, message: describeStorageError(error) });
+          throw error;
+        }
+        diag('persist:main-state:busy', { attempt: attempt + 1, message: describeStorageError(error) });
         recordLocalPerformance({ type: 'storage_persist_deferred', store: 'session', attempt: attempt + 1, status: 'retrying' });
         await new Promise<void>((resolve) => { const timer = setTimeout(resolve, delay); timer.unref?.(); });
       }
@@ -10836,8 +10864,17 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     // Rejection remains observable by navigation; startup may fail before a
     // navigation request exists, so also attach a non-mutating rejection sink.
     void this.startupNavigationReadyPromise.catch(() => undefined);
+    // Every early failure must still settle the navigation barrier: an unsettled
+    // `startupNavigationReadyPromise` freezes every later session open behind
+    // 'loading session' with no cause named. The chain below therefore runs
+    // through bounded stages, and its catch below always settles navigation.
     this.startupInitializationPromise = (async () => {
-      const sessionResult = await Promise.allSettled([this.measureStartup('session-store-loaded', () => this.sessionInitialization)]);
+      diag('startup:begin');
+      const sessionResult = await Promise.allSettled([this.measureStartup('session-store-loaded',
+        () => this.startupStage('startup:session-store', () => this.sessionInitialization))]);
+      diag('startup:session-store', { status: sessionResult[0]?.status ?? 'none',
+        message: sessionResult[0]?.status === 'rejected'
+          ? String((sessionResult[0].reason as { message?: unknown })?.message ?? sessionResult[0].reason) : '' });
       if (sessionResult[0]?.status === 'rejected') {
         // The user only sees the status text; keep the real cause so it can be
         // reported instead of a prompt that hides what actually failed.
@@ -10863,10 +10900,17 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       this.postLightweightState();
       this.markStartupStageOnce('approval-mode-visible', { entries: 1 });
 
-      const changeSetTask = this.measureStartup('change-set-store-loaded', () => this.changeSets.initialize());
-      const draftRunTask = this.measureStartup('draft-run-store-loaded', () => this.draftRuns.initialize());
+      const changeSetTask = this.measureStartup('change-set-store-loaded',
+        () => this.startupStage('startup:change-sets', () => this.changeSets.initialize()));
+      const draftRunTask = this.measureStartup('draft-run-store-loaded',
+        () => this.startupStage('startup:draft-runs', () => this.draftRuns.initialize()));
       const safetyTask = (async () => {
         const results = await Promise.allSettled([changeSetTask, draftRunTask]);
+        diag('startup:safety-stores', {
+          statuses: results.map(result => result.status),
+          failures: results.map(result => result.status === 'rejected'
+            ? String((result.reason as { message?: unknown })?.message ?? result.reason) : '')
+        });
         let ready = results.every((result) => result.status === 'fulfilled');
         // Name what actually failed: a bare reload prompt leaves a storage fault
         // indistinguishable from a transient one, and it was the only thing the
@@ -10876,8 +10920,10 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
           ? getErrorMessage(firstRejection.reason) : undefined;
         if (ready) {
           const sessionResults = await Promise.allSettled([
-            this.changeSets.loadSession?.(this.sessionStore.activeSessionId),
-            this.draftRuns.loadSession?.(this.sessionStore.activeSessionId)
+            this.startupStage('startup:load-session:change-sets',
+              () => this.changeSets.loadSession?.(this.sessionStore.activeSessionId) ?? Promise.resolve()),
+            this.startupStage('startup:load-session:draft-runs',
+              () => this.draftRuns.loadSession?.(this.sessionStore.activeSessionId) ?? Promise.resolve())
           ]);
           ready = sessionResults.every((result) => result.status === 'fulfilled');
           const sessionRejection = sessionResults.find((result) => result.status === 'rejected');
@@ -10885,7 +10931,10 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
             this.safetyRecoveryFailure = getErrorMessage(sessionRejection.reason);
           }
           if (ready) {
-            try { await this.recoverHistoryTruncation(this.sessionStore.getActiveSession()); }
+            try {
+              await this.startupStage('startup:recover-history',
+                () => this.recoverHistoryTruncation(this.sessionStore.getActiveSession()));
+            }
             catch (error) {
               ready = false;
               this.safetyRecoveryFailure = getErrorMessage(error);
@@ -10899,6 +10948,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         this.sessionRecoveryReady = ready;
         this.commandSettingsReadiness.approvalMode = ready ? 'ready' : 'error';
         this.postStartupSettingsPatch();
+        diag('startup:safety-result', { ready, failure: this.safetyRecoveryFailure ?? '' });
         if (ready) {
           navigationReady();
           this.postToWebview({ type: 'historyCleanupReady', available: true, phase: 'protection' });

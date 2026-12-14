@@ -1,5 +1,6 @@
 import { writeJsonAtomic } from '../shared/atomicStorage';
 import { GATE_DEADLINE_MS, SessionDeletionAuthority } from '../sessions/sessionDeletionAuthority';
+import { diag } from '../shared/diagLog';
 import { hasAssociatedRecordOwner, isMissingAssociatedFile, assertManagedStoragePath, deleteAssociatedUri, readAssociatedJson, withAssociatedStoreGate, withoutDeletedSessions } from '../sessions/sessionAssociatedPersistence';
 import { createHash, randomUUID } from 'node:crypto';
 import { assertWriteAuthorized } from '../sessions/queue/writeGate';
@@ -38,6 +39,15 @@ type Translator = (key: string, values?: Record<string, string | number>) => str
 type ChangeSetTraceHandler = (changeSet: ChangeSet, event: Record<string, unknown>) => void;
 const MAX_COMPACT_HISTORY_CHANGE_SETS = 500;
 const ARTIFACT_GC_IDLE_DELAY_MS = 2_000;
+/** Artifact GC walks the whole storage root; a measured pass over a long-lived
+ * root cost 88 s and 83k file operations. It therefore runs off the persistence
+ * queue, at most once per cooldown, and gives up (deleting nothing) when its scan
+ * budget is spent. */
+const ARTIFACT_GC_COOLDOWN_MS = 10 * 60 * 1_000;
+const ARTIFACT_GC_SCAN_BUDGET_MS = 20_000;
+/** Orphan shards are age-gated too: a checkpoint written after this pass took its
+ * index snapshot is newer than the snapshot, not an orphan. */
+const ARTIFACT_GC_MIN_AGE_MS = 24 * 60 * 60 * 1_000;
 
 export interface ChangeSetOperationProgress {
   changeSetId: string;
@@ -113,6 +123,8 @@ export class ChangeSetStore {
   private readonly persistedRecordDigests = new Map<string, string>();
   private artifactGcTimer: ReturnType<typeof setTimeout> | undefined;
   private artifactGcQueued = false;
+  private artifactGcRunning = false;
+  private lastArtifactGcAt = 0;
   private readonly activeEditOperations = new Set<string>();
   /** Last refusal to acquire the project write lease, for diagnostics. */
   private writeLeaseRefusal: AcquireFailReason | undefined;
@@ -142,16 +154,19 @@ export class ChangeSetStore {
       return;
     }
     this.initialized = true;
-    const shardedIndex = await this.readShardedIndex(true);
-    if (shardedIndex) {
-      this.storageIndex = await this.reconcileShardedIndex(shardedIndex);
-      await this.loadSession(this.sessionStore.activeSessionId || this.sessionStore.getActiveSession().id);
-      await this.reconcileInterruptedFiles();
-      this.supersedeStaleDrafts();
+    diag('change-sets:initialize:begin');
+    try {
+      const shardedIndex = await this.readShardedIndex(true);
+      if (shardedIndex) {
+        this.storageIndex = await this.reconcileShardedIndex(shardedIndex);
+        await this.loadSession(this.sessionStore.activeSessionId || this.sessionStore.getActiveSession().id);
+        await this.reconcileInterruptedFiles();
+        this.supersedeStaleDrafts();
+        this.scheduleArtifactGarbageCollection();
+        return;
+      }
       this.scheduleArtifactGarbageCollection();
-      return;
-    }
-    this.scheduleArtifactGarbageCollection();
+    } finally { diag('change-sets:initialize:end'); }
   }
 
   /**
@@ -163,6 +178,7 @@ export class ChangeSetStore {
    * about this caller's own work.
    */
   public async flush(): Promise<void> {
+    const started = performance.now();
     const boundary = this.persistenceSequence;
     await this.persistenceQueue.catch(() => undefined);
     let failure: unknown;
@@ -171,6 +187,8 @@ export class ChangeSetStore {
       this.persistenceFailures.delete(sequence);
       failure ??= error;
     }
+    const elapsed = performance.now() - started;
+    if (elapsed > 1_000) diag('change-sets:flush:slow', { ms: Math.round(elapsed), boundary });
     if (failure !== undefined) throw failure;
   }
 
@@ -1676,37 +1694,45 @@ export class ChangeSetStore {
    * cost is the work it wraps. In-process sequencing keeps it out of the writers'
    * way, which is all the old queue provided. */
   private async garbageCollectArtifactsOutsideGate(): Promise<void> {
-    if (this.activeEditOperations.size) {
+    if (this.artifactGcRunning) return;
+    if (this.activeEditOperations.size || this.persistenceScheduled) {
       this.scheduleArtifactGarbageCollection();
       return;
     }
-    await this.enqueueLocal(() => this.garbageCollectArtifacts(this.storageIndex));
-  }
-
-  /** Runs after the durable writers without taking the cross-process gate. */
-  private enqueueLocal(operation: () => Promise<void>): Promise<void> {
-    const pending = this.persistenceQueue.then(operation);
-    this.persistenceQueue = pending.catch(() => undefined);
-    return pending;
+    if (Date.now() - this.lastArtifactGcAt < ARTIFACT_GC_COOLDOWN_MS) return;
+    this.artifactGcRunning = true;
+    try {
+      await this.garbageCollectArtifacts(this.storageIndex);
+    } finally {
+      // Whatever the outcome, one attempt per cooldown: a pass that gave up must
+      // not retry in a loop while the store is busy.
+      this.artifactGcRunning = false;
+      this.lastArtifactGcAt = Date.now();
+    }
   }
 
   private async garbageCollectArtifacts(index: ChangeSetStorageIndex): Promise<void> {
+    // One pass may spend at most this long collecting references; when the budget
+    // is gone it deletes nothing at all (fail-closed) and the next idle window
+    // tries again.
+    const deadline = Date.now() + ARTIFACT_GC_SCAN_BUDGET_MS;
+    const shouldAbort = () => this.activeEditOperations.size > 0
+      || this.persistenceScheduled || Date.now() > deadline;
     const liveCheckpointIds = new Set(index.entries.flatMap((entry) => entry.checkpointIds));
     for (const file of await listJsonFiles(this.checkpointsUri)) {
-      if (this.activeEditOperations.size) {
-        this.scheduleArtifactGarbageCollection();
-        return;
-      }
+      if (shouldAbort()) { this.scheduleArtifactGarbageCollection(); return; }
       const uri = vscode.Uri.joinPath(this.checkpointsUri, file);
       const checkpointId = Array.from(liveCheckpointIds).find((id) => fileNameForId(id) === file);
-      if (!checkpointId) await vscode.workspace.fs.delete(uri, { useTrash: false }).then(undefined, () => undefined);
+      if (checkpointId) continue;
+      // Age-gated: a checkpoint written after this pass took its index snapshot is
+      // newer than the snapshot, not an orphan.
+      const stat = await Promise.resolve(vscode.workspace.fs.stat(uri)).catch(() => undefined);
+      if (!stat || Date.now() - stat.mtime < ARTIFACT_GC_MIN_AGE_MS) continue;
+      await vscode.workspace.fs.delete(uri, { useTrash: false }).then(undefined, () => undefined);
     }
     const referencedBlobs = new Set<string>();
     for (const entry of index.entries.filter((item) => item.kind === 'runtime')) {
-      if (this.activeEditOperations.size) {
-        this.scheduleArtifactGarbageCollection();
-        return;
-      }
+      if (shouldAbort()) { this.scheduleArtifactGarbageCollection(); return; }
       const inMemory = this.changeSets.get(entry.id);
       const stored = inMemory ? undefined : await readJsonFile(vscode.Uri.joinPath(this.shardedRootUri, entry.storageFile));
       const changeSet = inMemory ?? (isRecordWithChangeSet(stored) && isStoredChangeSet(stored.changeSet)
@@ -1716,17 +1742,14 @@ export class ChangeSetStore {
       }
     }
     for (const checkpointId of liveCheckpointIds) {
-      if (this.activeEditOperations.size) {
-        this.scheduleArtifactGarbageCollection();
-        return;
-      }
+      if (shouldAbort()) { this.scheduleArtifactGarbageCollection(); return; }
       const checkpoint = this.checkpoints.get(checkpointId)
         ?? await readJsonFile(vscode.Uri.joinPath(this.checkpointsUri, fileNameForId(checkpointId)))
           .then((value) => isRecordWithCheckpoint(value) && isStoredCheckpoint(value.checkpoint) ? value.checkpoint : undefined);
       if (checkpoint?.originalBlobHash) referencedBlobs.add(checkpoint.originalBlobHash);
     }
     await this.artifactStore.garbageCollect(referencedBlobs, {
-      shouldAbort: () => this.activeEditOperations.size > 0
+      shouldAbort
     });
     if (this.activeEditOperations.size) this.scheduleArtifactGarbageCollection();
   }
@@ -2012,8 +2035,8 @@ export async function deleteStoredChangeSetsForSession(root: vscode.Uri, session
   // The settle window now runs outside every gate, so it may be as long as its own
   // budget allows. If it ever grew back past the gate deadline, each phase would
   // time out exactly like the code this replaced.
-  if (SETTLE_WINDOW_MS + RECLAIM_SETTLE_HEADROOM_MS >= GATE_DEADLINE_MS) {
-    throw new Error('ChangeSet reclaim would exceed the storage gate deadline');
+  if (RECLAIM_GATED_PHASE_BUDGET_MS >= GATE_DEADLINE_MS) {
+    throw new Error('ChangeSet reclaim gated phases must stay below the storage gate deadline');
   }
   const directory = vscode.Uri.joinPath(root, 'change-sets', 'v4');
   const indexUri = vscode.Uri.joinPath(directory, 'index.json');
@@ -2115,10 +2138,10 @@ async function collectOwnedChangeSets(root: vscode.Uri, directory: vscode.Uri, s
 
 const SETTLE_WINDOW_MS = 30_000;
 const SETTLE_PASS_MS = 100;
-/** How far the settle budget must stay below the gate deadline: settling no
- * longer holds a gate, so the only gated work left is a marker write or an
- * index commit. */
-const RECLAIM_SETTLE_HEADROOM_MS = 5_000;
+/** Settling no longer holds a gate, so the only gated work left in a reclaim is
+ * one marker write and one index commit. This is the budget they must fit in,
+ * and it must stay well below the gate deadline it is measured against. */
+const RECLAIM_GATED_PHASE_BUDGET_MS = 5_000;
 function isUnsettledFile(file: unknown): boolean {
   return !!file && typeof file === 'object'
     && ['prepared', 'applying'].includes(String((file as { status?: unknown }).status));
