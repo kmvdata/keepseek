@@ -5,9 +5,9 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { formatLocalTimestamp } from '../../shared/format';
 import { withPerformanceTrace, withOwnedTraceWrite, traceOwnerIndexUri, type TraceOwnership } from './performanceTrace';
-import { SessionDeletionAuthority } from '../../sessions/sessionDeletionAuthority';
-import { assertManagedStoragePath, readAssociatedJson, deleteAssociatedUri, isMissingAssociatedFile } from '../../sessions/sessionAssociatedPersistence';
+import { assertManagedStoragePath, readAssociatedJson, deleteAssociatedUri, isMissingAssociatedFile, withAssociatedSessionStoreGate } from '../../sessions/sessionAssociatedPersistence';
 import { getRuntimeIdentity } from '../../shared/runtimeIdentity';
+import { isTransientStorageError } from '../../shared/storageErrors';
 import { projectDeepSeekContentText } from '../multimodal/imageParts';
 import {
   getConfiguredInteractionTraceSettings,
@@ -114,7 +114,7 @@ export class InteractionTraceLogService {
         && typeof storedOwner.sessionId === 'string' && storedOwner.runId === traceLog.runId
         ? { root: this.globalStorageUri, sessionId: storedOwner.sessionId } : undefined;
       if (storedOwner && !owner) return;
-      await withOwnedTraceWrite(uri, traceLog.runId, owner, async () => {
+      await withTraceWriteRetry(() => withOwnedTraceWrite(uri, traceLog.runId, owner, async () => {
       const stat = await vscode.workspace.fs.stat(uri);
       if (stat.size + bytes > settings.maxFileBytes) {
         return;
@@ -128,7 +128,7 @@ export class InteractionTraceLogService {
       next.set(previous, 0);
       next.set(new TextEncoder().encode(line), previous.byteLength);
       await vscode.workspace.fs.writeFile(uri, next);
-      });
+      }));
     } catch {
       // Post-run trace updates are best-effort and must never block apply or revert actions.
     }
@@ -265,21 +265,39 @@ export class InteractionTraceCleanup {
     return (await this.indexedBases(sessionId)).length > 0;
   }
   public async cleanup(sessionId: string): Promise<{ unverifiedSources: number }> {
-    const authority = new SessionDeletionAuthority(this.root);
-    return authority.withSessionIdGate(sessionId, async () => {
-      const catalog = await (this.catalog ??= this.readCatalog());
+    const catalog = await (this.catalog ??= this.readCatalog());
+    // Wait out any ownership commit that started before the tombstone, then
+    // delete outside the gate: the tombstone stops every new trace writer.
+    const bases = await withAssociatedSessionStoreGate(this.root, 'trace-ownership', sessionId, async () => {
       const bases = new Map([...(catalog.bySession.get(sessionId) ?? []), ...await this.indexedBases(sessionId)].map(uri => [uri.toString(), uri]));
-      for (const base of bases.values()) {
-        for (const suffix of ['', '.perf-index.json', '.perf-0.jsonl', '.perf-1.jsonl', '.perf-2.jsonl', '.perf-3.jsonl']) {
-          const uri = vscode.Uri.parse(`${base.toString()}${suffix}`);
-          await assertManagedStoragePath(this.root, uri);
-          await deleteAssociatedUri(uri);
-        }
-        // Retain the content-free owner marker: external post-run callbacks have
-        // only runId/URI and still need to discover the deleted parent session.
-      }
-      return { unverifiedSources: catalog.unverifiedSources };
+      return bases;
     });
+    for (const base of bases.values()) {
+      for (const suffix of ['', '.perf-index.json', '.perf-0.jsonl', '.perf-1.jsonl', '.perf-2.jsonl', '.perf-3.jsonl']) {
+        const uri = vscode.Uri.parse(`${base.toString()}${suffix}`);
+        await assertManagedStoragePath(this.root, uri);
+        await deleteAssociatedUri(uri);
+      }
+      // Retain the content-free owner marker: external post-run callbacks have
+      // only runId/URI and still need to discover the deleted parent session.
+    }
+    return { unverifiedSources: catalog.unverifiedSources };
+  }
+}
+
+/** Diagnostics are durable evidence, but a momentarily busy storage gate is
+ * contention rather than a broken disk. Retry briefly instead of retiring the
+ * whole run log on the first transient failure. */
+async function withTraceWriteRetry(operation: () => Promise<void>): Promise<void> {
+  for (let attempt = 0; ; attempt += 1) {
+    try { return await operation(); }
+    catch (error) {
+      if (!isTransientStorageError(error) || attempt >= 3) throw error;
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 250 * 2 ** attempt);
+        timer.unref?.();
+      });
+    }
   }
 }
 
@@ -330,7 +348,8 @@ class JsonlInteractionTrace implements AgentInteractionTrace {
     const line = `${safeJsonStringify(envelope)}\n`;
     const lineBytes = Buffer.byteLength(line, 'utf8');
     this.writeQueue = this.writeQueue
-      .then(() => withOwnedTraceWrite(vscode.Uri.file(this.filePath), this.runId, this.owner, () => this.writeLine(line, lineBytes)))
+      .then(() => withTraceWriteRetry(() =>
+        withOwnedTraceWrite(vscode.Uri.file(this.filePath), this.runId, this.owner, () => this.writeLine(line, lineBytes))))
       .catch(() => {
         this.stopped = true;
       });
@@ -458,10 +477,10 @@ class WorkspaceFsJsonlInteractionTrace implements AgentInteractionTrace {
     this.content += lines.join('');
     const content = this.content;
     this.writeQueue = this.writeQueue
-      .then(() => withOwnedTraceWrite(this.fileUri, this.runId, this.owner, async () => {
+      .then(() => withTraceWriteRetry(() => withOwnedTraceWrite(this.fileUri, this.runId, this.owner, async () => {
         await vscode.workspace.fs.createDirectory(this.parentUri(this.fileUri));
         await vscode.workspace.fs.writeFile(this.fileUri, this.encoder.encode(content));
-      }))
+      })))
       .catch(() => {
         this.stopped = true;
       });

@@ -51,9 +51,13 @@ import { prepareRestrictedPythonSyntax, verifyRestrictedPythonSyntax } from './r
 import { isHistoryOriginRemoved, type HistoryTruncationScope } from '../sessions/historyTruncation';
 
 const MAX_DRAFT_RUN_HISTORY = 500;
-/** One session's shard is rewritten whole; a shard that grew past this trims its
- * oldest terminal records instead of growing without bound. */
-const DRAFT_RUN_SHARD_MAX_BYTES = 8 * 1024 * 1024;
+/** One session's shard is rewritten whole inside its gate; a 1 MiB cap keeps a
+ * single write comfortably inside the 1 s gate-hold budget even on slow shares.
+ * Oversized shards trim their oldest terminal records instead of growing. */
+const DRAFT_RUN_SHARD_MAX_BYTES = 1024 * 1024;
+/** Streaming command output is recovery state, not live UI state: the UI reads
+ * memory. Persisting it less often keeps the shard gate out of the hot path. */
+const DRAFT_RUN_OUTPUT_PERSIST_DELAY_MS = 1_500;
 const DRAFT_RUN_STORAGE_DIRS = ['draft-runs', 'v2', 'sessions'] as const;
 const DRAFT_RUN_LEGACY_FILE = 'draft-runs.json';
 /** The imported legacy file is kept for a human, never read again. */
@@ -144,8 +148,11 @@ export class DraftRunStore {
   /** Signature of the last payload written per session, so a durable barrier can
    * still catch a mutation that did not mark its session. */
   private readonly writtenSignatures = new Map<string, string>();
-  private persistenceQueue: Promise<void> = Promise.resolve();
+  /** Per-session write tails: one conversation's shard write never waits for
+   * another conversation's shard write in this process. */
+  private readonly sessionPersistence = new Map<string, Promise<void>>();
   private persistenceTimer: ReturnType<typeof setTimeout> | undefined;
+  private persistenceRetryAttempts = 0;
   private initialized = false;
   private readonly approving = new Set<string>();
   /** Current-host tombstones reject late proposal callbacks after a committed edit. */
@@ -383,6 +390,14 @@ export class DraftRunStore {
    * where it is for a human to inspect.
    */
   private async importLegacyHistory(): Promise<boolean> {
+    // Two windows can start against the same storage directory. The exclusive
+    // import gate makes exactly one of them read, write and rename the legacy
+    // document; the other sees it already gone.
+    return withAssociatedStoreGate(this.globalStorageUri, 'draft-runs-legacy', 'import',
+      () => this.importLegacyHistoryExclusive());
+  }
+
+  private async importLegacyHistoryExclusive(): Promise<boolean> {
     let content: string;
     try {
       content = new TextDecoder('utf-8', { fatal: false }).decode(await vscode.workspace.fs.readFile(this.legacyStorageUri));
@@ -726,7 +741,7 @@ export class DraftRunStore {
       proposals: [proposal], agentRunId: original.agentRunId, sessionId: original.sessionId, messageId: original.messageId
     });
     this.emitState(original);
-    await this.persistBarrier();
+    await this.persistBarrier(original.sessionId);
     return replacement;
   }
 
@@ -738,7 +753,7 @@ export class DraftRunStore {
     run.finishedAt = new Date().toISOString();
     run.updatedAt = run.finishedAt;
     this.emitState(run);
-    await this.persistBarrier();
+    await this.persistBarrier(run.sessionId);
   }
 
   /** Retire a never-started proposal without issuing any approval or permit. */
@@ -893,20 +908,27 @@ export class DraftRunStore {
     return cloneDraftRun(draftRun);
   }
 
-  public async flush(): Promise<void> {
+  public async flush(sessionId?: string): Promise<void> {
     const started = performance.now();
     // Durable barrier: a session whose stored payload no longer matches what this
     // process last wrote is written even if its mutation forgot to mark it.
-    await this.persistBarrier();
+    await this.persistBarrier(sessionId);
     const elapsed = performance.now() - started;
     if (elapsed > 1_000) diag('draft-runs:flush:slow', { ms: Math.round(elapsed) });
   }
 
   /** Everything in memory becomes durable, including a mutation that did not mark
    * its session. Every approval, dispatch and shutdown boundary uses this. */
-  private async persistBarrier(): Promise<void> {
-    this.markChangedSessions();
-    await this.persistNow();
+  private async persistBarrier(sessionId?: string): Promise<void> {
+    if (sessionId === undefined) {
+      this.markChangedSessions();
+      await this.persistNow();
+      return;
+    }
+    const pending = this.sessionPersistence.get(sessionId);
+    if (pending) await pending.catch(() => undefined);
+    this.markChangedSessions(sessionId);
+    if (this.dirtySessions.has(sessionId)) await this.drainSession(sessionId);
   }
 
   public dispose(): void {
@@ -1073,7 +1095,7 @@ export class DraftRunStore {
         draftRun.approvedAt = new Date().toISOString();
         draftRun.updatedAt = draftRun.approvedAt;
         this.emitState(draftRun);
-        await this.persistDispatchState();
+        await this.persistDispatchState(draftRun.sessionId);
 
         assertAuthorized();
         draftRun.status = 'running';
@@ -1084,7 +1106,7 @@ export class DraftRunStore {
         draftRun.startedAt = new Date().toISOString();
         draftRun.updatedAt = draftRun.startedAt;
         this.emitState(draftRun);
-        await this.persistDispatchState();
+        await this.persistDispatchState(draftRun.sessionId);
 
         await verifyScope();
         assertAuthorized();
@@ -1183,7 +1205,7 @@ export class DraftRunStore {
       draftRun.finishedAt = draftRun.status === 'pending' ? undefined : new Date().toISOString();
       draftRun.updatedAt = new Date().toISOString();
       this.emitState(draftRun);
-      try { await this.persistBarrier(); }
+      try { await this.persistBarrier(draftRun.sessionId); }
       catch (error) {
         // A write fault can also prevent saving the pause. Preserve the current
         // host's no-dispatch pause and let the caller surface the storage error.
@@ -1387,7 +1409,7 @@ export class DraftRunStore {
       sessionId,
       agentRunId: readyBatch[0]!.agentRunId,
       draftRunIds: readyBatch.map((draftRun) => draftRun.id),
-      persisted: this.persistBarrier()
+      persisted: this.persistBarrier(sessionId)
     };
   }
 
@@ -1533,7 +1555,7 @@ export class DraftRunStore {
     // Nothing of this session is left to write: its shard is the whole record.
     this.dirtySessions.delete(sessionId);
     this.writtenSignatures.delete(sessionId);
-    await this.flush();
+    await this.waitForSessionPersistence(sessionId);
     const uri = this.shardUri(sessionId);
     await assertManagedStoragePath(this.globalStorageUri, uri);
     await withAssociatedStoreGate(this.globalStorageUri, 'draft-runs', sessionShardName(sessionId), async () => {
@@ -1576,7 +1598,7 @@ export class DraftRunStore {
       delta: text,
       stream: chunk.stream
     });
-    this.schedulePersist(draftRun.sessionId);
+    this.schedulePersist(draftRun.sessionId, DRAFT_RUN_OUTPUT_PERSIST_DELAY_MS);
   }
 
   private emitState(draftRun: DraftRun): void {
@@ -1587,20 +1609,39 @@ export class DraftRunStore {
   /** Mark the shard this change belongs to. Without a session the conservative
    * answer is "everything in memory", which is always correct and only costs
    * locality. */
-  private schedulePersist(sessionId?: string): void {
+  private schedulePersist(sessionId?: string, delayMs = 250): void {
     if (sessionId === undefined) {
       for (const run of this.draftRuns.values()) this.dirtySessions.add(run.sessionId);
       for (const display of this.batchDisplays.values()) this.dirtySessions.add(display.sessionId);
     } else {
       this.dirtySessions.add(sessionId);
     }
+    this.armPersistenceTimer(delayMs);
+  }
+
+  private armPersistenceTimer(delay: number): void {
     if (this.persistenceTimer) {
       return;
     }
     this.persistenceTimer = setTimeout(() => {
       this.persistenceTimer = undefined;
-      void this.persistNow().catch(() => undefined);
-    }, 250);
+      void this.persistNow().then(() => {
+        this.persistenceRetryAttempts = 0;
+      }).catch((error: unknown) => {
+        diag('draft-runs:persist-failed', {
+          sessions: this.dirtySessions.size,
+          message: error instanceof Error ? error.message : String(error)
+        });
+        // A busy gate is contention and deserves a bounded retry. A real fault
+        // leaves the session dirty for the next explicit barrier instead of
+        // hammering the disk in the background.
+        if (isTransientStorageError(error) && this.dirtySessions.size && this.persistenceRetryAttempts < 4) {
+          const retryDelay = Math.min(1_000 * 2 ** this.persistenceRetryAttempts, 15_000);
+          this.persistenceRetryAttempts += 1;
+          this.armPersistenceTimer(retryDelay);
+        }
+      });
+    }, delay);
     this.persistenceTimer.unref?.();
   }
 
@@ -1610,17 +1651,41 @@ export class DraftRunStore {
       this.persistenceTimer = undefined;
     }
     const sessions = [...this.dirtySessions];
-    this.dirtySessions.clear();
     if (!sessions.length) {
       // Nothing changed since the last durable write: a barrier costs zero writes.
-      await this.persistenceQueue.catch(() => undefined);
+      const pending = [...this.sessionPersistence.values()];
+      if (pending.length) await Promise.allSettled(pending);
       return;
     }
-    const write = this.persistenceQueue.catch(() => undefined).then(async () => {
-      for (const sessionId of sessions) await this.persistSessionShard(sessionId);
+    const results = await Promise.allSettled(sessions.map((sessionId) => this.drainSession(sessionId)));
+    const failure = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+    if (failure) throw failure.reason; // In particular, approval persistence failure must prevent spawn.
+  }
+
+  /** One queued write for this conversation; failures put the session back so
+   * the next flush retries the actual shard instead of reporting success. */
+  private drainSession(sessionId: string): Promise<void> {
+    const previous = this.sessionPersistence.get(sessionId) ?? Promise.resolve();
+    const pending = previous.catch(() => undefined).then(async () => {
+      this.dirtySessions.delete(sessionId);
+      try {
+        await this.persistSessionShard(sessionId);
+      } catch (error) {
+        this.dirtySessions.add(sessionId);
+        throw error;
+      }
     });
-    this.persistenceQueue = write;
-    await write; // In particular, approval persistence failure must prevent spawn.
+    const tail = pending.then(() => undefined, () => undefined);
+    this.sessionPersistence.set(sessionId, tail);
+    void tail.then(() => {
+      if (this.sessionPersistence.get(sessionId) === tail) this.sessionPersistence.delete(sessionId);
+    });
+    return pending;
+  }
+
+  private async waitForSessionPersistence(sessionId: string): Promise<void> {
+    const pending = this.sessionPersistence.get(sessionId);
+    if (pending) await pending;
   }
 
   /** One session, one file: read-merge-write inside that session's own short gate. */
@@ -1711,19 +1776,26 @@ export class DraftRunStore {
   }
 
   /** Barrier safety net: compare what memory holds with what was last written. */
-  private markChangedSessions(): void {
-    const sessions = new Set<string>();
-    for (const run of this.draftRuns.values()) sessions.add(run.sessionId);
-    for (const display of this.batchDisplays.values()) sessions.add(display.sessionId);
-    for (const sessionId of sessions) {
-      const runs = this.retainSessionRuns(Array.from(this.draftRuns.values()).filter(run => run.sessionId === sessionId));
+  private markChangedSessions(sessionId?: string): void {
+    const sessions = new Set<string>(sessionId === undefined ? this.dirtySessions : [sessionId]);
+    if (sessionId === undefined) {
+      for (const run of this.draftRuns.values()) sessions.add(run.sessionId);
+      for (const display of this.batchDisplays.values()) sessions.add(display.sessionId);
+    } else {
+      const hasRecords = [...this.draftRuns.values()].some(run => run.sessionId === sessionId)
+        || [...this.batchDisplays.values()].some(display => display.sessionId === sessionId);
+      // A session that never had a shard and has no records has nothing to write.
+      if (!hasRecords && !this.writtenSignatures.has(sessionId)) return;
+    }
+    for (const owner of sessions) {
+      const runs = this.retainSessionRuns(Array.from(this.draftRuns.values()).filter(run => run.sessionId === owner));
       const retainedIds = new Set(runs.map(run => run.id));
       const displays = Array.from(this.batchDisplays.values())
-        .filter(display => display.sessionId === sessionId && display.entries.some(entry => retainedIds.has(entry.draftRunId)))
+        .filter(display => display.sessionId === owner && display.entries.some(entry => retainedIds.has(entry.draftRunId)))
         .map(display => normalizeBatchDisplay(display, this.draftRuns, false))
         .filter((display): display is DraftRunBatchDisplay => display !== undefined);
-      if (this.writtenSignatures.get(sessionId) !== localShardSignature(sessionId, runs, displays)) {
-        this.dirtySessions.add(sessionId);
+      if (this.writtenSignatures.get(owner) !== localShardSignature(owner, runs, displays)) {
+        this.dirtySessions.add(owner);
       }
     }
   }
@@ -1744,14 +1816,14 @@ export class DraftRunStore {
     }
   }
 
-  private async persistDispatchState(): Promise<void> {
-    try { await this.persistBarrier(); }
+  private async persistDispatchState(sessionId: string): Promise<void> {
+    try { await this.persistBarrier(sessionId); }
     catch (error) {
       // A draft is never spawned before its record is durable. A busy gate is
       // contention rather than a fault, so it gets exactly one more attempt.
       if (!isTransientStorageError(error)) throw new DraftRunPersistenceError(error);
       await new Promise<void>((resolve) => { const timer = setTimeout(resolve, 250); timer.unref?.(); });
-      try { await this.persistBarrier(); }
+      try { await this.persistBarrier(sessionId); }
       catch (retryError) { throw new DraftRunPersistenceError(retryError); }
     }
   }

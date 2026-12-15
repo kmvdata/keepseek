@@ -2,12 +2,11 @@ import { writeJsonAtomic } from '../../shared/atomicStorage';
 import { normalizeRunCheckpoint } from '../runCheckpoint';
 import { createHash, randomUUID } from 'node:crypto';
 import * as vscode from 'vscode';
-import { hasAssociatedDirectoryEntries } from '../../sessions/sessionAssociatedPersistence';
+import { assertManagedStoragePath, hasAssociatedDirectoryEntries, withAssociatedSessionStoreGate } from '../../sessions/sessionAssociatedPersistence';
 import { isRecord } from '../../shared/errors';
 import { normalizeSubagentRunUsageSummaryValue } from '../subagentUsageStats';
 import { SessionObjectStore } from '../../sessions/sessionObjectStore';
 import { SessionDeletionAuthority } from '../../sessions/sessionDeletionAuthority';
-import { assertManagedStoragePath } from '../../sessions/sessionAssociatedPersistence';
 import { copyPersistenceValue, snapshotCheckpoint, packPersistenceInput } from '../../sessions/persistenceSnapshot';
 import { withStorageCoordinator } from '../../shared/atomicStorage';
 import { recordLocalPerformance } from '../logging/performanceTrace';
@@ -434,15 +433,24 @@ export class SubagentStore {
   public async deleteSession(parentSessionId: string): Promise<void> {
     if (!isSafeId(parentSessionId)) throw new Error('Invalid parent session id for deletion.');
     this.deletedSessions.add(parentSessionId);
-    await this.deletionAuthority.withSessionIdGate(parentSessionId, async () => {
+    const clearMemory = () => {
       const prefix = this.getParentDirectory(parentSessionId).toString() + '/';
       for (const key of this.objectStores.keys()) if (key.startsWith(prefix)) this.objectStores.delete(key);
       for (const key of this.writers.keys()) if (key.startsWith(prefix)) this.writers.delete(key);
+    };
+    const removeTree = async () => {
       const directory = this.getParentDirectory(parentSessionId);
       await assertManagedStoragePath(this.globalStorageUri, directory);
       try { await vscode.workspace.fs.delete(directory, { recursive: true, useTrash: false }); }
       catch (error) { if (!isMissing(error)) throw error; }
-    });
+    };
+    const tombstoned = await this.deletionAuthority.isSessionIdDeleted(parentSessionId);
+    if (!tombstoned) {
+      await this.withSubagentGate(parentSessionId, async () => { clearMemory(); await removeTree(); });
+      return;
+    }
+    await this.withSubagentGate(parentSessionId, async () => { clearMemory(); });
+    await removeTree();
   }
 
   private async isDeleted(sessionId: string): Promise<boolean> {
@@ -459,11 +467,15 @@ export class SubagentStore {
   }
 
   private async withWritable<T>(sessionId: string, work: () => Promise<T>): Promise<T> {
-    return this.deletionAuthority.withSessionIdGate(sessionId, async () => {
+    return this.withSubagentGate(sessionId, async () => {
       if (this.deletedSessions.has(sessionId)) throw new Error('Session history has been deleted.');
       await this.deletionAuthority.assertSessionIdWritable(sessionId);
       return work();
     });
+  }
+
+  private withSubagentGate<T>(sessionId: string, work: () => Promise<T>): Promise<T> {
+    return withAssociatedSessionStoreGate(this.globalStorageUri, 'subagents', sessionId, work);
   }
 
   private getParentDirectory(parentSessionId: string): vscode.Uri {

@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { createHash } from 'node:crypto';
 import { describeErrorChain, GateAcquireOptions, SessionDeletionAuthority } from './sessionDeletionAuthority';
 
 /** Shared file writers and targeted recyclers take the same short cross-process
@@ -9,6 +10,19 @@ import { describeErrorChain, GateAcquireOptions, SessionDeletionAuthority } from
 export async function withAssociatedStoreGate<T>(root: vscode.Uri, store: string, scope: string,
   work: () => Promise<T>, options?: GateAcquireOptions): Promise<T> {
   return new SessionDeletionAuthority(root).withAssociatedStoreGate(store, scope, work, options);
+}
+
+/** Scope of one session's records inside a store. Hashed so a session id never
+ * shapes a gate name; every store writer and recycler of that session uses it. */
+export function associatedSessionScope(sessionId: string): string {
+  return createHash('sha256').update(sessionId).digest('hex');
+}
+
+/** One store's records for one session are the unit of cross-process exclusion.
+ * The session gate (main shard / tombstone) must never wrap a store write. */
+export function withAssociatedSessionStoreGate<T>(root: vscode.Uri, store: string, sessionId: string,
+  work: () => Promise<T>): Promise<T> {
+  return withAssociatedStoreGate(root, store, associatedSessionScope(sessionId), work, { sessionId });
 }
 
 export async function readAssociatedJson(uri: vscode.Uri): Promise<Record<string, unknown> | undefined> {

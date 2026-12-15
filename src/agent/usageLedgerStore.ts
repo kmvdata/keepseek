@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import * as vscode from 'vscode';
 import { writeJsonAtomic } from '../shared/atomicStorage';
 import { missing, SessionDeletionAuthority } from '../sessions/sessionDeletionAuthority';
-import { assertManagedStoragePath, hasAssociatedDirectoryEntries } from '../sessions/sessionAssociatedPersistence';
+import { assertManagedStoragePath, hasAssociatedDirectoryEntries, withAssociatedSessionStoreGate } from '../sessions/sessionAssociatedPersistence';
 import type { ChatSession, ProviderUsageLedger, ProviderUsageLedgerRecord } from '../shared/types';
 import { normalizeUsageLedgerRecord, summarizeUsageLedger, preferUsageLedgerRecord,
   summarizeCacheDiagnostics } from './usageLedger';
@@ -64,7 +64,7 @@ export class UsageLedgerStore {
     records: readonly ProviderUsageLedgerRecord[]
   ): Promise<{ appended: number; duplicates: number }> {
     if (!this.globalStorageUri || !sessionId.trim() || !records.length || this.deletedSessions.has(sessionId)) return { appended: 0, duplicates: 0 };
-    return await this.enqueue(sessionId, () => new SessionDeletionAuthority(this.globalStorageUri!).withSessionIdGate(sessionId, async () => {
+    return await this.enqueue(sessionId, () => this.withLedgerGate(sessionId, async () => {
       if (this.deletedSessions.has(sessionId) || await new SessionDeletionAuthority(this.globalStorageUri!).isSessionIdDeleted(sessionId)) return { appended: 0, duplicates: 0 };
       const normalized = records.map(normalizeUsageLedgerRecord).filter(
         (record): record is ProviderUsageLedgerRecord => Boolean(record)
@@ -197,15 +197,29 @@ export class UsageLedgerStore {
     this.indexes.delete(sessionId);
     await this.enqueue(sessionId, async () => {
       if (!this.globalStorageUri) return;
-      await new SessionDeletionAuthority(this.globalStorageUri).withSessionIdGate(sessionId, async () => {
-      try {
-        await assertManagedStoragePath(this.globalStorageUri!, this.sessionUri(hashText(sessionId)));
-        await vscode.workspace.fs.delete(this.sessionUri(hashText(sessionId)), { recursive: true, useTrash: false });
-      } catch (error) {
-        if (!missing(error)) throw error;
+      const tombstoned = await new SessionDeletionAuthority(this.globalStorageUri).isSessionIdDeleted(sessionId);
+      const removeTree = async () => {
+        try {
+          await assertManagedStoragePath(this.globalStorageUri!, this.sessionUri(hashText(sessionId)));
+          await vscode.workspace.fs.delete(this.sessionUri(hashText(sessionId)), { recursive: true, useTrash: false });
+        } catch (error) {
+          if (!missing(error)) throw error;
+        }
+      };
+      if (!tombstoned) {
+        await this.withLedgerGate(sessionId, removeTree);
+        return;
       }
-      });
+      await this.withLedgerGate(sessionId, async () => undefined);
+      await removeTree();
     });
+  }
+
+  /** One session's ledger buckets are the cross-process unit; the session gate
+   * protects only the main shard and deletion authority. */
+  private withLedgerGate<T>(sessionId: string, work: () => Promise<T>): Promise<T> {
+    if (!this.globalStorageUri) return work();
+    return withAssociatedSessionStoreGate(this.globalStorageUri, 'usage-ledger', sessionId, work);
   }
 
   private async readBucket(sessionId: string, bucket: number): Promise<{

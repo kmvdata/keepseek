@@ -177,8 +177,10 @@ export class GlobalSessionStorage implements ChatSessionStorageAdapter {
    * and turns a slow share into "Storage gate is busy". */
   public async saveWorkspace(workspaceScope: WorkspaceSessionScope, state: StoredWorkspaceSessionState,
     options: { selectionOnly?: boolean } = {}): Promise<void> {
-    await withStorageCoordinator(this.rootUri, async () =>
-      this.saveWorkspaceCoordinated(workspaceScope, state, options));
+    // Each session shard is serialized by its own writer lock and session gate;
+    // the workspace index and manifest have their own gates. A process-wide
+    // rootUri queue would make an unrelated conversation's save wait here.
+    await this.saveWorkspaceCoordinated(workspaceScope, state, options);
     // The workspace index is the authority for the active session; the global
     // manifest is derived from it. A selection commit therefore becomes durable
     // with the index write, and making the click wait for the derived manifest's
@@ -206,10 +208,13 @@ export class GlobalSessionStorage implements ChatSessionStorageAdapter {
   private async saveWorkspaceCoordinated(workspaceScope: WorkspaceSessionScope, state: StoredWorkspaceSessionState,
     options: { selectionOnly?: boolean } = {}): Promise<void> {
     const workspaceHash = getWorkspaceHash(workspaceScope.key);
+    const tombstones = await this.deletionAuthority.presentRecordHashes();
+    const deleted = async (workspaceKey: string, sessionId: string): Promise<boolean> =>
+      tombstones.has(createHash('sha256').update(sessionId).digest('hex')) && await this.isSessionDeleted(workspaceKey, sessionId);
     const existing = await this.readWorkspaceIndex(workspaceHash, workspaceScope);
     const entries = new Map((existing?.sessions ?? []).map((entry) => [entry.id, entry]));
     for (const summary of state.sessionSummaries ?? []) {
-      if (!summary.messageCount || summary.workspaceKey !== workspaceScope.key || await this.isSessionDeleted(summary.workspaceKey, summary.id)) continue;
+      if (!summary.messageCount || summary.workspaceKey !== workspaceScope.key || await deleted(summary.workspaceKey, summary.id)) continue;
       // `{ ...summary }` carries `isFavorite` into the index without repeating the
       // field list here.
       const previous = entries.get(summary.id);
@@ -226,7 +231,7 @@ export class GlobalSessionStorage implements ChatSessionStorageAdapter {
     const sessions: ChatSession[] = [];
     if (!options.selectionOnly) {
       for (const session of state.sessions) if (session.messages.length && session.workspaceKey === workspaceScope.key
-        && !await this.isSessionDeleted(session.workspaceKey, session.id)) sessions.push(session);
+        && !await deleted(session.workspaceKey, session.id)) sessions.push(session);
     }
     await Promise.all(sessions.map(async (session) => {
       const byteLength = await this.objects(this.getSessionUri(workspaceHash, session.id)).save(session, toSessionSummary(session));
@@ -719,11 +724,13 @@ export class GlobalSessionStorage implements ChatSessionStorageAdapter {
   }
   private async filterDeleted<T extends { id: string }>(workspaceKey: string, items: T[]): Promise<T[]> {
     const result: T[] = [];
+    const tombstones = await this.deletionAuthority.presentRecordHashes();
     for (const item of items) {
       // A session that already lists in this index has no tombstone in the
       // ordinary case. Only a tombstone that exists is read, so one unrelated
       // unreadable record can neither strip nor rewrite the whole index.
-      if (!await this.deletionAuthority.hasRecord(item.id) || !await this.isSessionDeleted(workspaceKey, item.id)) result.push(item);
+      const hash = createHash('sha256').update(item.id).digest('hex');
+      if (!tombstones.has(hash) || !await this.isSessionDeleted(workspaceKey, item.id)) result.push(item);
     }
     return result;
   }

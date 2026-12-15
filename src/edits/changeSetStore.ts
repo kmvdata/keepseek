@@ -34,6 +34,7 @@ import { createChangeSet } from './changeSet';
 import { ChangeArtifactStore } from './changeArtifactStore';
 import { getDraftEditBase, getDraftEditKind, getDraftEditResult } from './draftEdit';
 import { getConfiguredPatchSettings } from '../shared/config';
+import { isTransientStorageError } from '../shared/storageErrors';
 
 type Translator = (key: string, values?: Record<string, string | number>) => string;
 type ChangeSetTraceHandler = (changeSet: ChangeSet, event: Record<string, unknown>) => void;
@@ -111,13 +112,13 @@ export class ChangeSetStore {
   private storageIndex: ChangeSetStorageIndex = { version: 4, entries: [] };
   private readonly artifactStore: ChangeArtifactStore;
   private readonly loadedSessionIds = new Set<string>();
-  private persistenceError?: unknown;
-  private persistenceQueue: Promise<void> = Promise.resolve();
-  private persistenceScheduled = false;
-  private persistenceSequence = 0;
-  /** Errors of the operations queued so far, keyed by their sequence, so a
-   * caller flushes only its own batch and never throws another session's error. */
-  private readonly persistenceFailures = new Map<number, unknown>();
+  /** Per-session write tails. A record belongs to exactly one session, so two
+   * conversations must never wait on each other's persistence. */
+  private readonly sessionPersistence = new Map<string, Promise<void>>();
+  private readonly scheduledFlushes = new Set<string>();
+  private readonly failedSessions = new Set<string>();
+  private readonly retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly retryAttempts = new Map<string, number>();
   /** Digest of the payload last written per record: steady-state writes touch only
    * what changed. */
   private readonly persistedRecordDigests = new Map<string, string>();
@@ -170,35 +171,50 @@ export class ChangeSetStore {
   }
 
   /**
-   * Waits for the operations queued before this call only.
+   * Drain one conversation's own writes.
    *
-   * The old version drained the shared queue in a `do...while` loop, so one slow
-   * write for an unrelated session could hold this caller for as long as that
-   * write took, and then throw *its* error at this caller. A flush is a promise
-   * about this caller's own work.
+   * Waiting for the queue was not enough: a failed flush removes its error
+   * record, so a later barrier used to report success while the records were
+   * still only in memory. Every call now triggers a fresh digest-compared
+   * flush pass of that conversation's dirty records.
    */
-  public async flush(): Promise<void> {
+  public async flushPending(sessionId: string): Promise<void> {
     const started = performance.now();
-    const boundary = this.persistenceSequence;
-    await this.persistenceQueue.catch(() => undefined);
-    let failure: unknown;
-    for (const [sequence, error] of [...this.persistenceFailures]) {
-      if (sequence > boundary) continue;
-      this.persistenceFailures.delete(sequence);
-      failure ??= error;
-    }
+    await this.flushSession(sessionId);
     const elapsed = performance.now() - started;
-    if (elapsed > 1_000) diag('change-sets:flush:slow', { ms: Math.round(elapsed), boundary });
-    if (failure !== undefined) throw failure;
+    if (elapsed > 1_000) diag('change-sets:flush:slow', { ms: Math.round(elapsed), sessionId: sessionId.slice(0, 8) });
   }
 
-  /** Startup/shutdown barrier: the whole queue and its first error. */
+  /** Shutdown/startup barrier over every conversation this process knows about. */
+  public async flush(): Promise<void> {
+    const started = performance.now();
+    const sessions = new Set<string>([
+      ...this.sessionPersistence.keys(),
+      ...this.scheduledFlushes,
+      ...this.failedSessions,
+      ...[...this.changeSets.values(), ...this.historicalChangeSets.values()].map((changeSet) => changeSet.sessionId)
+    ]);
+    for (const sessionId of sessions) await this.flushSession(sessionId);
+    const elapsed = performance.now() - started;
+    if (elapsed > 1_000) diag('change-sets:flush:slow', { ms: Math.round(elapsed), all: true });
+  }
+
+  /** Startup/shutdown barrier under its explicit name. */
   public async flushAll(): Promise<void> {
-    await this.persistenceQueue.catch(() => undefined);
-    if (this.persistenceError === undefined) return;
-    const error = this.persistenceError;
-    this.persistenceError = undefined;
-    throw error;
+    await this.flush();
+  }
+
+  private async flushSession(sessionId: string): Promise<void> {
+    const pending = this.sessionPersistence.get(sessionId);
+    if (pending) await pending.catch(() => undefined);
+    try {
+      await this.enqueueSessionPersistence(sessionId, () => this.flushDirtyRecords(sessionId));
+      this.failedSessions.delete(sessionId);
+      this.clearSessionRetry(sessionId);
+    } catch (error) {
+      this.failedSessions.add(sessionId);
+      throw error;
+    }
   }
 
   public add(changeSet: ChangeSet): ChangeSet | undefined {
@@ -227,7 +243,7 @@ export class ChangeSetStore {
         });
       }
       if (result.changed) {
-        this.schedulePersist();
+        this.schedulePersist(existing.sessionId || changeSet.sessionId);
       }
       this.supersedeStaleDrafts(existing.sessionId);
       return cloneChangeSet(existing);
@@ -247,7 +263,7 @@ export class ChangeSetStore {
       operationSummary: registered.operationSummary
     });
     this.supersedeStaleDrafts(registered.sessionId);
-    this.schedulePersist();
+    this.schedulePersist(registered.sessionId);
     return hasActiveHistory(registered) ? cloneChangeSet(registered) : undefined;
   }
 
@@ -447,7 +463,7 @@ export class ChangeSetStore {
         changed = true;
       }
     }
-    if (changed) this.schedulePersist();
+    if (changed) this.schedulePersist(sessionId);
   }
 
   /** Detach origin-owned records without changing the execution facts or journals. */
@@ -471,7 +487,7 @@ export class ChangeSetStore {
     }
     // Re-enqueue on an idempotent retry too: the earlier write may have failed
     // after the in-memory marker was installed.
-    if (affected.length) this.schedulePersist();
+    if (affected.length) this.schedulePersist(scope.sessionId);
     return affected.flatMap(changeSet => [changeSet.id, ...changeSet.files.map(file => file.id)]);
   }
 
@@ -810,7 +826,7 @@ export class ChangeSetStore {
       editId: found.edit.id,
       label: found.edit.label
     });
-    this.schedulePersist();
+    this.schedulePersist(found.changeSet.sessionId);
     return true;
   }
 
@@ -830,7 +846,7 @@ export class ChangeSetStore {
       label: found.edit.label
     });
     this.compactTerminalChangeSet(found.changeSet);
-    this.schedulePersist();
+    this.schedulePersist(found.changeSet.sessionId);
     return true;
   }
 
@@ -860,7 +876,7 @@ export class ChangeSetStore {
       changeSetId: changeSet.id
     });
     this.compactTerminalChangeSet(changeSet);
-    this.schedulePersist();
+    this.schedulePersist(changeSet.sessionId);
     return true;
   }
 
@@ -902,7 +918,7 @@ export class ChangeSetStore {
     if ([...this.changeSets.values()].some(changeSet => changeSet.sessionId === sessionId
       && changeSet.files.some(file => this.activeEditOperations.has(file.id)))) throw new Error('Session file operation is still in use.');
     this.clearSession(sessionId);
-    await this.flush();
+    await this.flushPending(sessionId);
     await deleteStoredChangeSetsForSession(this.globalStorageUri, sessionId);
     this.storageIndex.entries = this.storageIndex.entries.filter(entry => entry.sessionId !== sessionId);
   }
@@ -927,7 +943,7 @@ export class ChangeSetStore {
         this.historicalChangeSets.delete(changeSetId);
       }
     }
-    this.schedulePersist();
+    this.schedulePersist(sessionId);
     this.scheduleArtifactGarbageCollection();
   }
 
@@ -957,7 +973,7 @@ export class ChangeSetStore {
       }
     }
     if (changed) {
-      this.schedulePersist();
+      this.schedulePersist(sessionId);
     }
   }
 
@@ -1298,7 +1314,7 @@ export class ChangeSetStore {
       });
       this.compactTerminalChangeSet(changeSet);
     }
-    if (changed.size) this.schedulePersist();
+    if (changed.size) this.schedulePersist(sessionId);
     return changed.size > 0;
   }
 
@@ -1331,19 +1347,42 @@ export class ChangeSetStore {
     this.scheduleArtifactGarbageCollection();
   }
 
-  private schedulePersist(): void {
-    if (this.persistenceScheduled) return;
-    this.persistenceScheduled = true;
-    void this.enqueuePersistence(async () => {
-      this.persistenceScheduled = false;
-      await this.flushDirtyRecords();
-    }).catch(() => undefined);
+  /**
+   * Queue a digest-compared write for one conversation. Without a session the
+   * call conservatively marks every record currently in memory.
+   */
+  private schedulePersist(sessionId?: string): void {
+    if (sessionId === undefined) {
+      for (const changeSet of this.changeSets.values()) this.schedulePersist(changeSet.sessionId);
+      for (const changeSet of this.historicalChangeSets.values()) this.schedulePersist(changeSet.sessionId);
+      for (const failed of this.failedSessions) this.schedulePersist(failed);
+      return;
+    }
+    if (this.scheduledFlushes.has(sessionId)) return;
+    this.scheduledFlushes.add(sessionId);
+    void this.enqueueSessionPersistence(sessionId, async () => {
+      this.scheduledFlushes.delete(sessionId);
+      await this.flushDirtyRecords(sessionId);
+      this.failedSessions.delete(sessionId);
+      this.clearSessionRetry(sessionId);
+    }).catch((error: unknown) => {
+      this.failedSessions.add(sessionId);
+      this.scheduleSessionRetry(sessionId, error);
+      diag('change-sets:persist-failed', {
+        sessionId: sessionId.slice(0, 8),
+        message: error instanceof Error ? error.message : String(error)
+      });
+    });
   }
 
-  private async persistShardedNow(): Promise<void> {
-    await this.enqueuePersistence(async () => {
-      await this.flushDirtyRecords();
-    });
+  private async persistShardedNow(sessionId?: string): Promise<void> {
+    if (sessionId !== undefined) {
+      await this.enqueueSessionPersistence(sessionId, () => this.flushDirtyRecords(sessionId));
+      return;
+    }
+    const sessions = new Set([...this.changeSets.values(), ...this.historicalChangeSets.values()]
+      .map((changeSet) => changeSet.sessionId));
+    for (const owner of sessions) await this.enqueueSessionPersistence(owner, () => this.flushDirtyRecords(owner));
   }
 
   /**
@@ -1355,27 +1394,42 @@ export class ChangeSetStore {
    * history trimming, but nothing reaches the disk unless its bytes differ from
    * what this process last wrote.
    */
-  private async flushDirtyRecords(): Promise<void> {
-    const snapshot = this.captureShardedSnapshot();
+  private async flushDirtyRecords(sessionId?: string): Promise<void> {
+    const snapshot = this.captureShardedSnapshot(sessionId);
     const checkpointById = new Map(snapshot.checkpoints.map((checkpoint) => [checkpoint.id, checkpoint]));
+    const written: Array<{ id: string; digest: string }> = [];
+    const indexEntries: ChangeSetIndexEntry[] = [];
     for (const changeSet of snapshot.changeSets) {
       const checkpoints = changeSet.files
         .map((file) => file.checkpointId ? checkpointById.get(file.checkpointId) : undefined)
         .filter((checkpoint): checkpoint is ChangeCheckpoint => Boolean(checkpoint));
       const digest = recordDigest(changeSet, checkpoints);
       if (this.persistedRecordDigests.get(changeSet.id) === digest) continue;
-      if (await this.isSessionTombstoned(changeSet)) continue;
+      if (await this.isSessionTombstoned(changeSet)) {
+        // A committed tombstone is authoritative and permanent; the record is
+        // gone, so there is nothing left to write and no reason to recheck it.
+        this.persistedRecordDigests.set(changeSet.id, digest);
+        continue;
+      }
       const entry = await this.writeRuntimeRecord(changeSet, checkpoints);
-      if (entry) await this.commitIncrementalIndexEntry(entry);
-      this.persistedRecordDigests.set(changeSet.id, digest);
+      if (entry) indexEntries.push(entry);
+      written.push({ id: changeSet.id, digest });
     }
     for (const changeSet of snapshot.history) {
       const digest = recordDigest(changeSet, []);
       if (this.persistedRecordDigests.get(changeSet.id) === digest) continue;
-      if (await this.isSessionTombstoned(changeSet)) continue;
-      await this.writeHistoryRecord(changeSet);
-      this.persistedRecordDigests.set(changeSet.id, digest);
+      if (await this.isSessionTombstoned(changeSet)) {
+        this.persistedRecordDigests.set(changeSet.id, digest);
+        continue;
+      }
+      const entry = await this.writeHistoryRecord(changeSet);
+      if (entry) indexEntries.push(entry);
+      written.push({ id: changeSet.id, digest });
     }
+    // Records are durable before their index links. If the index write fails,
+    // none of the digests are committed, so the next flush retries both.
+    if (indexEntries.length) await this.commitIncrementalIndexEntries(indexEntries);
+    for (const record of written) this.persistedRecordDigests.set(record.id, record.digest);
   }
 
   /** The loaded bytes are what is on disk: seed the comparison basis so a freshly
@@ -1393,31 +1447,39 @@ export class ChangeSetStore {
     }
   }
 
-  private captureShardedSnapshot(): {
+  private captureShardedSnapshot(sessionId?: string): {
     changeSets: ChangeSet[];
     history: WebviewChangeSet[];
     checkpoints: ChangeCheckpoint[];
     loadedSessionIds: Set<string>;
   } {
-    const changeSets = Array.from(this.changeSets.values()).filter(requiresRuntimeState).map(cloneChangeSet);
+    const changeSets = Array.from(this.changeSets.values())
+      .filter(requiresRuntimeState)
+      .filter((changeSet) => sessionId === undefined || changeSet.sessionId === sessionId)
+      .map(cloneChangeSet);
     const historyById = new Map(this.historicalChangeSets);
     for (const changeSet of this.changeSets.values()) {
       if (requiresRuntimeState(changeSet)) historyById.delete(changeSet.id);
       else historyById.set(changeSet.id, toWebviewChangeSet(changeSet));
     }
-    const history = Array.from(historyById.values())
+    const selectedHistory = Array.from(historyById.values())
+      .filter((changeSet) => sessionId === undefined || changeSet.sessionId === sessionId)
       .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
       .slice(0, MAX_COMPACT_HISTORY_CHANGE_SETS)
       .map(cloneWebviewChangeSet);
-    this.historicalChangeSets.clear();
-    for (const changeSet of history) this.historicalChangeSets.set(changeSet.id, changeSet);
+    // One conversation's flush must not compact away another conversation's
+    // in-memory history (which may still be dirty and waiting for its own write).
+    if (sessionId === undefined) {
+      this.historicalChangeSets.clear();
+      for (const changeSet of selectedHistory) this.historicalChangeSets.set(changeSet.id, changeSet);
+    }
     const checkpointIds = new Set(changeSets.flatMap((changeSet) => changeSet.files
       .map((file) => file.checkpointId).filter((id): id is string => Boolean(id))));
     const checkpoints = Array.from(this.checkpoints.values())
       .filter((checkpoint) => checkpointIds.has(checkpoint.id)).map((checkpoint) => ({ ...checkpoint }));
     return {
       changeSets,
-      history,
+      history: selectedHistory,
       checkpoints,
       loadedSessionIds: new Set(this.loadedSessionIds)
     };
@@ -1425,7 +1487,7 @@ export class ChangeSetStore {
 
   private async persistJournalIncremental(changeSet: ChangeSet, checkpoint: ChangeCheckpoint): Promise<void> {
     const stored = { changeSet: cloneChangeSet(changeSet), checkpoint: { ...checkpoint } };
-    await this.enqueuePersistence(async () => {
+    await this.enqueueSessionPersistence(stored.changeSet.sessionId, async () => {
       if (await this.isSessionTombstoned(stored.changeSet)) return;
       // The checkpoint is committed before its owning runtime shard. The
       // prepared callback cannot return (and mutation cannot begin) until both
@@ -1454,7 +1516,7 @@ export class ChangeSetStore {
       .map((file) => file.checkpointId ? this.checkpoints.get(file.checkpointId) : undefined)
       .filter((checkpoint): checkpoint is ChangeCheckpoint => Boolean(checkpoint))
       .map((checkpoint) => ({ ...checkpoint }));
-    await this.enqueuePersistence(async () => {
+    await this.enqueueSessionPersistence(storedChangeSet.sessionId, async () => {
       if (await this.isSessionTombstoned(storedChangeSet)) return;
       const entry = await this.writeRuntimeRecord(storedChangeSet, checkpoints);
       if (entry) await this.commitIncrementalIndexEntry(entry);
@@ -1464,9 +1526,10 @@ export class ChangeSetStore {
 
   private async persistTerminalHistoryIncremental(changeSet: ChangeSet): Promise<void> {
     const stored = cloneWebviewChangeSet(toWebviewChangeSet(changeSet));
-    await this.enqueuePersistence(async () => {
+    await this.enqueueSessionPersistence(stored.sessionId, async () => {
       if (await this.isSessionTombstoned({ sessionId: stored.sessionId })) return;
-      await this.writeHistoryRecord(stored);
+      const entry = await this.writeHistoryRecord(stored);
+      if (entry) await this.commitIncrementalIndexEntry(entry);
       this.persistedRecordDigests.set(stored.id, recordDigest(stored, []));
     });
   }
@@ -1499,7 +1562,7 @@ export class ChangeSetStore {
     });
   }
 
-  private async writeHistoryRecord(changeSet: WebviewChangeSet): Promise<void> {
+  private async writeHistoryRecord(changeSet: WebviewChangeSet): Promise<ChangeSetIndexEntry | undefined> {
     const written = await this.withSessionStoreGate(changeSet.sessionId, async () => {
       if (await this.isSessionTombstoned(changeSet)) return false;
       await writeJsonAtomic(
@@ -1508,16 +1571,15 @@ export class ChangeSetStore {
       );
       return true;
     });
-    if (!written) return;
-    // Outside the gate: the index is a cache and last writer wins.
-    await this.commitIncrementalIndexEntry({
+    if (!written) return undefined;
+    return {
       id: changeSet.id,
       sessionId: changeSet.sessionId,
       kind: 'history',
       storageFile: `history/${fileNameForId(changeSet.id)}`,
       checkpointIds: [],
       updatedAt: changeSet.updatedAt
-    });
+    };
   }
 
   /** Undefined when the stored link already matches, so a rewrite writes no index. */
@@ -1536,25 +1598,65 @@ export class ChangeSetStore {
   }
 
   private async commitIncrementalIndexEntry(entry: ChangeSetIndexEntry): Promise<void> {
-    const latest = await this.readShardedIndex() ?? this.storageIndex;
-    const index: ChangeSetStorageIndex = {
-      version: 4,
-      entries: dedupeIndexEntries([...latest.entries.filter((item) => item.id !== entry.id), entry])
-    };
-    await writeJsonAtomic(this.indexUri, index);
-    this.storageIndex = index;
+    await this.commitIncrementalIndexEntries([entry]);
   }
 
-  private enqueuePersistence(operation: () => Promise<void>): Promise<void> {
-    // In-process sequencing only: the cross-process scope of a write is the
-    // session whose records it touches, taken inside the operation.
-    const sequence = ++this.persistenceSequence;
-    const pending = this.persistenceQueue.then(operation);
-    this.persistenceQueue = pending.then(
-      () => { this.persistenceFailures.delete(sequence); },
-      (error: unknown) => { this.persistenceFailures.set(sequence, error); this.persistenceError = error; }
-    );
+  /**
+   * The change-set index is one shared document across every conversation and
+   * workspace. Its read-merge-write therefore has its own gate, never the
+   * record-scope gate (the two must not be held together).
+   */
+  private async commitIncrementalIndexEntries(entries: readonly ChangeSetIndexEntry[]): Promise<void> {
+    if (!entries.length) return;
+    await withAssociatedStoreGate(this.globalStorageUri, 'change-sets-index', 'global', async () => {
+      const latest = await this.readShardedIndex() ?? this.storageIndex;
+      const byId = new Map(latest.entries.map((entry) => [entry.id, entry]));
+      for (const entry of entries) byId.set(entry.id, entry);
+      const index: ChangeSetStorageIndex = {
+        version: 4,
+        entries: dedupeIndexEntries([...byId.values()])
+      };
+      await writeJsonAtomic(this.indexUri, index);
+      this.storageIndex = index;
+    });
+  }
+
+  /** In-process sequencing for one conversation only. The cross-process scope
+   * of a write is the session whose records it touches, taken inside the
+   * operation; a failure resolves the tail so later work can retry. */
+  private enqueueSessionPersistence<T>(sessionId: string, operation: () => Promise<T>): Promise<T> {
+    const previous = this.sessionPersistence.get(sessionId) ?? Promise.resolve();
+    const pending = previous.catch(() => undefined).then(operation);
+    const tail = pending.then(() => undefined, () => undefined);
+    this.sessionPersistence.set(sessionId, tail);
+    void tail.then(() => {
+      if (this.sessionPersistence.get(sessionId) === tail) this.sessionPersistence.delete(sessionId);
+    });
     return pending;
+  }
+
+  private hasPendingPersistence(): boolean {
+    return this.sessionPersistence.size > 0 || this.scheduledFlushes.size > 0 || this.retryTimers.size > 0;
+  }
+
+  private scheduleSessionRetry(sessionId: string, error: unknown): void {
+    if (!isTransientStorageError(error) || this.retryTimers.has(sessionId)) return;
+    const attempt = this.retryAttempts.get(sessionId) ?? 0;
+    if (attempt >= 4) return;
+    this.retryAttempts.set(sessionId, attempt + 1);
+    const timer = setTimeout(() => {
+      this.retryTimers.delete(sessionId);
+      this.schedulePersist(sessionId);
+    }, Math.min(1_000 * 2 ** attempt, 15_000));
+    timer.unref?.();
+    this.retryTimers.set(sessionId, timer);
+  }
+
+  private clearSessionRetry(sessionId: string): void {
+    const timer = this.retryTimers.get(sessionId);
+    if (timer) clearTimeout(timer);
+    this.retryTimers.delete(sessionId);
+    this.retryAttempts.delete(sessionId);
   }
 
   /** One session's shard is the only cross-process scope a write needs. */
@@ -1625,7 +1727,18 @@ export class ChangeSetStore {
     }
     if (changed) {
       index.entries = dedupeIndexEntries(index.entries);
-      await writeJsonAtomic(this.indexUri, index);
+      let merged = index;
+      await withAssociatedStoreGate(this.globalStorageUri, 'change-sets-index', 'global', async () => {
+        const latest = await this.readShardedIndex() ?? { version: 4, entries: [] };
+        const byId = new Map(latest.entries.map((entry) => [entry.id, entry]));
+        // Startup repair adds discovered links; it must not overwrite links a
+        // concurrently running window committed while this scan was in flight.
+        for (const entry of index.entries) if (!byId.has(entry.id)) byId.set(entry.id, entry);
+        merged = { version: 4, entries: dedupeIndexEntries([...byId.values()]) };
+        await writeJsonAtomic(this.indexUri, merged);
+        this.storageIndex = merged;
+      });
+      index = merged;
     }
     return index;
   }
@@ -1677,7 +1790,7 @@ export class ChangeSetStore {
       }
       if (changed) this.updateChangeSetStatus(changeSet);
     }
-    if (changed) await this.persistShardedNow();
+    if (changed) await this.persistShardedNow(sessionId);
   }
 
   private scheduleArtifactGarbageCollection(): void {
@@ -1705,7 +1818,7 @@ export class ChangeSetStore {
    * way, which is all the old queue provided. */
   private async garbageCollectArtifactsOutsideGate(): Promise<void> {
     if (this.artifactGcRunning) return;
-    if (this.activeEditOperations.size || this.persistenceScheduled) {
+    if (this.activeEditOperations.size || this.hasPendingPersistence()) {
       this.scheduleArtifactGarbageCollection();
       return;
     }
@@ -1727,7 +1840,7 @@ export class ChangeSetStore {
     // tries again.
     const deadline = Date.now() + ARTIFACT_GC_SCAN_BUDGET_MS;
     const shouldAbort = () => this.activeEditOperations.size > 0
-      || this.persistenceScheduled || Date.now() > deadline;
+      || this.hasPendingPersistence() || Date.now() > deadline;
     const liveCheckpointIds = new Set(index.entries.flatMap((entry) => entry.checkpointIds));
     for (const file of await listJsonFiles(this.checkpointsUri)) {
       if (shouldAbort()) { this.scheduleArtifactGarbageCollection(); return; }
@@ -2070,8 +2183,36 @@ export async function deleteStoredChangeSetsForSession(root: vscode.Uri, session
   // step is the last writer of these shards: it waits for the batch to stop
   // before anything is removed.
   await settleOwnedChangeSetsForDeletion(directory, sessionId);
-  // Phase 3 — one short gate: re-verify ownership, commit the index, unlink shards.
-  await withAssociatedStoreGate(root, 'change-sets', scope, async () => {
+  // Phase 3 — discover and verify owned shards outside every gate. The tombstone
+  // is already durable, so no writer can add records for this session anymore;
+  // a second reclaimer only deletes the same files.
+  const currentValue = await readAssociatedJson(indexUri);
+  if (currentValue && (currentValue.version !== 4 || !Array.isArray(currentValue.entries))) throw new Error('ChangeSet index is damaged.');
+  const currentRaw = currentValue?.entries as unknown[] ?? [];
+  const currentEntries = currentRaw.map(normalizeIndexEntry).filter((entry): entry is ChangeSetIndexEntry => !!entry);
+  if (currentEntries.length !== currentRaw.length) throw new Error('ChangeSet index ownership is damaged.');
+  const owned = await collectOwnedChangeSets(root, directory, sessionId, currentEntries);
+  const retainedCheckpoints = new Set(currentEntries.filter(entry => entry.sessionId !== sessionId)
+    .flatMap(entry => entry.checkpointIds));
+  // An index link alone cannot prove that a corrupt collision names the target's
+  // shard. Verify every existing generated shard before unlinking (outside gates).
+  for (const entry of owned.values()) {
+    const stored = await readAssociatedJson(vscode.Uri.joinPath(directory, entry.kind, fileNameForId(entry.id)));
+    const record = stored?.changeSet;
+    if (stored && (!record || typeof record !== 'object' || (record as ChangeSet).id !== entry.id
+      || (record as ChangeSet).sessionId !== sessionId)) throw new Error('ChangeSet owner identity changed.');
+    for (const checkpointId of entry.checkpointIds) if (!retainedCheckpoints.has(checkpointId)) {
+      const checkpoint = await readAssociatedJson(vscode.Uri.joinPath(directory, 'checkpoints', fileNameForId(checkpointId)));
+      const record = checkpoint?.checkpoint;
+      if (checkpoint && (!record || typeof record !== 'object' || (record as ChangeCheckpoint).id !== checkpointId
+        || (record as ChangeCheckpoint).changeSetId !== entry.id)) throw new Error('Checkpoint owner identity changed.');
+    }
+  }
+  // Phase 4 — index removal under the dedicated index gate only. Re-reading the
+  // latest index merges concurrent updates from other sessions and workspace
+  // scopes; the marker identity decides which reclaimer owns the removal.
+  let claimed = false;
+  await withAssociatedStoreGate(root, 'change-sets-index', 'global', async () => {
     const marker = await readAssociatedJson(markerUri);
     // A second window took over this reclamation; it will finish the same work.
     if (!marker || marker.operationId !== operationId) return;
@@ -2080,31 +2221,21 @@ export async function deleteStoredChangeSetsForSession(root: vscode.Uri, session
     const rawEntries = value?.entries as unknown[] ?? [];
     const entries = rawEntries.map(normalizeIndexEntry).filter((entry): entry is ChangeSetIndexEntry => !!entry);
     if (entries.length !== rawEntries.length) throw new Error('ChangeSet index ownership is damaged.');
-    const owned = await collectOwnedChangeSets(root, directory, sessionId, entries);
-    const retained = entries.filter(entry => entry.sessionId !== sessionId);
-    const retainedCheckpoints = new Set(retained.flatMap(entry => entry.checkpointIds));
-    // An index link alone cannot prove that a corrupt collision names the
-    // target's shard. Verify every existing generated shard before unlinking.
-    for (const entry of owned.values()) {
-      const stored = await readAssociatedJson(vscode.Uri.joinPath(directory, entry.kind, fileNameForId(entry.id)));
-      const record = stored?.changeSet;
-      if (stored && (!record || typeof record !== 'object' || (record as ChangeSet).id !== entry.id
-        || (record as ChangeSet).sessionId !== sessionId)) throw new Error('ChangeSet owner identity changed.');
-      for (const checkpointId of entry.checkpointIds) if (!retainedCheckpoints.has(checkpointId)) {
-        const checkpoint = await readAssociatedJson(vscode.Uri.joinPath(directory, 'checkpoints', fileNameForId(checkpointId)));
-        const record = checkpoint?.checkpoint;
-        if (checkpoint && (!record || typeof record !== 'object' || (record as ChangeCheckpoint).id !== checkpointId
-          || (record as ChangeCheckpoint).changeSetId !== entry.id)) throw new Error('Checkpoint owner identity changed.');
-      }
-    }
     if (value) await writeJsonAtomic(indexUri, { ...value, entries: rawEntries.filter(raw => normalizeIndexEntry(raw)!.sessionId !== sessionId) });
-    for (const entry of owned.values()) {
-      await deleteAssociatedUri(vscode.Uri.joinPath(directory, entry.kind, fileNameForId(entry.id)));
-      for (const checkpointId of entry.checkpointIds) if (!retainedCheckpoints.has(checkpointId)) {
-        await deleteAssociatedUri(vscode.Uri.joinPath(directory, 'checkpoints', fileNameForId(checkpointId)));
-      }
+    claimed = true;
+  });
+  if (!claimed) return;
+  // Phase 5 — unlink outside every gate. Deletion is idempotent for missing files.
+  for (const entry of owned.values()) {
+    await deleteAssociatedUri(vscode.Uri.joinPath(directory, entry.kind, fileNameForId(entry.id)));
+    for (const checkpointId of entry.checkpointIds) if (!retainedCheckpoints.has(checkpointId)) {
+      await deleteAssociatedUri(vscode.Uri.joinPath(directory, 'checkpoints', fileNameForId(checkpointId)));
     }
-    await deleteAssociatedUri(markerUri);
+  }
+  // Phase 6 — only the current marker owner removes its marker.
+  await withAssociatedStoreGate(root, 'change-sets', scope, async () => {
+    const marker = await readAssociatedJson(markerUri);
+    if (marker?.operationId === operationId) await deleteAssociatedUri(markerUri);
   }, { sessionId });
 }
 

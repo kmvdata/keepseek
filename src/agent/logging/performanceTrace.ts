@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import * as vscode from 'vscode';
 import { writeJsonAtomic } from '../../shared/atomicStorage';
 import { SessionDeletionAuthority } from '../../sessions/sessionDeletionAuthority';
-import { assertManagedStoragePath, readAssociatedJson } from '../../sessions/sessionAssociatedPersistence';
+import { assertManagedStoragePath, readAssociatedJson, withAssociatedSessionStoreGate } from '../../sessions/sessionAssociatedPersistence';
 import type { AgentInteractionTrace, InteractionTraceEvent } from './interactionTrace';
 
 export interface TraceOwnership { root: vscode.Uri; sessionId: string; }
@@ -50,7 +50,8 @@ export async function withOwnedTraceWrite<T>(base: vscode.Uri, runId: string, ow
   const key = ownershipKey(owner, runId);
   const gateCommit = owner.root.scheme === 'file' && !ownedRuns.has(key);
   if (gateCommit) {
-    await authority.withSessionIdGate(owner.sessionId, async () => {
+    await withAssociatedSessionStoreGate(owner.root, 'trace-ownership', owner.sessionId, async () => {
+      await authority.assertSessionIdWritable(owner.sessionId);
       await commitOwnership();
       ownedRuns.add(key);
     });

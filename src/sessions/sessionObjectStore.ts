@@ -271,16 +271,13 @@ export class SessionObjectStore {
     // Child stores have their own parent gate. Only canonical main shards infer
     // the global deletion domain from their fixed Store-owned location.
     const canonical = /\/chat-sessions\/v2\/workspaces\/[a-f0-9]{32}\/sessions\/[a-f0-9]{32}\.json$/u.test(this.shard.path);
-    if (canonical && this.shard.scheme === 'file') {
-      const authority = new SessionDeletionAuthority(vscode.Uri.joinPath(this.shard, '..', '..', '..', '..', '..', '..'));
-      return authority.withSessionGate(session.workspaceKey, session.id, async () => {
-        await authority.assertWritable(session.workspaceKey, session.id);
-        return this.saveUnderWriter(session, summary, scope);
-      });
-    }
-    return this.saveUnderWriter(session, summary, scope);
+    const authority = canonical && this.shard.scheme === 'file'
+      ? new SessionDeletionAuthority(vscode.Uri.joinPath(this.shard, '..', '..', '..', '..', '..', '..'))
+      : undefined;
+    return this.saveUnderWriter(session, summary, scope, authority);
   }
-  private async saveUnderWriter(session: ChatSession, summary?: unknown, scope?: { sessionId: string; taskId?: string; childId?: string }): Promise<number> {
+  private async saveUnderWriter(session: ChatSession, summary?: unknown, scope?: { sessionId: string; taskId?: string; childId?: string },
+    authority?: SessionDeletionAuthority): Promise<number> {
     const started = performance.now(), bytesBefore = this.writeBytes, objectsBefore = this.writeObjects;
     const visitsBefore = this.nodeVisits, hashBefore = this.hashMs, ioBefore = this.objectIoMs;
     return this.withWriterLock(async () => {
@@ -330,7 +327,17 @@ export class SessionObjectStore {
 
         ...(summary ? { summary, summaryHash: digest(JSON.stringify(summary)) } : {}) };
       const encoded = performance.now();
-      await writeJsonAtomic(this.shard, manifest, { durable: true });
+      // Object encoding and content-addressed writes stay outside the session
+      // gate; only the tombstone check and the manifest switch need deletion
+      // exclusion. The writer lock still serializes every writer of this shard.
+      if (authority) {
+        await authority.withSessionGate(session.workspaceKey, session.id, async () => {
+          await authority.assertWritable(session.workspaceKey, session.id);
+          await writeJsonAtomic(this.shard, manifest, { durable: true });
+        });
+      } else {
+        await writeJsonAtomic(this.shard, manifest, { durable: true });
+      }
       this.revision = manifest.revision;
       messages.forEach((message, index) => {
         const entry = entries[index];

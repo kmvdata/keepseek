@@ -371,9 +371,6 @@ const APPROVE_ALL_LIVE_RUN_RETRY_MS = 5_000;
  * 1/2/4/8/15/30 s, then every 30 s, for at most eight attempts. */
 const DEFERRED_PERSIST_DELAYS_MS: readonly number[] = [1_000, 2_000, 4_000, 8_000, 15_000, 30_000];
 const DEFERRED_PERSIST_MAX_ATTEMPTS = 8;
-/** Main state may not be deferred: retry a busy gate briefly, then fail closed.
- * A stale checkpoint would let an already finished tool run again. */
-const MAIN_STATE_RETRY_DELAYS_MS: readonly number[] = [250, 750, 2_000];
 /** Stores whose writes only delay operability, never the round itself. */
 type DeferredPersistStore = 'change-set' | 'draft-run';
 /** What one session contributed to a project-wide approve-all pass. */
@@ -904,11 +901,10 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       this.draftRuns.rejectPendingForSession(sessionId);
     }
     // Stop must never fail because a gate is momentarily busy.
-    await this.persistSecondary(sessionId, 'change-set', () => this.changeSets.flush());
-    await this.persistSecondary(sessionId, 'draft-run', () => this.draftRuns.flush());
-    // A stopped session owns no retry schedule any more; both stores keep their
-    // own debounce, which is the remaining attempt if the flush above was busy.
-    this.clearDeferredPersistsForSession(sessionId);
+    await this.persistSecondary(sessionId, 'change-set', () => this.changeSets.flushPending(sessionId));
+    await this.persistSecondary(sessionId, 'draft-run', () => this.draftRuns.flush(sessionId));
+    // A busy flush keeps its deferred retry: the stopped cards must not reappear
+    // after a reload just because Stop happened during gate contention.
 
     //  A blocked repair loop is the other source of "waiting", and it is durable,
     //    so dropping the drafts is not enough. `stopReason` keeps its existing
@@ -919,7 +915,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     if (!readonlyMode && session && repairLoop && (repairLoop.status === 'blocked' || repairLoop.status === 'waiting_for_apply')) {
       session.repairLoop = { ...repairLoop, status: 'completed', pendingDraftEditIds: [] };
       this.repairLoopsBySession.delete(sessionId);
-      await this.sessionStore.persist('dismiss_session_run');
+      await this.persistMainState(() => this.sessionStore.persist('dismiss_session_run'));
     }
   }
 
@@ -1700,7 +1696,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       await this.refreshModelSourceState();
       this.interactions.update(operation, 'saving');
       this.postState({ immediate: true });
-      await this.sessionStore.persist();
+      await this.persistMainState(() => this.sessionStore.persist());
       this.loadUsageDisplay(session);
       void this.refreshBackgroundRunAvailability().catch(() => undefined);
     } catch (error) {
@@ -2745,7 +2741,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       this.interactions.update(operation, 'preparing_context');
       await this.prepareSessionRecovery(session);
       this.setInteractionPhase('saving', operation);
-      await this.sessionStore.persist();
+      await this.persistMainState(() => this.sessionStore.persist());
       this.interactions.update(operation, 'preparing_context');
       this.postState({ immediate: true });
       await this.refreshSessionSkills(session);
@@ -3655,7 +3651,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     if (!operation) return;
     this.interactions.update(operation, 'saving');
     this.postState({ immediate: true, omitMessages: true });
-    try { await this.sessionStore.persist(); }
+    try { await this.persistMainState(() => this.sessionStore.persist()); }
     catch (error) { this.interactionFailure = { sessionId: operation.sessionId, message: this.storageFailureMessage(error) }; }
     finally {
       this.changeInteractionOperations?.delete(key);
@@ -5228,7 +5224,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       await work(session);
       this.interactions.update(operation, 'saving');
       this.postState({ immediate: true });
-      await this.sessionStore.persist();
+      await this.persistMainState(() => this.sessionStore.persist());
     } catch (error) {
       this.interactionFailure = { sessionId: session.id, message: this.t('runContextRefreshFailed', { message: getErrorMessage(error) }) };
     } finally {
@@ -5307,7 +5303,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         if ((scope.skills || scope.projectInstructions) && !this.isBusy && !this.isStartingRun) await this.refreshSkills({ post: false });
         session.contextUsage = undefined;
         await this.refreshCurrentRunContext(session, '');
-      } finally { work?.finish(); if (work) await this.sessionStore.persist(); }
+      } finally { work?.finish(); if (work) await this.persistMainState(() => this.sessionStore.persist()); }
     });
     this.runContextRefreshPromise = refresh;
     this.runContextRefreshInFlight = true;
@@ -5647,7 +5643,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         messageId: timelineMessage.id,
         operationSummary: draft.reason
       });
-      await this.sessionStore.persist();
+      await this.persistMainState(() => this.sessionStore.persist());
       this.postState();
       this.postToWebview({ type: 'skillDraftCreated', label: draft.label });
       vscode.window.showInformationMessage(this.t('createSkillDraftCreated', { label: draft.label }));
@@ -6611,7 +6607,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     } catch (error) {
       activeSession.lastTraceLogUri = undefined;
       this.sessionTraceLogUris.delete(activeSession.id);
-      await this.sessionStore.persist();
+      await this.persistMainState(() => this.sessionStore.persist());
       this.postState();
       vscode.window.showErrorMessage(this.t('cannotOpenCurrentSessionLog', { message: getErrorMessage(error) }));
     }
@@ -8185,7 +8181,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       work?.finish();
       this.interactions.update(operation, 'saving');
       this.postState({ immediate: true });
-      try { await this.sessionStore.persist(); } catch (error) {
+      try { await this.persistMainState(() => this.sessionStore.persist()); } catch (error) {
         this.interactionFailure = { sessionId: session.id, message: this.storageFailureMessage(error) };
       }
       if (this.activeDraftRunId === id) {
@@ -8293,7 +8289,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       if (claimed) {
         if (operation) this.interactions.update(operation, 'saving');
         this.postState({ immediate: true });
-        try { await this.sessionStore.persist(); } catch (error) {
+        try { await this.persistMainState(() => this.sessionStore.persist()); } catch (error) {
           this.interactionFailure = { sessionId: this.sessionStore.activeSessionId, message: this.storageFailureMessage(error) };
         }
         this.activeDraftRunId = undefined;
@@ -8554,7 +8550,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     }
 
     if (!changed) return;
-    await this.sessionStore.persist();
+    await this.persistMainState(() => this.sessionStore.persist());
     this.postState({ immediate: true });
   }
 
@@ -8739,7 +8735,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         : '后台修复任务的待确认 ChangeSet 已被丢弃。');
       await this.appendBackgroundOutcomeMessage(failed.stopReason ?? 'The pending repair was discarded.');
     }
-    await this.sessionStore.persist();
+    await this.persistMainState(() => this.sessionStore.persist());
   }
 
   private async continueRepair(): Promise<void> {
@@ -8781,7 +8777,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         activeSession.repairLoop = ready;
         this.interactions.update(operation, 'saving');
         this.postState({ immediate: true });
-        await this.sessionStore.persist();
+        await this.persistMainState(() => this.sessionStore.persist());
         this.postState();
       }
     } catch (error) {
@@ -9038,7 +9034,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       contextMeta: createProtectedContextMeta('background_run_result')
     });
     session.updatedAt = new Date().toISOString();
-    await this.sessionStore.persist();
+    await this.persistMainState(() => this.sessionStore.persist());
     this.postState();
     this.flushSessionTitleCompletions();
   }
@@ -9053,7 +9049,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     message.runDetails = applyChangeSetEventToRunDetails(message.runDetails, event, changeSet);
-    void this.sessionStore.persist();
+    void this.persistMainState(() => this.sessionStore.persist()).catch(() => undefined);
   }
 
 
@@ -9209,7 +9205,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       }
       // Draft cards and their command history are secondary: a busy gate may only
       // delay them, never end the turn.
-      if (draftEdits.length) await this.persistSecondary(session.id, 'change-set', () => this.changeSets.flush());
+      if (draftEdits.length) await this.persistSecondary(session.id, 'change-set', () => this.changeSets.flushPending(session.id));
       // Registration only. A checkpoint is a running boundary: the interaction
       // slot is held by the run, so an apply here could only be refused. Record
       // the deferral and let the slot-release/run-end boundary do the write.
@@ -9218,7 +9214,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
           this.noteApproveAllDraftOnce(draft.id, 'deferred_to_boundary', 'checkpoint', 'run_in_progress');
         }
       }
-      if (draftRuns.length) await this.persistSecondary(session.id, 'draft-run', () => this.draftRuns.flush());
+      if (draftRuns.length) await this.persistSecondary(session.id, 'draft-run', () => this.draftRuns.flush(session.id));
       // Proposals are durable before the task can be marked completed. The
       // session shard is main state: fail closed, after a bounded retry.
       await this.persistMainState(() => this.sessionStore.persist('agent_checkpoint'));
@@ -9276,22 +9272,15 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
 
   /**
    * Main state (session shards) is not deferrable: a stale checkpoint would let
-   * an already finished tool run again. A busy gate is retried a bounded number
-   * of times, then the turn blocks exactly as a real storage fault does.
+   * an already finished tool run again. ChatSessionStore applies the bounded
+   * busy-gate retries itself, so every caller shares that boundary; this wrapper
+   * only records the final failure and adds the turn-level diagnostic.
    */
   private async persistMainState(run: () => Promise<void>): Promise<void> {
-    for (let attempt = 0; ; attempt += 1) {
-      try { return await run(); }
-      catch (error) {
-        const delay = MAIN_STATE_RETRY_DELAYS_MS[attempt];
-        if (!isTransientStorageError(error) || delay === undefined) {
-          diag('persist:main-state:failed', { attempt: attempt + 1, message: describeStorageError(error) });
-          throw error;
-        }
-        diag('persist:main-state:busy', { attempt: attempt + 1, message: describeStorageError(error) });
-        recordLocalPerformance({ type: 'storage_persist_deferred', store: 'session', attempt: attempt + 1, status: 'retrying' });
-        await new Promise<void>((resolve) => { const timer = setTimeout(resolve, delay); timer.unref?.(); });
-      }
+    try { return await run(); }
+    catch (error) {
+      diag('persist:main-state:failed', { message: describeStorageError(error) });
+      throw error;
     }
   }
 
@@ -9344,12 +9333,6 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     this.deferredPersists.delete(key);
   }
 
-  /** Stop, deletion and view teardown must not keep retrying a dead session. */
-  private clearDeferredPersistsForSession(sessionId: string): void {
-    for (const key of [...this.deferredPersists.keys()]) {
-      if (key.startsWith(`${sessionId}:`)) this.clearDeferredPersist(key);
-    }
-  }
 
   private async markAskDraftRunCorrections(session: ChatSession, segmentId: string, rootTaskId: string, ids: string[]): Promise<void> {
     // Diagnose every argv separately. Approval order alone is not a dependency.
@@ -9480,7 +9463,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         // Persist the user-approved grant before dispatch. A restart can then
         // resume this segment without accidentally granting an additional one.
         message.runCheckpoint = checkpointCopy(checkpointForResume);
-        await this.sessionStore.persist();
+        await this.persistMainState(() => this.sessionStore.persist());
       }
       this.modelSelectionTransactions.beginRun(session.id, { sourceId: cp.source.sourceId, modelId: cp.source.modelId });
       message.isStreaming = true;
@@ -9588,7 +9571,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         this.postState({ immediate: true });
         this.setAgentActivity({ base: 'idle', phase: 'idle' }, { sessionId: session.id });
         try {
-          await this.sessionStore.persist();
+          await this.persistMainState(() => this.sessionStore.persist());
           if (investigationCompleted && !controller.signal.aborted) this.sealInvestigation(session.id);
         }
         catch (error) {
@@ -9797,7 +9780,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       }
       this.postState({ immediate: true, omitMessages: true });
       try {
-        if (userTask) await this.sessionStore.persist();
+        if (userTask) await this.persistMainState(() => this.sessionStore.persist());
         if (investigationCompleted && !preparationController.signal.aborted) this.sealInvestigation(targetSessionId);
         if (userTask && this.interactionFailure?.sessionId === taskSessionForSave.id && !taskSessionForSave.pendingHistoryTruncation) this.interactionFailure = undefined;
       } catch (error) {
@@ -9820,7 +9803,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
 
   private historyTruncationHooks(session: ChatSession) {
     return {
-      persistSession: () => this.sessionStore.persist(),
+      persistSession: () => this.persistMainState(() => this.sessionStore.persist()),
       invalidateOperations: async (scope: HistoryTruncationScope) => {
         this.retireTruncatedTitleWork(session, scope.removedMessageIds);
         this.externalAuthorizationEpoch = (this.externalAuthorizationEpoch ?? 0) + 1;
@@ -9832,12 +9815,12 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         this.draftRuns.invalidateHistory(scope);
         this.draftRunBatches.invalidateHistory(scope);
         // Truncation is a view/history boundary, not a reason to fail a turn.
-        await this.persistSecondary(session.id, 'change-set', () => this.changeSets.flush());
-        await this.persistSecondary(session.id, 'draft-run', () => this.draftRuns.flush());
+        await this.persistSecondary(session.id, 'change-set', () => this.changeSets.flushPending(session.id));
+        await this.persistSecondary(session.id, 'draft-run', () => this.draftRuns.flush(session.id));
       },
       commitOperations: async (plan: PendingHistoryTruncation) => {
         if (plan.resultRunIds?.length) this.draftRuns.bindResultsToMessage(plan.resultRunIds, plan.replacement.id);
-        await this.persistSecondary(session.id, 'draft-run', () => this.draftRuns.flush());
+        await this.persistSecondary(session.id, 'draft-run', () => this.draftRuns.flush(session.id));
       },
       commitContext: (current: ChatSession, scope: HistoryTruncationScope) => {
         // Capture spent time before removing checkpoints; the ledger/task high
@@ -9870,8 +9853,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       await recoverPendingHistoryTruncation(session, this.historyTruncationHooks(session));
       this.changeSets.reconcileHistoryOrigins(session.id, session.messages);
       this.draftRuns.reconcileHistoryOrigins(session.id, session.messages);
-      await this.persistSecondary(session.id, 'change-set', () => this.changeSets.flush());
-      await this.persistSecondary(session.id, 'draft-run', () => this.draftRuns.flush());
+      await this.persistSecondary(session.id, 'change-set', () => this.changeSets.flushPending(session.id));
+      await this.persistSecondary(session.id, 'draft-run', () => this.draftRuns.flush(session.id));
     })();
     this.historyTruncationRecovery = recovery;
     try { await recovery; }
@@ -10393,7 +10376,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       // any snapshot carrying the persisted row arrives. Persisting first let one
       // render show the same submit twice (echo + snapshot row) indefinitely.
       options?.onSubmissionAccepted?.(userMessage.id);
-      await this.sessionStore.persist();
+      await this.persistMainState(() => this.sessionStore.persist());
       try {
         const titleSubmission = captureSessionTitleSubmission(activeSession.id, userMessage);
         if (titleSubmission && !activeSession.customTitle && !activeSession.autoTitle?.stopped
@@ -10415,7 +10398,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
                 latest.userTaskBudgets ??= {};
                 latest.userTaskBudgets[titleSubmission.rootTaskId] = preserveCommandRecovery(titleSubmission.rootTaskId,
                   latest.userTaskBudgets[titleSubmission.rootTaskId], preparedTitleTaskBudget.snapshot());
-                await this.sessionStore.persist('session_title_root_budget');
+                await this.persistMainState(() => this.sessionStore.persist('session_title_root_budget'));
               }
             });
             activeSession.userTaskBudgets ??= {};
@@ -10448,7 +10431,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
           abortController.signal
         );
       }
-      await this.sessionStore.persist();
+      await this.persistMainState(() => this.sessionStore.persist());
       if (abortController.signal.aborted) {
         this.setAgentActivity({
           base: 'stopped',
@@ -10893,7 +10876,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       }, { post: false, sessionId: admissionSessionId });
       this.postState();
       try {
-        await this.sessionStore.persist();
+        await this.persistMainState(() => this.sessionStore.persist());
       } catch (error) {
         // Retain the in-memory result. The outer durability barrier retries a complete revision before releasing its owner.
         this.interactionFailure = { sessionId: admissionSessionId, message: this.storageFailureMessage(error) };
@@ -10993,7 +10976,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       return;
     }
 
-    await this.sessionStore.persist();
+    await this.persistMainState(() => this.sessionStore.persist());
     if (session.id === this.sessionStore.activeSessionId) {
       this.postState();
     }
@@ -12290,7 +12273,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     for (const key of Object.keys(budgets)) if (key.startsWith('session_title_manual_')) delete budgets[key];
     budgets[taskId] = budget;
     const persistBudget = async () => {
-      try { await this.sessionStore.persist('session_title_manual_budget'); }
+      try { await this.persistMainState(() => this.sessionStore.persist('session_title_manual_budget')); }
       catch { throw Object.assign(new Error('Session title budget could not be saved'), { reason: 'save_failed' }); }
     };
     await persistBudget();
@@ -12376,7 +12359,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
             latest.userTaskBudgets ??= {};
             latest.userTaskBudgets[candidate.budgetRootTaskId] = preserveCommandRecovery(candidate.budgetRootTaskId,
               latest.userTaskBudgets[candidate.budgetRootTaskId], next);
-            await this.sessionStore.persist('session_title_budget');
+            await this.persistMainState(() => this.sessionStore.persist('session_title_budget'));
           }
         });
         // Headless callers may supply an already durable original root record;
@@ -12391,7 +12374,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
             if (!latest || !taskBudget) return;
             latest.userTaskBudgets![candidate.budgetRootTaskId] = mergeSessionTitleTaskBudget(taskBudget, previousBudget, next);
             previousBudget = structuredClone(next);
-            await this.sessionStore.persist('session_title_budget');
+            await this.persistMainState(() => this.sessionStore.persist('session_title_budget'));
           }
         });
       }, { orderedObservedPrefix: true }).then(result => {

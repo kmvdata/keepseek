@@ -104,7 +104,7 @@ eval/                  行为评估用例与说明（agent-behavior/）
 - 获授权的 DraftRun 按原文交给平台 Shell，静态效果未知。语法覆盖、启动证据、Git 配置、隔离和依赖顺序仅作审计。所有模式保留信任、命令与 Shell 身份、精确 cwd、许可、写租约和取消复核。文件写入另守 L2 与 Apply 约束。
 - 外部读取授权（R1–R3）：只有用户把路径放进 input 才产生授权——拖入、选择菜单、`@` 引用、在 composer 里手打或粘贴路径，四者等价；模型、配置项与审批模式都不得扩权。目录授权等于其子树，文件授权只等于该文件，不向上、不横向、不跨符号链接，判定必须在 canonical 路径上完成，字面前缀不算授权。扩展 `globalStorage` 下的 `dropped-file-references` 与图片暂存**永远不能成为授权根**，必须有代码级断言。授权只读：外部条目在任何审批模式下都不可写、不可作 DraftEdit 目标；读取授权集合永不授权 DraftRun 执行，执行只认真实用户操作（`ask` 点击一次性绑定该草稿与 `specHash`，`approve-all` 依用户选择，`readonly` 限本次调查），`executionBoundary` 对外部 cwd 仍按精确 URI 匹配。
 - 内联阈值（T1–T4）：阈值只从模型声明窗口（`contextWindowTokens` + `contextWindowSource`）派生，禁止读取 `learnedEffectiveWindowTokens`、校准值、历史 context-too-long 观测或任务 token 预算配置；来源为 `guessed`/`fallback` 时取各阈值下限，但不得完全禁用内联；决策单位统一为字符（字节只用于廉价预筛与 IPC 体积上限）；每条引用的决策在提交时一次完成并随 `expandedContent` 落盘，不做跨轮重算。指针可执行必须先于默认指针策略：`ext-` 别名的工具侧解析、Provider 侧 roots 传递与持久化先落地并验证，之后才切换默认指针。
-- **存储门锁**（`sessions/sessionDeletionAuthority.ts` 的 `withGate` 是唯一跨进程原语）：锁粒度 = 数据归属，`session:<id>` 与 `associated-store:<store>:<scope>`（scope 是会话/工程哈希，`draft-runs`、`change-sets` 一律分片，禁止整店一把锁），index/manifest 门不得与 session 门同时持有。门内禁止 sleep、轮询、扫目录、删目录树、等别的写者：单次持锁 > 1 s 即缺陷（`storage_gate_hold`），> 2 s 判定失败。门锁繁忙是可重试的瞬时状态（`StorageGateBusyError` + `isTransientStorageError`），不是存储故障——`change-sets`/`draft-runs`/`queue`/`manifest`/trace 等次要持久化繁忙**永不中止模型轮次**（`persistSecondary` + 退避台账），只有主状态会话分片 fail-closed 且有界重试（250/750/2000 ms）。同 key 重入立即抛 `StorageGateReentrancyError`。删除仍只认墓碑；墓碑提交后回收字节一律在门外做（settle 在门外、`reclaim/<hash>.json` 分段），孤儿由启动 sweep 收敛。
+- **存储门锁**（`sessions/sessionDeletionAuthority.ts` 的 `withGate` 是唯一跨进程原语）：锁粒度 = 数据归属，`session:<id>` 与 `associated-store:<store>:<scope>`（scope 是会话/工程哈希，`draft-runs`、`change-sets` 一律分片，禁止整店一把锁），index/manifest 门不得与 session 门同时持有。门内禁止 sleep、轮询、扫目录、删目录树、等别的写者：单次持锁 > 1 s 即缺陷（`storage_gate_hold`），> 2 s 判定失败。门锁繁忙是可重试的瞬时状态（`StorageGateBusyError` + `isTransientStorageError`），不是存储故障——`change-sets`/`draft-runs`/`queue`/`manifest`/trace 等次要持久化繁忙**永不中止模型轮次**（`persistSecondary` + 退避台账），只有主状态会话分片 fail-closed 且有界重试（250/750/2000 ms）。同 key 重入立即抛 `StorageGateReentrancyError`。删除仍只认墓碑；墓碑提交后回收字节一律在门外做（settle 在门外、`reclaim/<hash>.json` 分段），孤儿由启动 sweep 收敛。其余 store（evidence/usage-ledger/subagents/trace-ownership）用 `associated-store:<store>:<sessionHash>` 门；change-sets 索引读改写走独立索引门且不与记录门嵌套。`flush`/`flushPending`/`flush(session)` 必须真正重放 dirty，失败保留 dirty；会话写链互不等待，主状态只保存变化会话。
 
 ### 3.4 审批与子代理
 
@@ -169,7 +169,7 @@ eval/                  行为评估用例与说明（agent-behavior/）
 - 改 edits/runs/approvals：验证三模式、只读零文件草稿与批次续跑、非法审计拒绝、人工请求生命周期、hash 冲突、恢复、取消/超时/重复点击、删除/外部路径、依赖与跨平台 shell 派发（含 shell 身份变化）。
 - 改 approve-all 调度/边界：验证 pass 期间触发排队不丢、每个边界只尝试一次、槽位释放后同一草稿被应用、失败原因在 ledger 与视图模型中精确可读、blocked 草稿跨重启可见且人工入口可用、未信任/待截断仍是硬阻断。
 - 改写租约/串行化：验证两窗口同工程只出一个写者、TTL 过期但 pid 存活不被抢占、pid 死亡后可回收、epoch 过期操作失效、嵌套批次释放不提前放锁、空闲租约不被闸门拒绝、冲突只重生一次后转 blocked，且草稿生成全程不持锁。
-- 改存储门锁/分片：验证同 key 重入 < 50 ms 失败、门等待（含超时）都有 `storage_gate_wait`、持锁 < 1 s、次要持久化繁忙不中止轮次、`draft-runs` 单次变更只写 1 个分片且跨会话零干扰。
+- 改存储门锁/分片：验证同 key 重入 < 50 ms 失败、门等待（含超时）都有 `storage_gate_wait`、持锁 < 1 s、次要持久化繁忙不中止轮次、失败 flush 真正重放 dirty、`draft-runs` 单次变更只写 1 个分片且跨会话零干扰、evidence/usage/subagent/trace 写删不占 session 门。
 - 改 Webview fragment：验证首次 ready、输入/拖拽/@、会话、设置、Apply/Discard 和键盘/焦点。
 - 改 Webview fragment/样式：验证 fragment 顺序、顶层标识符唯一、根级 DOM id 唯一、getStyles() 选择器相对顺序，且 new Function(getScript()) 可编译。
 - `test/runTests.ts` 自动发现 `test/*.test.ts`，没有用例时 `bun run test` 直接退出；删除文件即完成清理，不需要改登记表。

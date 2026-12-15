@@ -188,6 +188,7 @@ export class FileHistoryCleanupJournal implements HistoryCleanupJournal {
   }
   public async save(record: HistoryCleanupJournalRecord, changedIndex?: number): Promise<void> {
     const operationId = record.state.operationId;
+    let resultsToRemove: vscode.Uri | undefined;
     await withAssociatedStoreGate(this.globalStorageUri, 'history-cleanup', operationId, async () => {
       const previous = await this.readJson(this.file(operationId, '.state.json'));
       if (isRecord(previous) && isRecord(previous.state) && previous.state.status === 'running'
@@ -210,11 +211,15 @@ export class FileHistoryCleanupJournal implements HistoryCleanupJournal {
         await this.write(this.file(operationId, '.complete.json'), minimalJournalRecord(record));
         const results = this.file(operationId, '.results');
         await assertManagedStoragePath(this.globalStorageUri, results);
-        await deleteStorageUri(results, { recursive: true });
+        // A directory tree is removed outside the gate; the complete marker
+        // already makes the operation terminal, so a crash here only leaves
+        // unreachable bytes for the next cleanup pass.
+        resultsToRemove = results;
       }
       await this.write(this.file(operationId, '.state.json'), { version: 2, operationId,
         confirmedAt: record.confirmedAt, ownerPid: record.ownerPid, state: record.state });
     });
+    if (resultsToRemove) await deleteStorageUri(resultsToRemove, { recursive: true });
     await this.write(this.uri, { version: 2, operationId, confirmedAt: record.confirmedAt ?? record.state.now });
     if (record.state.status === 'completed' && !record.state.removedPendingCleanup && !this.pruned.has(operationId)) {
       this.pruned.add(operationId); await this.pruneCompleted().catch(() => undefined);

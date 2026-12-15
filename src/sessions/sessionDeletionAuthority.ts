@@ -110,7 +110,9 @@ export class SessionDeletionAuthority {
     return this.withGate({ kind: 'session', name: sessionId }, work, { ...options, sessionId });
   }
   public async withIndexGate<T>(workspaceKey: string, work: () => Promise<T>): Promise<T> {
-    return this.withGate({ kind: 'index', name: workspaceKey }, work);
+    // Gate names never carry a workspace path; the hash is the identity and the
+    // log-safe name is derived only from it.
+    return this.withGate({ kind: 'index', name: hash(workspaceKey) }, work);
   }
   public async withManifestGate<T>(work: () => Promise<T>): Promise<T> {
     return this.withGate({ kind: 'manifest', name: 'global' }, work);
@@ -154,6 +156,23 @@ export class SessionDeletionAuthority {
   public async hasRecord(sessionId: string): Promise<boolean> {
     try { await this.verifyLocalPath(this.recordUri(sessionId)); await vscode.workspace.fs.stat(this.recordUri(sessionId)); return true; }
     catch (error) { if (missing(error)) return false; throw error; }
+  }
+  /** One directory read replaces N per-record stat/lstat chains for index
+   * filtering. A record not listed here does not exist; an unreadable journal
+   * directory stays an error, never an empty answer. */
+  public async presentRecordHashes(): Promise<Set<string>> {
+    const directory = vscode.Uri.joinPath(this.root, 'deleted');
+    try { await this.verifyLocalPath(directory); }
+    catch (error) { if (missing(error)) return new Set(); throw error; }
+    let entries: [string, vscode.FileType][];
+    try { entries = await vscode.workspace.fs.readDirectory(directory); }
+    catch (error) { if (missing(error)) return new Set(); throw error; }
+    // Keep every name-shaped entry, not only plain files: a symlink or a
+    // directory at a tombstone path must still fail the strict per-record
+    // check, never look like an absent tombstone.
+    return new Set(entries
+      .filter(([name]) => /^[a-f0-9]{64}\.json$/u.test(name))
+      .map(([name]) => name.slice(0, -'.json'.length)));
   }
   public async assertWritable(workspaceKey: string, sessionId: string): Promise<void> {
     this.validate(workspaceKey, sessionId);

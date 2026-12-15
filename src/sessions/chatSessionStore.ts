@@ -13,6 +13,7 @@ import { normalizeHandoffPromptBlock } from '../agent/handoffPrompt';
 import { normalizeHistoryWorkFacts } from '../agent/historyProtection';
 import { snapshotSession } from './persistenceSnapshot';
 import { recordLocalPerformance } from '../agent/logging/performanceTrace';
+import { isTransientStorageError } from '../shared/storageErrors';
 import { createHash, randomUUID } from 'node:crypto';
 import * as vscode from 'vscode';
 import {
@@ -69,6 +70,12 @@ import { cloneSessionTitleMetadata, lockSessionTitleMetadata, normalizeSessionTi
 
 export const HISTORY_SESSION_LOAD_TIMEOUT_MS = 15_000;
 const MAX_STORED_SESSIONS = 50;
+/** Main state is fail-closed; a momentarily busy gate gets bounded retries
+ * before the checkpoint reports a real failure. */
+const MAIN_STATE_RETRY_DELAYS_MS = [250, 750, 2_000] as const;
+function sessionPersistenceDigest(snapshot: ChatSession): string {
+  return createHash('sha256').update(JSON.stringify(snapshot)).digest('hex');
+}
 const MAX_MESSAGE_ATTACHMENTS = 8;
 const ATTACHMENT_MIME_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] as const;
 export type BoundedSessionSelection =
@@ -857,6 +864,9 @@ export class ChatSessionStore {
     selectionOnly?: boolean;
   };
   private persistenceDrain?: Promise<void>;
+  /** Digest of the last durable shard snapshot per session. Unchanged sessions
+   * commit only through the workspace index, never through their own gate. */
+  private readonly persistedSessionDigests = new Map<string, string>();
   private readonly persistenceWaiters: Array<{
     revision: number;
     resolve: () => void;
@@ -864,7 +874,7 @@ export class ChatSessionStore {
   }> = [];
 
   public async persist(reason = 'session_barrier'): Promise<void> {
-    return this.persistInternal({ reason });
+    return this.withMainStateRetry(() => this.persistInternal({ reason }));
   }
 
   /** Commit only the selection state: the active id and the catalog list.
@@ -880,8 +890,20 @@ export class ChatSessionStore {
    * first, and the selection is folded into it. */
   public async persistSelection(reason = 'session_navigation'): Promise<void> {
     const queued = this.pendingPersistence;
-    if (queued && !queued.selectionOnly) return this.persistInternal({ reason });
-    return this.persistInternal({ reason, selectionOnly: true });
+    if (queued && !queued.selectionOnly) return this.withMainStateRetry(() => this.persistInternal({ reason }));
+    return this.withMainStateRetry(() => this.persistInternal({ reason, selectionOnly: true }));
+  }
+
+  private async withMainStateRetry(run: () => Promise<void>): Promise<void> {
+    for (let attempt = 0; ; attempt += 1) {
+      try { return await run(); }
+      catch (error) {
+        const delay = MAIN_STATE_RETRY_DELAYS_MS[attempt];
+        if (!isTransientStorageError(error) || delay === undefined) throw error;
+        recordLocalPerformance({ type: 'storage_persist_deferred', store: 'session', attempt: attempt + 1, status: 'retrying' });
+        await new Promise<void>((resolve) => { const timer = setTimeout(resolve, delay); timer.unref?.(); });
+      }
+    }
   }
 
   private async persistInternal(options: { reason: string; selectionOnly?: boolean }): Promise<void> {
@@ -890,15 +912,22 @@ export class ChatSessionStore {
     for (const session of this.sessions) session.executionTime = reconcileExecutionTime(session.executionTime, session.messages);
     this.compact();
     const revision = ++this.persistRevision;
+    const snapshots = selectionOnly ? [] : this.sessions
+      .filter(session => session.messages.length > 0 && this.isInCurrentWorkspace(session))
+      .map(session => snapshotSession(session))
+      .filter(snapshot => this.stagedTitles.has(snapshot.id)
+        || this.persistedSessionDigests.get(snapshot.id) !== sessionPersistenceDigest(snapshot));
+    const includedIds = new Set(snapshots.map(snapshot => snapshot.id));
     const snapshot: StoredWorkspaceSessionState = {
       activeSessionId: this.activeSessionIdValue,
       // A usable composer is not yet a historical conversation. Settings and
       // navigation still save their metadata without serializing blank shards.
-      sessions: selectionOnly ? [] : this.sessions.filter(session => session.messages.length > 0).map(snapshotSession),
+      sessions: snapshots,
       sessionSummaries: this.getSessionSummaries()
     };
     const checkpointSources = selectionOnly ? new Map<string, ChatMessage['runCheckpoint']>()
-      : new Map(this.sessions.flatMap(session => session.messages.map(message => [message.id, message.runCheckpoint] as const)));
+      : new Map(this.sessions.filter(session => includedIds.has(session.id))
+        .flatMap(session => session.messages.map(message => [message.id, message.runCheckpoint] as const)));
     this.pendingPersistence = { revision, scope: { ...this.workspaceScope, folderUris: [...this.workspaceScope.folderUris] }, snapshot, checkpointSources,
       queuedAt: performance.now(), reason, ...(selectionOnly ? { selectionOnly: true } : {}) };
     for (const session of this.sessions) recordLocalPerformance({ type: 'checkpoint_snapshot', sessionId: session.id,
@@ -999,6 +1028,7 @@ export class ChatSessionStore {
             this.stagedTitles.delete(live.id);
           }
         }
+        for (const saved of next.snapshot.sessions) this.persistedSessionDigests.set(saved.id, sessionPersistenceDigest(saved));
         // Release archived bodies only after the object graph AND manifest commit.
         // An in-flight newer checkpoint wins; never detach its recovery state.
         for (const savedSession of next.snapshot.sessions) {

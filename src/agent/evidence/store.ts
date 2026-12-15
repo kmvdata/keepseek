@@ -1,13 +1,12 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { visibleProgressFingerprint } from '../contextEpoch';
 import { open } from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
 import * as vscode from 'vscode';
-import { hasAssociatedDirectoryEntries } from '../../sessions/sessionAssociatedPersistence';
+import { assertManagedStoragePath, hasAssociatedDirectoryEntries, withAssociatedSessionStoreGate } from '../../sessions/sessionAssociatedPersistence';
 import { writeBytesAtomic, writeJsonAtomic } from '../../shared/atomicStorage';
 import { isTransientStorageError } from '../../shared/storageErrors';
 import { missing, SessionDeletionAuthority } from '../../sessions/sessionDeletionAuthority';
-import { assertManagedStoragePath } from '../../sessions/sessionAssociatedPersistence';
 import { estimateTokenCount } from '../tokenEstimate';
 import type {
   EvidenceIntentInput,
@@ -227,10 +226,12 @@ export class ToolEvidenceStore {
   public async deleteSessionEvidence(sessionId: string): Promise<void> {
     if (!sessionId.trim()) return;
     this.deletedSessions.add(sessionId);
-    const remove = async () => {
+    const clearMemory = () => {
       for (const key of [...this.records.keys()]) if (key.startsWith(`${sessionId}\0`)) this.records.delete(key);
       for (const key of [...this.memoryBlobs.keys()]) if (key.startsWith(`${sessionId}\0`)) this.memoryBlobs.delete(key);
       this.verifiedBlobs.clear();
+    };
+    const removeTree = async () => {
       if (!this.globalStorageUri) return;
       const directory = vscode.Uri.joinPath(this.getRootUri(), safeHash(sessionId));
       await assertManagedStoragePath(this.globalStorageUri, directory);
@@ -241,8 +242,18 @@ export class ToolEvidenceStore {
       });
     };
     await this.queue.catch(() => undefined);
-    if (this.deletionAuthority) await this.deletionAuthority.withSessionIdGate(sessionId, remove);
-    else await remove();
+    if (!this.globalStorageUri) { clearMemory(); return; }
+    const tombstoned = this.deletionAuthority ? await this.deletionAuthority.isSessionIdDeleted(sessionId) : false;
+    if (!tombstoned) {
+      // A workspace-level deletion has no tombstone to stop a late writer, so
+      // the store gate still has to cover the tree removal.
+      await this.withEvidenceGate(sessionId, async () => { clearMemory(); await removeTree(); });
+      return;
+    }
+    // The tombstone is durable: wait out any writer that acquired the store
+    // gate before it, then remove the unreachable tree outside the gate.
+    await this.withEvidenceGate(sessionId, async () => { clearMemory(); });
+    await removeTree();
   }
 
   private async resolveRef(ref: string, sessionId: string, taskId: string): Promise<ToolEvidence | undefined> {
@@ -457,10 +468,6 @@ export class ToolEvidenceStore {
   }
 
   private async writeBlob(sessionId: string, taskId: string, blobName: string, bytes: Uint8Array): Promise<void> {
-    await this.withWritable(sessionId, () => this.writeBlobUnderGate(sessionId, taskId, blobName, bytes));
-  }
-
-  private async writeBlobUnderGate(sessionId: string, taskId: string, blobName: string, bytes: Uint8Array): Promise<void> {
     const key = this.blobKey(sessionId, taskId, blobName);
     if (!this.globalStorageUri) {
       if (!this.memoryBlobs.has(key)) this.memoryBlobs.set(key, this.decoder.decode(bytes));
@@ -474,8 +481,31 @@ export class ToolEvidenceStore {
     } catch (error) {
       if (!missing(error)) throw error;
     }
-    try { await writeBytesAtomic(uri, bytes, { durable: true }); }
-    catch (error) { throw new ToolEvidencePersistenceError('storage_failure', 'Tool evidence blob could not be persisted.', { cause: error }); }
+    // Stage the large bytes outside the gate. The unique path is never visible
+    // as a blob; only a short tombstone check and rename happen under it.
+    const stagingUri = vscode.Uri.joinPath(this.getRootUri(), '.staging', `${randomUUID()}.tmp`);
+    try {
+      try { await writeBytesAtomic(stagingUri, bytes, { durable: true }); }
+      catch (error) { throw new ToolEvidencePersistenceError('storage_failure', 'Tool evidence blob could not be persisted.', { cause: error }); }
+      await this.withWritable(sessionId, async () => {
+        await this.assertWritable(sessionId);
+        try {
+          const existing = await vscode.workspace.fs.readFile(uri);
+          if (!Buffer.from(existing).equals(Buffer.from(bytes))) throw new Error('Evidence blob integrity mismatch');
+          return;
+        } catch (error) {
+          if (!missing(error)) throw error;
+        }
+        try {
+          await vscode.workspace.fs.createDirectory(vscode.Uri.joinPath(uri, '..'));
+          await vscode.workspace.fs.rename(stagingUri, uri, { overwrite: true });
+        } catch (error) {
+          throw new ToolEvidencePersistenceError('storage_failure', 'Tool evidence blob could not be persisted.', { cause: error });
+        }
+      });
+    } finally {
+      await Promise.resolve(vscode.workspace.fs.delete(stagingUri, { useTrash: false })).catch(() => undefined);
+    }
   }
 
   private async isDeleted(sessionId: string): Promise<boolean> {
@@ -488,10 +518,9 @@ export class ToolEvidenceStore {
 
   private async withWritable<T>(sessionId: string, work: () => Promise<T>): Promise<T> {
     const run = async () => { await this.assertWritable(sessionId); return work(); };
-    const authority = this.deletionAuthority;
-    if (!authority) return run();
+    if (!this.deletionAuthority || !this.globalStorageUri) return run();
     for (let attempt = 0; ; attempt += 1) {
-      try { return await authority.withSessionIdGate(sessionId, run); }
+      try { return await this.withEvidenceGate(sessionId, run); }
       catch (error) {
         const delay = EVIDENCE_GATE_RETRY_MS[attempt];
         // A busy gate is contention: nothing was written, so an immediate retry
@@ -500,6 +529,13 @@ export class ToolEvidenceStore {
         await new Promise<void>((resolve) => { const timer = setTimeout(resolve, delay); timer.unref?.(); });
       }
     }
+  }
+
+  /** One session's evidence records are the cross-process unit; the session
+   * gate protects only the main shard and deletion authority. */
+  private withEvidenceGate<T>(sessionId: string, work: () => Promise<T>): Promise<T> {
+    if (!this.globalStorageUri) return work();
+    return withAssociatedSessionStoreGate(this.globalStorageUri, 'evidence', sessionId, work);
   }
 
   private getRootUri(): vscode.Uri {
