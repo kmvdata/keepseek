@@ -981,13 +981,17 @@ export class DraftRunStore {
       }
     }
     try {
-      draftRun.autoContinueRequested = options.autoContinue === true || undefined;
       // A pending refusal note or an interrupted-approval reason is historical
       // once a new approval decision begins; a real failure is written again below.
       draftRun.error = undefined;
+      let approvalRevoked = false;
       const assertAuthorized = () => {
-        if ((investigation && !investigation.allows(draftRun))
-          || options.signal?.aborted || (options.userApproval && !options.userApproval())) {
+        if ((investigation && !investigation.allows(draftRun)) || options.signal?.aborted) {
+          approvalRevoked = true;
+          throw new Error('DraftRun approval was cancelled or revoked.');
+        }
+        if (options.userApproval && !options.userApproval()) {
+          approvalRevoked = true;
           throw new Error('DraftRun approval was cancelled or revoked.');
         }
         if (isHistoryInactive(draftRun) || this.draftRuns.get(id) !== draftRun || !['pending', 'approved', 'running'].includes(draftRun.status)) {
@@ -999,6 +1003,10 @@ export class DraftRunStore {
       try {
         if (draftRun.sessionId) sessionUse = await new SessionDeletionAuthority(this.globalStorageUri).acquireUse('associated-runs', draftRun.sessionId);
         assertAuthorized();
+        // A decision cancelled while the lease/use boundary was pending must not
+        // be revived by this late write. Setting the flag only after the first
+        // complete recheck keeps a mode switch or Stop authoritative.
+        draftRun.autoContinueRequested = options.autoContinue === true || undefined;
         const restricted = draftRun.spec.restricted;
         const original = restricted && this.draftRuns.get(restricted.originalDraftRunId);
         // The restricted Python AST parser is a safely reviewed replacement, so it
@@ -1145,7 +1153,7 @@ export class DraftRunStore {
           draftRun.startedAt = undefined;
           this.releaseUnstartedReplacement(draftRun);
         } else if (!executionStarted && (error instanceof DraftRunPersistenceError
-          || draftRun.approvalHold || (options.userApproval && options.signal?.aborted))) {
+          || draftRun.approvalHold || approvalRevoked || (options.userApproval && options.signal?.aborted))) {
           // Never dispatch or reuse the authorization after a storage failure,
           // a revoked batch click or failed revalidation of a held proposal.
           pausedForPersistence = error instanceof DraftRunPersistenceError;
@@ -1154,6 +1162,7 @@ export class DraftRunStore {
           draftRun.authorizationSource = undefined;
           draftRun.approvedAt = undefined;
           draftRun.startedAt = undefined;
+          draftRun.autoContinueRequested = undefined;
           draftRun.error = pausedForPersistence ? reason : undefined;
           if (draftRun.approvalHold) {
             draftRun.approvalHold = {

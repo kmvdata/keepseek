@@ -875,7 +875,7 @@ export class SubagentRuntime implements SubagentToolAdapter {
       const response = await runner.run({
         ...(resumeCheckpoint?.request ?? {}),
         checkpoint: resumeCheckpoint,
-        approvalMode: input.context.parentRequest.approvalMode === 'readonly' ? 'readonly' : undefined,
+        ...(input.context.parentRequest.approvalMode === 'readonly' ? { approvalMode: 'readonly' as const } : {}),
         prompt: input.input.task,
         model,
         // Subagents are deliberately non-thinking regardless of the parent

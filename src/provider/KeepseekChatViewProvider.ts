@@ -2826,7 +2826,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     if (this.modeTransitions.has(this.sessionStore.activeSessionId)
-      && (isApprovalMutationMessage(message.type) || isAgentRequestMessage(message.type))) {
+      && (isApprovalMutationMessage(message.type) || isAgentRequestMessage(message.type)
+        || message.type === 'startBackgroundRun' || message.type === 'resumeBackgroundRun')) {
       this.postState();
       return;
     }
@@ -2891,6 +2892,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         // unsafe: a run, an Apply or a command batch of another conversation owns
         // its own session, and that session keeps its own mode.
         if (message.mode !== 'ask' && (this.isBusyFor(activeSession.id) || this.isStartingRun || this.creatingSkill
+          || this.interactions.currentFor(activeSession.id)
+          || (this.draftRunAutoContinueInFlight && this.draftRunAutoContinueSessionId === activeSession.id)
           || (this.activeDraftRunId && this.activeDraftRunSessionId === activeSession.id)
           || this.activeChangeActionBelongsTo(activeSession.id)
           || this.draftRunBatchBelongsTo(activeSession.id))) {
@@ -3366,12 +3369,14 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       case 'releaseDraftRunDependency':
         // Clearing a wait grants nothing: the command stays pending and any later
         // approval revalidates its scope, prerequisites and policy from scratch.
-        if (!this.isBusy && !this.isStartingRun && !this.runContextRefreshInFlight && !this.activeDraftRunId
+        if (this.draftRuns.get(message.id)?.sessionId === this.sessionStore.activeSessionId
+          && !this.isBusy && !this.isStartingRun && !this.runContextRefreshInFlight && !this.activeDraftRunId
           && this.draftRuns.clearSatisfiedDependency(message.id, message.specHash)) {
           this.postState();
         }
         return;
       case 'cancelDraftRun':
+        if (this.draftRuns.get(message.id)?.sessionId !== this.sessionStore.activeSessionId) return;
         if (this.draftRunBatches?.pending && this.draftRunBatches.state?.entries.some((entry) => entry.draftRunId === message.id)) {
           // A click on the just-finished card may arrive in the gap before the
           // next command. It still cancels that batch, not merely that process.
@@ -3552,6 +3557,18 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   /**
+   * The conversation that owns a file action's target. A click can only act on
+   * the card in view, but a delayed Webview message still names the object it
+   * came from; its own conversation's mode is the one that decides.
+   */
+  private changeActionOwnerSessionId(message: ChangeActionMessage): string | undefined {
+    if (message.type === 'applyDraftEdit' || message.type === 'discardDraftEdit' || message.type === 'revertDraftEdit') {
+      return this.changeSets.getEditSessionId(message.id);
+    }
+    return this.changeSets.getChangeSetSessionId(message.id);
+  }
+
+  /**
    * Reserve the workspace for one file action. The result is structured on
    * purpose: a refused start used to be indistinguishable from "the store had
    * nothing to do", which is exactly how a blocked draft became silent.
@@ -3561,7 +3578,18 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     // The draft's own session decides. A project-level pass serves sessions that
     // are not in view, so the viewed conversation must never veto — or authorize —
     // another session's write.
-    const session = options.ownerSession ?? this.sessionStore.getActiveSession();
+    const activeSession = this.sessionStore.getActiveSession();
+    const ownerSessionId = this.changeActionOwnerSessionId(message);
+    // An explicit owner is the host's project-level pass. Any other action belongs
+    // to the viewed conversation; a delayed message naming another session's draft
+    // is stale and must not borrow this conversation's mode or slot.
+    if (!options.ownerSession && ownerSessionId && ownerSessionId !== activeSession.id) {
+      const targetMode = this.sessionApprovalMode(ownerSessionId);
+      this.postChangeActionFeedback(message, 'failed', readonlyActionBlocked(targetMode, message.type)
+        ? this.t('readonlyModeBlocked') : this.t('approvalIdentityMismatch'));
+      return { ok: false, phase: 'mode_denied', reason: 'session_mismatch' };
+    }
+    const session = options.ownerSession ?? activeSession;
     // The draft's own conversation decides its mode, exactly as it decides what
     // may be written. There is no project-wide policy to consult.
     const approvalMode = normalizeApprovalMode(session.approvalMode);
@@ -7679,7 +7707,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
 
   private canDrainSession(session: ChatSession): boolean {
     return !this.modeTransitions.has(session.id) && (this.sessionApprovesAll(session)
-      || (session.approvalMode === 'readonly' && this.draftRuns.hasInvestigationPending(session.id)));
+      || (normalizeApprovalMode(session.approvalMode) === 'readonly' && this.draftRuns.hasInvestigationPending(session.id)));
   }
 
   private automaticCommands(sessionId: string): WebviewDraftRun[] {
@@ -8078,7 +8106,14 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       historyUse = await this.sessionStore.acquireSessionUse(session.id);
       const epoch = this.externalAuthorizationEpoch;
       if (!run || run.sessionId !== session.id || run.historyInvalidationId || run.historyOriginUnverified
-        || session.pendingHistoryTruncation || (approvalMode === 'readonly' && !investigation?.allows(run))) return;
+        || session.pendingHistoryTruncation || (approvalMode === 'readonly' && !investigation?.allows(run))) {
+        if (run && approvalMode === 'readonly' && run.sessionId === session.id) {
+          this.draftRuns.recordPendingRefusal(id, run.specHash,
+            !vscode.workspace.isTrusted ? this.t('readonlyUntrusted')
+              : !investigation?.allows(run) ? this.t('readonlyCommandExpired') : this.t('readonlyModeBlocked'));
+        }
+        return;
+      }
       // Stable identity instead of visibility: the session must still be the same
       // live, non-deleted record. Every scope, grant, dependency and truncation
       // check below is unchanged, so this widens nothing but the trigger.
@@ -8086,7 +8121,13 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         && !this.modeTransitions.has(session.id) && !session.pendingHistoryTruncation
         && normalizeApprovalMode(session.approvalMode) === approvalMode
         && (investigation ? investigation.allows(run) : epoch === this.externalAuthorizationEpoch);
-      if (!authorized()) return;
+      if (!authorized()) {
+        if (approvalMode === 'readonly') {
+          this.draftRuns.recordPendingRefusal(id, run.specHash,
+            !vscode.workspace.isTrusted ? this.t('readonlyUntrusted') : this.t('readonlyModeBlocked'));
+        }
+        return;
+      }
       const selectedProjectUri = session.projectScopeUri;
       // Ask mode: the user clicked this exact card, so the click is the
       // confirmation surface. It is bound to id + specHash and never persisted.
@@ -8094,16 +8135,27 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         ? { draftRunId: run.id, specHash: run.specHash } : undefined;
       // The mode or exact click authorizes this literal command. Never use a
       // read grant, or an earlier investigation, to authorize an external cwd.
-      if (!hasCommandAuthority(approvalMode, run, userOverride, investigation)) return;
+      if (!hasCommandAuthority(approvalMode, run, userOverride, investigation)) {
+        if (approvalMode === 'readonly') {
+          this.draftRuns.recordPendingRefusal(id, run.specHash, this.t('readonlyCommandExpired'));
+        }
+        return;
+      }
       const rootTaskId = taskForSegment(session, run.agentRunId)?.id ?? run.agentRunId;
       const authorization = await inspectAutomaticRunAuthorization(run, this.externalEffectGrants, approvalMode, false,
         selectedProjectUri, undefined, userOverride, investigation);
-      if (!authorization.allowed || !authorized()) return;
+      if (!authorization.allowed || !authorized()) {
+        if (approvalMode === 'readonly' && this.draftRuns.get(id)?.status === 'pending') {
+          this.draftRuns.recordPendingRefusal(id, run.specHash,
+            !vscode.workspace.isTrusted ? this.t('readonlyUntrusted') : this.t('readonlyModeBlocked'));
+        }
+        return;
+      }
       const { scope } = authorization;
       if (!investigation && scope.externalUris.length) {
         this.externalEffectGrants.grant(draftRunIdentity(run), scope);
       }
-      await this.draftRuns.approveAndRun(id, authorization.authorizedUris, {
+      const result = await this.draftRuns.approveAndRun(id, authorization.authorizedUris, {
         expectedSpecHash: run.specHash,
         onLeaseBusy: () => {
           if (this.approveAllAttempted.delete(id)) {
@@ -8121,6 +8173,11 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
           }
         }
       });
+      if (approvalMode === 'readonly'
+        && (result ? result.status === 'pending' : this.draftRuns.get(id)?.status === 'pending')
+        && !this.draftRuns.investigation(session.id)?.allows(run)) {
+        this.draftRuns.recordPendingRefusal(id, run.specHash, this.t('readonlyCommandExpired'));
+      }
     } catch (error) {
       if (investigation && run) this.draftRuns.recordPendingRefusal(id, run.specHash, getErrorMessage(error));
       vscode.window.showWarningMessage(getErrorMessage(error));
@@ -8761,6 +8818,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private async startBackgroundRun(script: SafeNpmScript, requestedMaxRounds: number): Promise<void> {
+    if (this.modeTransitions.has(this.sessionStore.activeSessionId)) return;
     if (this.sessionApprovalMode(this.sessionStore.activeSessionId) === 'readonly') return;
     if (this.isBusy || this.isStartingRun) {
       return;
@@ -8830,6 +8888,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private async resumeBackgroundRun(): Promise<void> {
+    if (this.modeTransitions.has(this.sessionStore.activeSessionId)) return;
     if (this.sessionApprovalMode(this.sessionStore.activeSessionId) === 'readonly') return;
     if (this.isBusy || this.isStartingRun) {
       return;
@@ -9064,7 +9123,12 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
 
   private async saveAgentCheckpoint(session: ChatSession, message: ChatMessage, checkpoint: RunCheckpoint): Promise<void> {
     if (!this.isCurrentHistoryMessage(session, message)) return;
-    if (!validReadonlyCheckpoint(checkpoint) || crossesReadonlyBoundary(checkpoint.request.approvalMode, session.approvalMode)) {
+    // A read-only session must never accept another mode's artifacts. The reverse
+    // transition is the user aborting a read-only run by switching back to ask:
+    // that run's own checkpoint is still persisted as history, and resume blocks
+    // crossing the boundary, but it must not fail the save of its final state.
+    if (!validReadonlyCheckpoint(checkpoint)
+      || (normalizeApprovalMode(session.approvalMode) === 'readonly' && checkpoint.request.approvalMode !== 'readonly')) {
       throw new Error(this.t('readonlyModeBlocked'));
     }
     // This session now owns run evidence of the current launch, so its durable
@@ -9654,7 +9718,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         && (prior?.runCheckpoint?.stopReason ?? prior?.runCheckpointArchive?.summary.stopReason) === 'no_progress_loop';
       const recovery = stoppedTurn ? await this.sessionStore.getRecoveryCheckpoint(prior!.id) : undefined;
       if (stoppedTurn && !recovery) throw new Error('Saved no-progress checkpoint unavailable; restore the session before continuing.');
-      const recoverPriorTurn = recovery && !crossesReadonlyBoundary(recovery.request.approvalMode, taskSession.approvalMode);
+      const recoverPriorTurn = recovery && validReadonlyCheckpoint(recovery)
+        && !crossesReadonlyBoundary(recovery.request.approvalMode, taskSession.approvalMode);
       if (recoverPriorTurn) sendOptions = { ...sendOptions, noProgressRecovery: recovery };
       if (taskSession.approvalMode !== 'readonly' && !promptOnlyRequested && priorTask && !sendOptions.replaceMessageId && !sendOptions.backgroundRunId
         && requestsCommandCorrection(prompt)) {

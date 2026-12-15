@@ -518,6 +518,16 @@ export class ChangeSetStore {
     };
   }
 
+  /** Owning conversation of an edit, pending or applied, without exposing the edit. */
+  public getEditSessionId(editId: string): string | undefined {
+    return this.findEdit(editId)?.changeSet.sessionId;
+  }
+
+  /** Owning conversation of a ChangeSet; a missing or compacted set answers undefined. */
+  public getChangeSetSessionId(changeSetId: string): string | undefined {
+    return this.changeSets.get(changeSetId)?.sessionId;
+  }
+
   public getEditUris(editIds: readonly string[]): string[] {
     const requested = new Set(editIds);
     const uris = new Set<string>();
