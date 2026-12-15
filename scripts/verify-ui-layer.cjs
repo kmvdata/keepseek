@@ -17,11 +17,11 @@ const ROOT = path.resolve(__dirname, '..');
 // Snapshots of the input bundle. The per-conversation command-menu settings
 // (model, approval, threshold, effort) intentionally changed the menu fragments,
 // and the approval-mode picker later moved from the command menu to its own
-// composer button, so the input hashes were refreshed with those changes; any
+// composer button and gained the session-bound read-only choice. Any
 // further drift still fails this check until it is reviewed and the snapshot is
 // updated.
 const FROZEN_INPUT_HASHES = {
-  getInputScript: 'cd04e715ff571d7bcaf0f7e297186ca5d8c9a0426031c3873dd55264d833af69',
+  getInputScript: '649522db77b0b500ee0b1fbdb167974e9ea5960196f59894b0b11e82ce108fe2',
   getInputStyles: '92f3dcd1001f4745c03e4c115e8adc6a841f80753622bdc0325696b9050291a8',
   getInputTemplate: 'a0183cb35c3eec78b167cb87e108b71f74158a0f84710b6770654d7a6c17a97b'
 };

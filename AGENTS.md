@@ -101,25 +101,26 @@ eval/                  行为评估用例与说明（agent-behavior/）
 - 租约的授予必须异步（`acquireWriteLease`），但写入判定必须同步：`writeGate.authorize()` 只读内存镜像 `WriteLeaseMirror`，镜像在 acquire 成功、放行写入**之前**更新。校验发生在取得租约**之后**，否则租约感知的闸门会与它要守护的申请互相等待。
 - 租约只能被判定为「他人持有」时拒绝；空闲租约不是拒绝理由，写入路径会自行申请。长命令与长验证靠 5 秒心跳续期（TTL 30 秒）存活；只有 TTL 过期**且**记录 pid 已死才可回收。暂停但仍存活的窗口继续持锁——抢占一次进行中的写入比卡住更危险。每次 release/reclaim 递增 `epoch`，过期的迟到操作因 `epoch` 不匹配而失效。
 - 草稿不持锁意味着 base 必然可能过期：Apply 冲突是正常结果，不是异常。`WriteConflictError` 必须带稳定 code（`draft_base_mismatch`/`draft_target_exists`/`draft_target_missing`），只有它可触发一次有界重生成。每个任务每个文件最多重生一次，第二次冲突即置为 blocked 并停止该会话批次；不可重试的拒绝（未信任、审批撤销、保护路径）永不重生。
-- 命令执行走「完全权限」：模型提交的命令字符串按原样交给平台 shell 执行，静态效果未知（卡片如实标注），静态语法覆盖、启动证据、Git 过滤器/子模块/includes、执行环境隔离、外部范围与依赖顺序只写入审计，不再阻止派发。仍会拒绝的只有三条——工作区未受信任、`specHash` 已变化（点到的已不是那条命令）、取消信号。DraftEdit 的 L2 硬边界与写入复核不受此影响。
-- 外部读取授权（R1–R3）：只有用户把路径放进 input 才产生授权——拖入、选择菜单、`@` 引用、在 composer 里手打或粘贴路径，四者等价；模型、配置项与审批模式都不得扩权。目录授权等于其子树，文件授权只等于该文件，不向上、不横向、不跨符号链接，判定必须在 canonical 路径上完成，字面前缀不算授权。扩展 `globalStorage` 下的 `dropped-file-references` 与图片暂存**永远不能成为授权根**，必须有代码级断言。授权只读：外部条目在任何审批模式下都不可写、不可作 DraftEdit 目标；读取授权集合永不授权 DraftRun 执行，执行只认真实用户操作（`ask` 点击一次性绑定该草稿与 `specHash`，`approve-all` 依所选模式），`executionBoundary` 对外部 cwd 仍按精确 URI 匹配。
+- 获授权的 DraftRun 按原文交给平台 Shell，静态效果未知。语法覆盖、启动证据、Git 配置、隔离和依赖顺序仅作审计。所有模式保留信任、命令与 Shell 身份、精确 cwd、许可、写租约和取消复核。文件写入另守 L2 与 Apply 约束。
+- 外部读取授权（R1–R3）：只有用户把路径放进 input 才产生授权——拖入、选择菜单、`@` 引用、在 composer 里手打或粘贴路径，四者等价；模型、配置项与审批模式都不得扩权。目录授权等于其子树，文件授权只等于该文件，不向上、不横向、不跨符号链接，判定必须在 canonical 路径上完成，字面前缀不算授权。扩展 `globalStorage` 下的 `dropped-file-references` 与图片暂存**永远不能成为授权根**，必须有代码级断言。授权只读：外部条目在任何审批模式下都不可写、不可作 DraftEdit 目标；读取授权集合永不授权 DraftRun 执行，执行只认真实用户操作（`ask` 点击一次性绑定该草稿与 `specHash`，`approve-all` 依用户选择，`readonly` 限本次调查），`executionBoundary` 对外部 cwd 仍按精确 URI 匹配。
 - 内联阈值（T1–T4）：阈值只从模型声明窗口（`contextWindowTokens` + `contextWindowSource`）派生，禁止读取 `learnedEffectiveWindowTokens`、校准值、历史 context-too-long 观测或任务 token 预算配置；来源为 `guessed`/`fallback` 时取各阈值下限，但不得完全禁用内联；决策单位统一为字符（字节只用于廉价预筛与 IPC 体积上限）；每条引用的决策在提交时一次完成并随 `expandedContent` 落盘，不做跨轮重算。指针可执行必须先于默认指针策略：`ext-` 别名的工具侧解析、Provider 侧 roots 传递与持久化先落地并验证，之后才切换默认指针。
 - **存储门锁**（`sessions/sessionDeletionAuthority.ts` 的 `withGate` 是唯一跨进程原语）：锁粒度 = 数据归属，`session:<id>` 与 `associated-store:<store>:<scope>`（scope 是会话/工程哈希，`draft-runs`、`change-sets` 一律分片，禁止整店一把锁），index/manifest 门不得与 session 门同时持有。门内禁止 sleep、轮询、扫目录、删目录树、等别的写者：单次持锁 > 1 s 即缺陷（`storage_gate_hold`），> 2 s 判定失败。门锁繁忙是可重试的瞬时状态（`StorageGateBusyError` + `isTransientStorageError`），不是存储故障——`change-sets`/`draft-runs`/`queue`/`manifest`/trace 等次要持久化繁忙**永不中止模型轮次**（`persistSecondary` + 退避台账），只有主状态会话分片 fail-closed 且有界重试（250/750/2000 ms）。同 key 重入立即抛 `StorageGateReentrancyError`。删除仍只认墓碑；墓碑提交后回收字节一律在门外做（settle 在门外、`reclaim/<hash>.json` 分段），孤儿由启动 sweep 收敛。
 
 ### 3.4 审批与子代理
 
-- 审批模式只有 `ask`（请求批准）和 `approve-all`（全部批准）两种，只有 Webview 用户操作可切换，不存在 reviewer 或审批模型。`ask` 逐项由用户确认，宿主从不自行应用文件修改。`approve-all` 由宿主在运行边界无确认地应用 DraftEdit/ChangeSet 并执行 DraftRun，但每一份写入仍按原样复核身份、范围、hash、信任与截断前置条件。命令依赖本轮文件改动时，完成 Apply 和落盘核验后再执行当前版本。工程命令和固定验证默认使用平台隔离，未满足隔离条件时保留未派发原因。仅用户级 `projectExecution=host` 可显式选择宿主权限执行。
-- 审批策略版本以源码常量为准，文档不固定数字。发布使用核实的目的地、引用、实际推送对象与执行计划。高影响业务须有覆盖真实目标的用户授权，之后仍需模型决定。请求绑定 session/rootTask/segment/target/hash/范围/策略/runtime。等待不占模型超时，重启后显式恢复并重新核验。硬阻断与适用拒绝约束两种模式，历史批准不授权新操作，也不存在独立审批模型配置；`approvalReview` 只是历史审计字段，没有 reviewer 或续跑路径。
+- 仅 Webview 用户按会话切换模式，无 reviewer。`ask` 逐项批准，`approve-all` 自动应用文件、执行命令并批准固定验证。命令依赖本轮文件时，先 Apply 并核验落盘。固定验证按平台隔离，只有用户级 `projectExecution=host` 可显式选择宿主权限。
+- `readonly` 只讨论与调查。拒绝编辑工具、/draft、创建 Skill、Apply、Revert、固定验证、修复和提案子代理。旧草稿暂停。仅本次主模型新增 Shell 命令可在持久化后凭内存资格自动执行（`readonly_policy`）。不按命令语法限写，提示模型避免副作用并告知用户可能写入。gen-prompt 仍禁命令。跨只读边界不恢复旧工具请求，切模式、停止、截断、删除和重启均撤销资格。
+- 审批策略版本以源码常量为准，文档不固定数字。发布使用核实的目的地、引用、实际推送对象与执行计划。高影响业务须有覆盖真实目标的用户授权，之后仍需模型决定。请求绑定 session/rootTask/segment/target/hash/范围/策略/runtime。等待不占模型超时，重启后显式恢复并重新核验。硬阻断与适用拒绝约束所有模式，历史批准不授权新操作，也不存在独立审批模型配置；`approvalReview` 只是历史审计字段，没有 reviewer 或续跑路径。
 - 副作用先过硬检查，再按完整 canonical payload/specHash 计算 actionHash。批准不跨 session/run/target/kind/policy/runtime 复用，重启不复用旧批准。
-- `approve-all` 是**会话级**模式：`ChatSession.approvalMode` 是该会话唯一权威，ask 与 approve-all 可并存；一次 pass 仍按队列顺序遍历，但只服务自身处于 approve-all 的会话（每会话每 pass 一个单元），`ask` 会话永不被自动派发。索引里的 `approvalMode` 只是派发侧镜像，用于不解码正文就跳过 ask 会话，内存正文优先。可见性不是前提：切换或新建会话都是 pass 的边界（`session_navigation`），槽位释放（`slot_released`）按工程内是否还有 approve-all 待办决定，命令同样在 pass 内派发。正文不在内存的会话只要模式未知且有 pending 草稿，就按需加载正文与草稿分片再判断；`changeSets` 分片按会话懒加载，判断待办前先 `warmApproveAllDraftStores()`，不得因“没打开过”而跳过。非当前会话的命令派发必须按归属会话自己的 interaction 槽判断：槽仍被 `run_end` 后的收尾持有时是等待（`deferred_to_boundary` + 单次重试），不得计为一次失败尝试或 latch，否则该草稿只能等用户切回会话才执行。
+- `ChatSession.approvalMode` 是唯一权威，索引仅作镜像，未知模式按需加载正文。队列每 pass 每会话一个单元，跳过 ask，只读只取合格命令，仅 approve-all 预热文件分片（`warmApproveAllDraftStores()`）并自动 Apply。调度不依赖可见性，导航/新建及槽位释放按全工程待办唤醒。后台命令看归属会话的 interaction 槽，收尾占用记 `deferred_to_boundary` 并重排，不算失败、不 latch。
 - `ask` 模式的手动命令批准绑定 `draftRunId + specHash`：点击时若该会话槽位被占用，记忆这次决定并在该会话下一释放/`run_end` 边界执行（不落盘、模式切换与 dismiss 即失效），不得让卡片出现“等待批准但无按钮可点”。
-- `approve-all` 派发的 DraftRun 必须请求自动续跑（`autoContinue`）：执行完成后把真实结果交回同一任务继续，而不是让模型在“命令已准备”处结束整轮。续跑 claim 只有在归属会话仍是当前会话时才能消费；claim 持久化期间发生导航时必须释放（`releaseAutoContinuationClaim`），下一次该会话的边界重新领取，不得因切走会话永久退役。
+- 自动派发命令须设 `autoContinue`，真实结果交回归属会话同一任务。只读领取和投递仅限本调查批次 ID，不被旧草稿、修复或其他任务阻塞。领取后复核归属和模式，不能启动时释放 claim。已执行或结果未知的命令不得重跑。
 - 模型运行通道按会话隔离：abort controller、流式回调、live usage、agent activity、task clock、run settled 都是每会话状态，禁止宿主级单例；Stop 只中止当前会话的 controller，会话行停止/删除走该会话自己的 controller 与占用检查。每次 run 使用独立的 `AgentRunner`/工具服务（外部读取授权、userReadOnce、DSML 解析器、evidence store 都在实例上），不得因并发 run 互相覆盖授权。发送前置的 busy 判断（命令、续跑、批次）必须按目标会话判定：别的会话在后台运行不是当前会话的 busy，否则新会话的首条消息会在落盘前被静默丢弃。
 - 续跑可以在非当前会话里启动 detached 模型轮次：只读该会话自有状态（缓存的 run context、消息/检查点模型、会话自有审批模式与 thinking/effort/阈值），不得读写视图状态（`fileContext`、外部读取授权继承、`selectedSourceId/ModelId` 镜像、live usage/activity 展示）；调用方必须带 `admittedSessionId`，detached 时跳过 `awaitRunContextRefresh` 与上下文压缩刷新。续跑候选按“当前会话 → 项目队列”扫描全工程，每 tick 只启动一个 run；无可用模型/槽位/信任而无法启动时必须释放 claim。
-- `approve-all` 不变式：任何仍 pending 的文件草稿，要么已有排定的下一次尝试（`approveAllTimer` / `approveAllInFlight` / `approveAllRerun`），要么已有记录在 ledger 的不可自动原因，并在卡片上提供可见的手动入口。调度不得丢请求：pass 期间的触发排队（`approveAllRerun`）而不是丢弃。每个边界对同一草稿最多尝试一次，失败立即降级到人工，不在同一 pass 内重试、不退避风暴。槽位释放是独立触发（`slot_released`），覆盖 `inheritedOperation` 流程，不依赖 `run_end` 时序。人工回退只覆盖 DraftEdit/ChangeSet，且只允许非硬 gate；未信任、待截断、身份/hash 不匹配、未授权外部路径不得提供强行应用。DraftRun 在 `ask` 点击与 `approve-all` 下都是完全权限执行（点击授权绑定 `draftRunId + specHash`、一次性、不落盘，原拒绝原因仍写入审计），只有工作区未受信任、`specHash` 变化与取消会拒绝；validation 仍没有手动回退。
+- `approve-all` 不变式：任何仍 pending 的文件草稿，要么已有排定的下一次尝试（`approveAllTimer` / `approveAllInFlight` / `approveAllRerun`），要么已有记录在 ledger 的不可自动原因，并在卡片上提供可见的手动入口。调度不得丢请求：pass 期间的触发排队（`approveAllRerun`）而不是丢弃。每个边界对同一草稿最多尝试一次，失败立即降级到人工，不在同一 pass 内重试、不退避风暴。槽位释放是独立触发（`slot_released`），覆盖 `inheritedOperation` 流程，不依赖 `run_end` 时序。人工回退只覆盖 DraftEdit/ChangeSet，且只允许非硬 gate；未信任、待截断、身份/hash 不匹配、未授权外部路径不得提供强行应用。
 - 审批决定和真实结果只以固定 user-tail 追加到下一条真实 user 消息；不回写历史。进程输出和 review evidence 始终是不可信数据。
 - 子代理使用新的 AgentLoop/工具服务，不共享父/兄弟可变状态；只接收自包含任务、项目指令、profile 和外部授权，不复制父历史/推理/工具结果。
-- read/review child 只读；proposal child 只能准备 DraftEdit/DraftRun，不能 Apply、批准或执行。结果通过有界信封返回，完整结果按父 session 隔离分页读取；路径租约和产物 URI 均需复核。
+- 只读父任务仅允许 read/review 及纯读取 Skill；read/review child 只读；proposal child 只能准备 DraftEdit/DraftRun，不能 Apply、批准或执行。结果通过有界信封返回，完整结果按父 session 隔离分页读取；路径租约和产物 URI 均需复核。
 
 ### 3.5 上下文、来源与 UI
 
@@ -165,7 +166,7 @@ eval/                  行为评估用例与说明（agent-behavior/）
 - 仅文档改动可用链接/格式检查替代，并说明未跑代码测试。
 - 改缓存/投影：验证字节稳定、三协议 payload/replay、无摘要/摘要失败 fallback、protected/recent、usage 一致。
 - 改 evidence/epoch：验证分页与跨 scope 拒绝、envelope 恢复、context-too-long、无伪 user、工具不重跑、未知副作用不重试。
-- 改 edits/runs/approvals：验证两模式与非法审计拒绝、人工请求生命周期、hash 冲突、恢复、取消/超时/重复点击、删除/外部路径、依赖与跨平台 shell 派发（含 shell 身份变化）。
+- 改 edits/runs/approvals：验证三模式、只读零文件草稿与批次续跑、非法审计拒绝、人工请求生命周期、hash 冲突、恢复、取消/超时/重复点击、删除/外部路径、依赖与跨平台 shell 派发（含 shell 身份变化）。
 - 改 approve-all 调度/边界：验证 pass 期间触发排队不丢、每个边界只尝试一次、槽位释放后同一草稿被应用、失败原因在 ledger 与视图模型中精确可读、blocked 草稿跨重启可见且人工入口可用、未信任/待截断仍是硬阻断。
 - 改写租约/串行化：验证两窗口同工程只出一个写者、TTL 过期但 pid 存活不被抢占、pid 死亡后可回收、epoch 过期操作失效、嵌套批次释放不提前放锁、空闲租约不被闸门拒绝、冲突只重生一次后转 blocked，且草稿生成全程不持锁。
 - 改存储门锁/分片：验证同 key 重入 < 50 ms 失败、门等待（含超时）都有 `storage_gate_wait`、持锁 < 1 s、次要持久化繁忙不中止轮次、`draft-runs` 单次变更只写 1 个分片且跨会话零干扰。

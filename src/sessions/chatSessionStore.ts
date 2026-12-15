@@ -39,6 +39,7 @@ import {
   SESSION_COMMAND_SETTINGS_VERSION,
   cloneSessionCommandSettings,
   normalizeSessionAgentSettings,
+  isApprovalMode,
   normalizeSessionApprovalMode,
   normalizeSessionModelSelection,
   resolveSessionCommandSettings,
@@ -480,17 +481,24 @@ export class ChatSessionStore {
   }
 
   public async setApprovalMode(approvalMode: ApprovalMode): Promise<boolean> {
-    if (approvalMode !== 'ask' && approvalMode !== 'approve-all') return false;
+    if (!isApprovalMode(approvalMode)) return false;
     const session = this.getActiveSession();
     if (normalizeSessionApprovalMode(session.approvalMode) === approvalMode
       && session.commandSettingsVersion === SESSION_COMMAND_SETTINGS_VERSION) {
       return false;
     }
 
+    const previous = { approvalMode: session.approvalMode, commandSettingsVersion: session.commandSettingsVersion,
+      updatedAt: session.updatedAt };
     session.approvalMode = approvalMode;
     session.commandSettingsVersion = SESSION_COMMAND_SETTINGS_VERSION;
     session.updatedAt = new Date().toISOString();
-    await this.persist();
+    try {
+      await this.persist();
+    } catch (error) {
+      Object.assign(session, previous);
+      throw error;
+    }
     return true;
   }
 

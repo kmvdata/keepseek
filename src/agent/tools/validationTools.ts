@@ -71,6 +71,9 @@ export class ValidationToolService implements ValidationToolAdapter {
       ...result
     });
 
+    if (input.approvalMode === 'readonly') {
+      return JSON.stringify(createResult({ errorType: 'authorization_denied', error: localizeValidation(input.language, 'notAuthorized') }));
+    }
     if (!SAFE_NPM_SCRIPTS.has(input.script)) {
       return JSON.stringify(createResult({
         errorType: 'unsupported_script',
@@ -208,7 +211,7 @@ export class ValidationToolService implements ValidationToolAdapter {
 }
 
 export async function getAvailableSafeValidationScripts(approvalMode?: ApprovalMode): Promise<SafeNpmScript[]> {
-  if (!vscode.workspace.isTrusted) {
+  if (approvalMode === 'readonly' || !vscode.workspace.isTrusted) {
     return [];
   }
   const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
@@ -257,6 +260,7 @@ export async function preflightSafeValidation(input: {
   language: KeepseekLanguage;
   approvalMode?: ApprovalMode;
 }): Promise<ValidationPreflightResult> {
+  if (input.approvalMode === 'readonly') return { status: 'blocked', error: localizeValidation(input.language, 'notAuthorized') };
   if (!SAFE_NPM_SCRIPTS.has(input.script)) {
     return { status: 'blocked', error: localizeValidation(input.language, 'unsupportedScript', input.script) };
   }

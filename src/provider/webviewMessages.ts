@@ -43,7 +43,7 @@ export interface PromptImageInput {
 }
 
 export type WebviewMessage =
-  | { type: 'setApprovalMode'; mode: ApprovalMode }
+  | { type: 'setApprovalMode'; sessionId: string; mode: ApprovalMode }
   | { type: 'ready' }
   | { type: 'retryInteraction' }
   | { type: 'startupRendered'; revision?: number }

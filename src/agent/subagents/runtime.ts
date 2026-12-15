@@ -33,6 +33,7 @@ import {
   READ_EVIDENCE_TOOL_NAME,
   READ_WORKSPACE_FILE_TOOL_NAME,
   READ_SUBAGENT_RESULT_TOOL_NAME,
+  isDraftEditPreparationTool,
   RUN_DRAFT_TOOL_NAME
 } from '../protocol';
 import { AgentLoop } from '../runner';
@@ -379,6 +380,10 @@ export class SubagentRuntime implements SubagentToolAdapter {
     });
     if (!resolvedProfile) {
       return toolError('subagent_profile_not_found', `Unknown or inactive subagent profile: ${requestedProfile ?? ''}`);
+    }
+    if (parentRequest.approvalMode === 'readonly' && (resolvedProfile.lane === 'proposal'
+      || resolvedProfile.toolNames.some(name => isDraftEditPreparationTool(name) || name === RUN_DRAFT_TOOL_NAME))) {
+      return toolError('readonly_edit_forbidden', 'Read-only mode allows research and review only. / 只读模式仅可委派调查和审查。');
     }
     const profile = restrictSubagentRuntimeProfile(resolvedProfile, {
       nested: Boolean(parentChild),
@@ -870,6 +875,7 @@ export class SubagentRuntime implements SubagentToolAdapter {
       const response = await runner.run({
         ...(resumeCheckpoint?.request ?? {}),
         checkpoint: resumeCheckpoint,
+        approvalMode: input.context.parentRequest.approvalMode === 'readonly' ? 'readonly' : undefined,
         prompt: input.input.task,
         model,
         // Subagents are deliberately non-thinking regardless of the parent

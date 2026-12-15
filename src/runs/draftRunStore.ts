@@ -1,5 +1,6 @@
+import { ReadonlyCommands } from './readonlyCommands';
 import { analyzeCommandCapability, normalizeCommandCapabilityDiagnostic, proposalBlockingDiagnostic } from '../approvals/authorization/commandCapability';
-import { CommandCapabilityError } from '../approvals/authorization/executionBoundary';
+import { CommandCapabilityError, hasCommandAuthority } from '../approvals/authorization/executionBoundary';
 import { hashDraftRunSpec, normalizeDraftRunPlan, normalizeDraftRunSpecForLoad, normalizePythonEnvironment } from './draftRunProposal';
 import { describeExecutionBoundaryFacts, pendingBoundaryDecision } from './executionBackend';
 import { normalizeCommandRecoveryResponse } from './commandRecovery';
@@ -82,7 +83,7 @@ const UNSAFE_CONTROL_CHARACTER_PATTERN = new RegExp('[\\x00-\\x08\\x0B\\x0C\\x0E
 
 export type WebviewDraftRun = Omit<DraftRun, 'outputHead' | 'outputTail' | 'gitCommitPlan' | 'gitPushAttempt' | 'commandRecoveryResponse'> & {
   output: string;
-
+  readonlyCommand?: 'queued' | 'paused' | 'untrusted';
 };
 
 export interface DraftRunStoreEvent {
@@ -101,6 +102,36 @@ export interface DraftRunAutoContinuationClaim {
 
 export class DraftRunStore {
   private readonly draftRuns = new Map<string, DraftRun>();
+  private readonly investigations = new Map<string, ReadonlyCommands>();
+
+  public beginInvestigation(sessionId: string, messageId: string, previous?: readonly DraftRunProposal[]): ReadonlyCommands {
+    this.revokeInvestigation(sessionId);
+    const batch = new ReadonlyCommands(sessionId, messageId, previous);
+    this.investigations.set(sessionId, batch);
+    return batch;
+  }
+
+  public investigation(sessionId: string): ReadonlyCommands | undefined {
+    return this.investigations.get(sessionId);
+  }
+
+  public revokeInvestigation(sessionId: string): void {
+    this.investigations.get(sessionId)?.revoke();
+    this.investigations.delete(sessionId);
+  }
+
+  public revokeAllInvestigations(): void {
+    for (const sessionId of this.investigations.keys()) this.revokeInvestigation(sessionId);
+  }
+
+  public hasInvestigationPending(sessionId: string): boolean {
+    const batch = this.investigations.get(sessionId);
+    if (!batch) return false;
+    for (const run of this.draftRuns.values()) {
+      if (run.status === 'pending' && !isHistoryInactive(run) && batch.allows(run)) return true;
+    }
+    return false;
+  }
   private readonly knownDraftRunIds = new Set<string>();
   private readonly knownDisplayIds = new Set<string>();
   private readonly batchDisplays = new Map<string, DraftRunBatchDisplay>();
@@ -153,13 +184,15 @@ export class DraftRunStore {
           || draftRun.approvalHold?.status === 'waiting_user' || draftRun.status === 'pending' && draftRun.spec.restricted)) {
           // The persisted running boundary precedes all adapter calls. Approved
           // records with an explicit no-dispatch fact can request a fresh decision.
-          const directAsk = draftRun.authorizationSource === 'user_click' && !draftRun.approvalHold;
+          const canReviewAgain = !draftRun.approvalHold
+            && (draftRun.authorizationSource === 'user_click' || draftRun.authorizationSource === 'readonly_policy');
           draftRun.status = 'pending';
           draftRun.authorizationSource = undefined;
           draftRun.approvedAt = undefined;
           draftRun.finishedAt = undefined;
           draftRun.updatedAt = new Date().toISOString();
-          if (directAsk) {
+          if (canReviewAgain) {
+            draftRun.autoContinueRequested = undefined;
             draftRun.error = 'Window reloaded before command dispatch. Approve again to run. / 窗口重载时命令尚未派发，请重新批准。';
           } else {
             draftRun.approvalHold = { ...draftRun.approvalHold, status: 'paused',
@@ -428,6 +461,7 @@ export class DraftRunStore {
   }): DraftRun[] {
     if (this.findHistoryInvalidation(input.sessionId ?? '', input.messageId ?? '', input.agentRunId)) return [];
     const now = new Date().toISOString();
+    const investigation = input.approvalMode === 'readonly' ? this.investigation(input.sessionId ?? '') : undefined;
     const added = input.proposals.filter((proposal) => !this.draftRuns.has(proposal.id)).map((proposal): DraftRun => ({
       ...cloneProposal(proposal),
       agentRunId: input.agentRunId,
@@ -447,14 +481,19 @@ export class DraftRunStore {
     }));
     for (const draftRun of added) {
       const replacement = draftRun.spec.replacesDraftRun;
-      if (replacement) {
+      const replaced = replacement && this.draftRuns.get(replacement.draftRunId);
+      if (replacement && input.approvalMode === 'readonly' && (!replaced || !investigation?.contains(replaced))) {
+        draftRun.status = 'failed';
+        draftRun.error = 'Cannot replace a command from another investigation. / 无法替换其他调查批次的命令。';
+        draftRun.finishedAt = now;
+      } else if (replacement) {
         if (draftRun.status === 'pending') {
           const diagnostic = proposalBlockingDiagnostic(analyzeCommandCapability(draftRun.spec, undefined, input.approvalMode), input.approvalMode);
           if (diagnostic) {
             draftRun.status = 'needs_replan'; draftRun.capabilityDiagnostic = diagnostic; draftRun.finishedAt = now;
           }
         }
-        const original = this.draftRuns.get(replacement.draftRunId);
+        const original = replaced;
         const invalid = replacementInvalidReason(draftRun, replacement, original,
           { rootTaskRunIds: input.rootTaskRunIds, approvalInFlight: this.approving.has(replacement.draftRunId) });
         if (draftRun.status === 'pending') {
@@ -474,6 +513,7 @@ export class DraftRunStore {
           }
         }
       }
+      if (!this.knownDraftRunIds.has(draftRun.id)) investigation?.register(draftRun);
       this.draftRuns.set(draftRun.id, draftRun);
       this.knownDraftRunIds.add(draftRun.id);
       this.emitState(draftRun);
@@ -565,6 +605,7 @@ export class DraftRunStore {
     this.assertHistoryTruncationReady(scope);
     const affected = Array.from(this.draftRuns.values()).filter(run => run.sessionId === scope.sessionId
       && isHistoryOriginRemoved(scope, run));
+    this.revokeInvestigation(scope.sessionId);
     this.historyInvalidations.set(scope.id, structuredClone(scope));
     while (this.historyInvalidations.size > MAX_DRAFT_RUN_HISTORY) {
       this.historyInvalidations.delete(this.historyInvalidations.keys().next().value!);
@@ -869,6 +910,7 @@ export class DraftRunStore {
   }
 
   public dispose(): void {
+    this.revokeAllInvestigations();
     if (this.persistenceTimer) {
       clearTimeout(this.persistenceTimer);
       this.persistenceTimer = undefined;
@@ -884,6 +926,7 @@ export class DraftRunStore {
     authorizedExternalReferenceUris: ReadonlySet<string>,
     options: {
       autoContinue?: boolean;
+      onLeaseBusy?: () => void;
       /** Invokes a memoized inspection after this phase's caller-owned checks. */
       verifyScope?: (inspectScope: () => Promise<CommandScope>) => Promise<void | VerifiedDraftRunLaunch>;
       selectedProjectUri?: string;
@@ -903,10 +946,11 @@ export class DraftRunStore {
     } = {}
   ): Promise<DraftRun | undefined> {
     const draftRun = this.draftRuns.get(id);
-    // Full access: a user click in ask mode, or approve-all itself, is the whole
-    // authority. Ordering gates (a pending prerequisite) stop being refusals.
-    const userDecided = Boolean(options.userOverride && draftRun
-      && bindsUserOverride(options.userOverride, draftRun)) || (options.approvalMode ?? 'ask') === 'approve-all';
+    // An exact click, approve-all, or a sealed investigation binds the decision.
+    // Command semantics and dependency order remain advisory.
+    const investigation = draftRun && options.approvalMode === 'readonly' ? this.investigation(draftRun.sessionId) : undefined;
+    const userDecided = draftRun && hasCommandAuthority(options.approvalMode, draftRun, options.userOverride, investigation);
+    if (options.approvalMode === 'readonly' && (!userDecided || !options.userApproval?.())) return undefined;
     if (!draftRun || isHistoryInactive(draftRun) || draftRun.status !== 'pending' || !hasNeverDispatched(draftRun)
       || (draftRun.dependency && !userDecided) || this.approving.has(id)) {
       return undefined;
@@ -915,7 +959,7 @@ export class DraftRunStore {
     // The click authority is bound to this proposal only; a stale binding is
     // dropped here rather than widening anything.
     const forced = bindsUserOverride(options.userOverride, draftRun);
-    const fullAccess = forced || (options.approvalMode ?? 'ask') === 'approve-all';
+    const fullAccess = userDecided;
     let executionStarted = false;
     let pausedForPersistence = false;
     let sessionUse: { release(): Promise<void> } | undefined;
@@ -932,6 +976,7 @@ export class DraftRunStore {
       });
       if (!writeGrant.acquired) {
         this.approving.delete(id);
+        options.onLeaseBusy?.();
         return undefined;
       }
     }
@@ -941,7 +986,8 @@ export class DraftRunStore {
       // once a new approval decision begins; a real failure is written again below.
       draftRun.error = undefined;
       const assertAuthorized = () => {
-        if (options.signal?.aborted || (options.userApproval && !options.userApproval())) {
+        if ((investigation && !investigation.allows(draftRun))
+          || options.signal?.aborted || (options.userApproval && !options.userApproval())) {
           throw new Error('DraftRun approval was cancelled or revoked.');
         }
         if (isHistoryInactive(draftRun) || this.draftRuns.get(id) !== draftRun || !['pending', 'approved', 'running'].includes(draftRun.status)) {
@@ -984,7 +1030,7 @@ export class DraftRunStore {
           const verifiedRemoteLaunch = await options.verifyScope?.(inspectScope);
           const current = await inspectScope();
           await validateDraftRunBeforeApproval(draftRun, authorizedExternalReferenceUris, current, approvalMode,
-            fullAccess ? (options.userOverride ?? { draftRunId: draftRun.id, specHash: draftRun.specHash }) : undefined);
+            options.userOverride, investigation);
           // Full access: the decision covers the scope it was given. Identity is
           // still enforced above by checkDraftRunApprovalBoundary.
           if (!fullAccess && ((fingerprint !== undefined && fingerprint !== current.fingerprint)
@@ -1015,7 +1061,7 @@ export class DraftRunStore {
           readonly: boundaryFacts.readonly
         });
         draftRun.status = 'approved';
-        draftRun.authorizationSource = 'user_click';
+        draftRun.authorizationSource = investigation ? 'readonly_policy' : 'user_click';
         draftRun.approvedAt = new Date().toISOString();
         draftRun.updatedAt = draftRun.approvedAt;
         this.emitState(draftRun);
@@ -1034,7 +1080,8 @@ export class DraftRunStore {
 
         await verifyScope();
         assertAuthorized();
-        const permit = this.authorization.createUserClickPermit(draftRun);
+        const permit = investigation ? this.authorization.createReadonlyPermit(draftRun, investigation)
+          : this.authorization.createUserClickPermit(draftRun);
         const { scope: verifiedScope, restrictedLaunch, verifiedRemoteLaunch } = await verifyScope();
         assertAuthorized();
         const abortController = new AbortController();
@@ -1238,10 +1285,13 @@ export class DraftRunStore {
   }
 
   public cancelAutoContinuations(sessionId: string): void {
+    let changed = false;
     for (const run of this.draftRuns.values()) {
-      if (run.sessionId === sessionId) run.autoContinueRequested = undefined;
+      if (run.sessionId !== sessionId || !run.autoContinueRequested || run.resultBoundMessageId) continue;
+      run.autoContinueRequested = undefined;
+      changed = true;
     }
-    this.schedulePersist(sessionId);
+    if (changed) this.schedulePersist(sessionId);
   }
 
   /**
@@ -1280,9 +1330,12 @@ export class DraftRunStore {
    * loaded or its interaction slot is touched: claiming is a durable mutation and
    * must not happen for a session this pass will not serve.
    */
-  private findReadyAutoContinuationBatch(sessionId: string): DraftRun[] | undefined {
+  private findReadyAutoContinuationBatch(sessionId: string, readonlyOnly: boolean): DraftRun[] | undefined {
+    const investigation = readonlyOnly ? this.investigation(sessionId) : undefined;
+    if (readonlyOnly && !investigation) return undefined;
     const sessionRuns = Array.from(this.draftRuns.values())
-      .filter((draftRun) => draftRun.sessionId === sessionId && !isHistoryInactive(draftRun));
+      .filter(run => run.sessionId === sessionId && !isHistoryInactive(run)
+        && (investigation ? investigation.allows(run) : run.authorizationSource !== 'readonly_policy'));
     if (sessionRuns.some((draftRun) => !TERMINAL_STATUSES.has(draftRun.status))) {
       return undefined;
     }
@@ -1302,8 +1355,8 @@ export class DraftRunStore {
   }
 
   /** True when the session has a continuation a host pass could start now. */
-  public hasReadyAutoContinuation(sessionId: string): boolean {
-    return this.findReadyAutoContinuationBatch(sessionId) !== undefined;
+  public hasReadyAutoContinuation(sessionId: string, readonlyOnly = false): boolean {
+    return this.findReadyAutoContinuationBatch(sessionId, readonlyOnly) !== undefined;
   }
 
   /**
@@ -1311,8 +1364,8 @@ export class DraftRunStore {
    * The in-memory claim happens synchronously; callers must await `persisted`
    * before starting a model request. A stored claim is fail-closed after restart.
    */
-  public claimReadyAutoContinuation(sessionId: string): DraftRunAutoContinuationClaim | undefined {
-    const readyBatch = this.findReadyAutoContinuationBatch(sessionId);
+  public claimReadyAutoContinuation(sessionId: string, readonlyOnly = false): DraftRunAutoContinuationClaim | undefined {
+    const readyBatch = this.findReadyAutoContinuationBatch(sessionId, readonlyOnly);
     if (!readyBatch) {
       return undefined;
     }
@@ -1329,13 +1382,15 @@ export class DraftRunStore {
     };
   }
 
-  public getPendingProviderTail(sessionId: string, language: KeepseekLanguage, excludedScope?: HistoryTruncationScope): {
+  public getPendingProviderTail(sessionId: string, language: KeepseekLanguage, excludedScope?: HistoryTruncationScope,
+    selectedIds?: ReadonlySet<string>): {
     content: string;
     draftRunIds: string[];
   } | undefined {
     const results = Array.from(this.draftRuns.values())
       .filter((draftRun) => draftRun.sessionId === sessionId
         && !isHistoryInactive(draftRun)
+        && (!selectedIds || selectedIds.has(draftRun.id))
         && (!excludedScope || excludedScope.sessionId !== sessionId
           || !isHistoryOriginRemoved(excludedScope, draftRun))
         && TERMINAL_STATUSES.has(draftRun.status)
@@ -1483,6 +1538,7 @@ export class DraftRunStore {
   }
 
   public clearSession(sessionId: string): void {
+    this.revokeInvestigation(sessionId);
     for (const [id, draftRun] of this.draftRuns) {
       if (draftRun.sessionId !== sessionId || draftRun.status === 'running') {
         continue;
@@ -2066,16 +2122,26 @@ function normalizeStoredDraftRun(value: unknown): DraftRun | undefined {
   // A spec with no launch content is not executable and cannot be guessed at;
   // it is surfaced as failed with an explicit repropose reason.
   const missingLaunch = !spec.launch;
+  // An audit field never confers authority. Do not turn a malformed record
+  // into a pending command or an eligible continuation in any mode.
+  const invalidReadonlyAudit = record.authorizationSource === 'readonly_policy'
+    && (spec.launch?.kind !== 'shell' || Boolean(spec.restricted) || record.status === 'pending'
+      || !record.approvedAt || hashDraftRunSpec(spec) !== record.specHash);
   const unfinishedHold = record.approvalHold !== undefined && ['pending', 'approved'].includes(record.status);
   const safeHold = unfinishedHold && hasNeverDispatched(record);
   return cloneDraftRun({
     ...record,
     spec,
+    authorizationSource: record.authorizationSource === 'readonly_policy' || record.authorizationSource === 'user_click'
+      || record.authorizationSource === 'delegated_approver' ? record.authorizationSource : undefined,
     executionStarted: typeof record.executionStarted === 'boolean' ? record.executionStarted : undefined,
     executionPhase: ['not_dispatched', 'spawn_failed', 'exited', 'result_unknown'].includes(record.executionPhase ?? '')
       ? record.executionPhase : 'result_unknown',
     ...(unfinishedHold && !safeHold ? { status: 'failed', executionStarted: undefined, executionPhase: 'result_unknown',
       error: 'Approval recovery could not verify that this command was never dispatched. / 审批恢复无法确认此命令从未派发。' } : {}),
+    ...(invalidReadonlyAudit ? { status: 'failed', authorizationSource: undefined, autoContinueRequested: undefined,
+      executionStarted: undefined, executionPhase: 'result_unknown',
+      error: 'Invalid read-only command audit record. / 只读命令授权记录无效。' } : {}),
     ...(missingLaunch ? { status: 'failed', executionStarted: false, executionPhase: 'not_dispatched',
       finishedAt: record.finishedAt ?? record.updatedAt,
       error: 'This DraftRun has no executable command and cannot run. Repropose it. / 此草稿没有可执行内容，无法运行，请重新提案。' } : {}),

@@ -31,8 +31,16 @@ export interface SessionCommandSettings {
   modelSelection?: ModelSelection;
 }
 
+export function isApprovalMode(value: unknown): value is ApprovalMode {
+  return value === 'readonly' || value === 'ask' || value === 'approve-all';
+}
+
+export function crossesReadonlyBoundary(before: unknown, after: unknown): boolean {
+  return (before === 'readonly') !== (after === 'readonly');
+}
+
 export function normalizeSessionApprovalMode(value: unknown): ApprovalMode {
-  return value === 'approve-all' ? 'approve-all' : DEFAULT_SESSION_APPROVAL_MODE;
+  return isApprovalMode(value) ? value : DEFAULT_SESSION_APPROVAL_MODE;
 }
 
 /**

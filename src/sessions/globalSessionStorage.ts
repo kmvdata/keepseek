@@ -16,7 +16,7 @@ import { executionTimeView } from './executionTimeStats';
 import { deleteStorageUri, withStorageCoordinator, writeJsonAtomic } from '../shared/atomicStorage';
 import type { StartupPerformanceTrace } from '../shared/startupPerformance';
 import type { ApprovalMode, ChatSession, ChatSessionSummary, WorkspaceSummary } from '../shared/types';
-import { normalizeSessionApprovalMode } from '../shared/sessionCommandSettings';
+import { isApprovalMode, normalizeSessionApprovalMode } from '../shared/sessionCommandSettings';
 import { ToolEvidenceStore } from '../agent/evidence/store';
 import { SessionObjectReadError, SessionObjectStore } from './sessionObjectStore';
 import { normalizeSessionTitle } from './sessionTitle';
@@ -1187,7 +1187,7 @@ function normalizeWorkspaceIndex(value: unknown, fallback?: WorkspaceMetadata | 
     activeSessionId: chooseActiveSessionIdFromEntries(sessions, nonEmptyString(value.activeSessionId), fallbackActiveId),
     // Legacy only: parsed so a pre-session-scope body can adopt it once, never
     // written by `saveWorkspace`.
-    ...(value.approvalMode === 'approve-all' || value.approvalMode === 'ask' ? { approvalMode: value.approvalMode } : {}),
+    ...(isApprovalMode(value.approvalMode) ? { approvalMode: value.approvalMode } : {}),
     sessions: sortIndexEntries(sessions),
     updatedAt: isoString(value.updatedAt, sessions[0]?.updatedAt ?? new Date(0).toISOString())
   };
@@ -1218,7 +1218,7 @@ function normalizeSessionIndexEntry(value: unknown, workspaceKey: string, worksp
     executionMs: nonNegativeDuration(value.executionMs),
     // Session-owned approval mode mirror. Absent for an entry written before the
     // field existed; the project-wide pass then reads the body instead of guessing.
-    ...(value.approvalMode === 'approve-all' || value.approvalMode === 'ask' ? { approvalMode: value.approvalMode } : {}),
+    ...(isApprovalMode(value.approvalMode) ? { approvalMode: value.approvalMode } : {}),
     messageCount: nonNegativeInteger(value.messageCount),
     workspaceKey,
     workspaceName: nonEmptyString(value.workspaceName) ?? workspaceName,

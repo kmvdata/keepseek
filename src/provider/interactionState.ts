@@ -1,4 +1,17 @@
+import type { WebviewMessage } from './webviewMessages';
+import type { ApprovalMode } from '../shared/types';
 import { createHash, randomUUID } from 'node:crypto';
+
+// Discard, reject, cancel and previews never write the project.
+const implementationActions = new Set<WebviewMessage['type']>([
+  'applyDraftEdit', 'applyChangeSet', 'applyAllDraftEdits', 'revertDraftEdit', 'revertChangeSet',
+  'createSkillDraft', 'continueRepair', 'startBackgroundRun', 'resumeBackgroundRun',
+  'approveDraftRun', 'approveDraftRunBatch', 'cloneDraftRun', 'releaseDraftRunDependency', 'authorizeDraftRunCwd'
+]);
+
+export function readonlyActionBlocked(mode: ApprovalMode | undefined, action: WebviewMessage['type']): boolean {
+  return mode === 'readonly' && implementationActions.has(action);
+}
 
 export type InteractionPhase = 'idle' | 'loading_session' | 'preparing_context' | 'preparing_task'
   | 'running' | 'saving' | 'action' | 'failed';

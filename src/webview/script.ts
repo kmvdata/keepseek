@@ -1917,7 +1917,7 @@ ${conversationsTitleRefreshFragment.source}
     }
 
     function openBackgroundRunDialog() {
-      if (!backgroundRunDialogOverlay || state.isBusy || isBackgroundActive()) return;
+      if (state.approvalMode === 'readonly' || !backgroundRunDialogOverlay || state.isBusy || isBackgroundActive()) return;
       var scripts = getBackgroundAvailableScripts();
       if (!scripts.length) return;
       backgroundRunDialogOpen = true;
@@ -1969,7 +1969,7 @@ ${conversationsTitleRefreshFragment.source}
       if (!Number.isFinite(selectedRounds) || selectedRounds < 1 || selectedRounds > maxRounds) {
         backgroundMaxRounds.value = String(maxRounds);
       }
-      backgroundStart.disabled = state.isBusy || isBackgroundActive() || scripts.length === 0;
+      backgroundStart.disabled = state.approvalMode === 'readonly' || state.isBusy || isBackgroundActive() || scripts.length === 0;
     }
 
     function renderBackgroundRun() {
@@ -2000,7 +2000,7 @@ ${conversationsTitleRefreshFragment.source}
       backgroundStatus.textContent = statusLabel;
       if (backgroundResume) {
         var canResume = run?.status === 'waiting_for_apply' && state.repairLoop?.status === 'ready_for_validation' && !state.isBusy;
-        backgroundResume.classList.toggle('hidden', run?.status !== 'waiting_for_apply');
+        backgroundResume.classList.toggle('hidden', state.approvalMode === 'readonly' || run?.status !== 'waiting_for_apply');
         backgroundResume.disabled = !canResume;
       }
       if (backgroundStop) {
@@ -3001,7 +3001,7 @@ ${conversationsSessionListFragment.source}
       renderPlanNote(planBlockers, t('planBlockers'), Array.isArray(plan.blockers) ? plan.blockers.join('\\n') : '');
       renderPlanNote(planCompletion, t('planCompletion'), plan.completionSummary || '');
       if (planContinueRepair) {
-        var canContinueRepair = state.repairLoop?.status === 'ready_for_validation' && canSubmitPrompt() && !isBackgroundActive();
+        var canContinueRepair = state.approvalMode !== 'readonly' && state.repairLoop?.status === 'ready_for_validation' && canSubmitPrompt() && !isBackgroundActive();
         planContinueRepair.classList.toggle('hidden', !canContinueRepair);
         planContinueRepair.disabled = !canContinueRepair;
       }
@@ -3344,7 +3344,10 @@ ${conversationsSessionListFragment.source}
       // A dependency is only a wait while its target can still settle. Once the host
       // converged it the record is needs_replan, so it must not render as waiting.
       var releaseableDependency = Boolean(dependency) && statusValue === 'pending';
-      if (draftRun.replacementDraftRunId && statusValue === 'needs_replan') {
+      if (state.approvalMode === 'readonly' && statusValue === 'pending') {
+        displayStatus = draftRun.readonlyCommand === 'untrusted' ? 'readonlyUntrusted'
+          : draftRun.readonlyCommand === 'queued' ? 'readonlyQueued' : 'readonlyPaused';
+      } else if (draftRun.replacementDraftRunId && statusValue === 'needs_replan') {
         displayStatus = 'superseded';
       } else if ((dependency || target?.status === 'dependency_blocked') && !['done', 'running', 'approved'].includes(statusValue)) {
         displayStatus = statusValue === 'pending' ? 'waiting_prerequisite' : 'dependency_blocked';
@@ -3368,7 +3371,7 @@ ${conversationsSessionListFragment.source}
         // The user already answered this card. Reporting "pending" would keep
         // asking for a decision the host is only waiting to spend.
         displayStatus = 'queued_decision';
-      } else if (statusValue === 'pending' && state.approvalMode !== 'ask'
+      } else if (statusValue === 'pending' && state.approvalMode === 'approve-all'
         && !['manual_required', 'denied', 'review_unavailable', 'needs_authorization'].includes(target?.status)) {
         // Approve all hands the draft to the host automatically; until it starts the
         // card reports that it is awaiting submission rather than under review.
@@ -3401,7 +3404,9 @@ ${conversationsSessionListFragment.source}
       if (typeof draftRun.gitQueryResult?.predicate === 'boolean') {
         meta.textContent += ' · ' + t(draftRun.gitQueryResult.predicate ? 'draftRunPredicateTrue' : 'draftRunPredicateFalse');
       }
-      if (draftRun.authorizationSource === 'delegated_approver' && !draftRun.approvalReview) {
+      if (draftRun.authorizationSource === 'readonly_policy') {
+        meta.textContent += ' · ' + t('readonlySource');
+      } else if (draftRun.authorizationSource === 'delegated_approver' && !draftRun.approvalReview) {
         meta.textContent += ' · ' + t('approvalSourceLabel') + ': ' + t('approvalSourceDelegatedExecution');
       } else if (draftRun.authorizationSource === 'user_click') {
         meta.textContent += ' · ' + t('approvalSourceLabel') + ': ' + t('approvalSourceUser');
@@ -3482,7 +3487,9 @@ ${conversationsSessionListFragment.source}
         && (!recoveryLabel || targetReason !== t('approvalReplanHistoricalStop'))) {
         appendApprovalStateNote(header, targetReason);
       }
-      if (releaseableDependency) {
+      if (state.approvalMode === 'readonly' && statusValue === 'pending') {
+        actions.append(createDraftRunActionButton(t('draftRunReject'), 'rejectDraftRun', draftRun, true));
+      } else if (releaseableDependency) {
         // A wait that can no longer resolve must stay actionable. Releasing clears the
         // wait only; running still rechecks the scope and the current approval policy.
         actions.append(createDraftRunActionButton(t('approvalReleaseDependency'), 'releaseDraftRunDependency', draftRun, false));
@@ -3720,7 +3727,7 @@ ${conversationsSessionListFragment.source}
       if (statusValue === 'needs_replan' || target?.status === 'needs_replan') {
         // Copying a blocked argv back into the composer never executes anything, so
         // Ask and Approve all expose the same correction action.
-        if (statusValue === 'needs_replan' && !approvalBlocked
+        if (state.approvalMode !== 'readonly' && statusValue === 'needs_replan' && !approvalBlocked
           && !draftRun.spec?.restricted && !draftRun.replacementDraftRunId) {
           container.append(createDraftRunActionButton(t('draftRunCloneForCorrection'), 'cloneDraftRun', draftRun, true));
         }
@@ -3770,7 +3777,7 @@ ${conversationsSessionListFragment.source}
         var uncertainResult = ['failed', 'cancelled'].includes(statusValue)
           && !(draftRun.executionStarted === false && ['not_dispatched', 'spawn_failed'].includes(draftRun.executionPhase))
           && !(draftRun.executionStarted === true && draftRun.executionPhase === 'exited');
-        if (!draftRun.spec?.restricted && !draftRun.replacementDraftRunId && !uncertainResult) {
+        if (state.approvalMode !== 'readonly' && !draftRun.spec?.restricted && !draftRun.replacementDraftRunId && !uncertainResult) {
           container.append(createDraftRunActionButton(t('draftRunClone'), 'cloneDraftRun', draftRun, true));
         }
       }
@@ -3809,6 +3816,7 @@ ${conversationsSessionListFragment.source}
     }
 
     function getDraftRunTitle(statusValue, notDispatched) {
+      if (statusValue === 'readonlyQueued' || statusValue === 'readonlyPaused' || statusValue === 'readonlyUntrusted') return t(statusValue);
       switch (statusValue) {
         case 'preparing': return t('draftRunTitlePreparing');
         case 'needs_replan': return t(notDispatched ? 'draftRunTitleNeedsReplan' : 'draftRunTitleCorrectionNeeded');
@@ -3991,6 +3999,7 @@ ${conversationsSessionListFragment.source}
     }
 
     function getDraftRunStatusLabel(statusValue) {
+      if (statusValue === 'readonlyQueued' || statusValue === 'readonlyPaused' || statusValue === 'readonlyUntrusted') return t('approvalReadonly');
       switch (statusValue) {
         case 'preparing': return t('draftRunStatusPreparing');
         case 'no_changes': return t('draftRunStatusNoChanges');
@@ -4079,7 +4088,7 @@ ${conversationsSessionListFragment.source}
 
     /** True when the host recorded this draft as blocked and refused to force it. */
     function isApproveAllManualBlocked(id) {
-      if (state.approvalMode === 'ask') return false;
+      if (state.approvalMode !== 'approve-all') return false;
       var entry = getApproveAllBlockedEntry(id);
       if (!entry || entry.manual === false) return false;
       // A live wait is not a block: while a pass or a run is still expected to
@@ -4118,7 +4127,8 @@ ${conversationsSessionListFragment.source}
       meta.className = 'change-set-meta';
       meta.textContent = t('changeSetFiles', { count: files.length || Number(changeSet.fileCount) || 0 })
         + ' · ' + getChangeSetStatusLabel(statusValue)
-        + (applicableFiles.length > 1 ? ' · ' + t('changeSetBatchHint') : '');
+        + (state.approvalMode === 'readonly' && applicableFiles.length ? ' · ' + t('readonlyPaused')
+          : applicableFiles.length > 1 ? ' · ' + t('changeSetBatchHint') : '');
       heading.append(title, meta);
 
       var setActions = document.createElement('div');
@@ -4137,7 +4147,7 @@ ${conversationsSessionListFragment.source}
           setActions.append(createChangeSetActionButton(t('approveAllManualApplyAll', { count: applicableFiles.length }),
             'applyChangeSet', changeSet.id, false));
         }
-        if (revertibleFiles.length >= 2) {
+        if (state.approvalMode !== 'readonly' && revertibleFiles.length >= 2) {
           setActions.append(createChangeSetActionButton(t('revertAgentChange'), 'revertChangeSet', changeSet.id, true));
         }
       }
@@ -4215,7 +4225,7 @@ ${conversationsSessionListFragment.source}
           actions.append(createEditActionButton(t('approveAllManualApply'), 'applyDraftEdit', edit.id, false));
         }
         actions.append(createEditActionButton(t('discard'), 'discardDraftEdit', edit.id, true));
-      } else if (allowActions && (edit.status === 'applied' || edit.status === 'revert_failed')) {
+      } else if (state.approvalMode !== 'readonly' && allowActions && (edit.status === 'applied' || edit.status === 'revert_failed')) {
         actions.append(createEditActionButton(t('revert'), 'revertDraftEdit', edit.id, true));
       }
       chip.append(actions);

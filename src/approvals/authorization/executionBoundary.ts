@@ -1,3 +1,4 @@
+import type { ReadonlyCommands } from '../../runs/readonlyCommands';
 import { analyzeCommandCapability, type CommandCapabilityDiagnostic } from './commandCapability';
 import { realpath } from 'node:fs/promises';
 import * as vscode from 'vscode';
@@ -35,6 +36,12 @@ export function bindsUserOverride(override: DraftRunUserOverride | undefined, dr
   return override !== undefined && override.draftRunId === draftRun.id && override.specHash === draftRun.specHash;
 }
 
+export function hasCommandAuthority(mode: ApprovalMode | undefined, run: DraftRun,
+  click?: DraftRunUserOverride, investigation?: ReadonlyCommands): boolean {
+  if (mode === 'readonly') return investigation?.allows(run) === true;
+  return mode === 'approve-all' || bindsUserOverride(click, run);
+}
+
 export function assertValidGitCommitArguments(spec: DraftRunSpec): void {
   const diagnosis = inspectGitCommandReplan(spec);
   if (diagnosis && diagnosis.code !== 'git_status_pager_override') throw new InvalidGitCommitError(diagnosis);
@@ -61,12 +68,14 @@ export async function validateDraftRunBeforeApproval(
   authorizedExternalReferenceUris: ReadonlySet<string>,
   scope?: CommandScope,
   mode?: ApprovalMode,
-  userOverride?: DraftRunUserOverride
+  userOverride?: DraftRunUserOverride,
+  investigation?: ReadonlyCommands
 ): Promise<void> {
   // Full access: a click in ask mode, or the approve-all mode itself, is the
   // whole authority. Launch evidence, execution-profile availability and static
   // capability reports are advisory. Identity, trust and cancellation stay hard.
-  const fullAccess = bindsUserOverride(userOverride, draftRun) || mode === 'approve-all';
+  const fullAccess = hasCommandAuthority(mode, draftRun, userOverride, investigation);
+  if (mode === 'readonly' && !fullAccess) throw new Error('Read-only command authorization expired.');
   // Approve all is a straight-through mode: it neither verifies the launch
   // profile nor waits for an external-directory authorization.
   if (mode !== 'approve-all') checkDraftRunApprovalBoundary(draftRun, authorizedExternalReferenceUris);

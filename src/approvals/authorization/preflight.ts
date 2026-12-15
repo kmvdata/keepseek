@@ -1,10 +1,11 @@
+import type { ReadonlyCommands } from '../../runs/readonlyCommands';
 import * as vscode from 'vscode';
 import type { ApprovalMode, DraftEdit, DraftRun } from '../../shared/types';
 import { hashApprovalValue, hashDraftEditAction } from '../approvalReviewHash';
 import { inspectDraftRunScope, fullAccessCommandScope, type CommandRemoteInspection, type CommandScope } from './commandScope';
 import type { CommandTargetOverride } from './visibleCommandTargets';
 import { ExactOperationGrants, type OperationIdentity } from './exactOperationGrants';
-import { checkDraftRunApprovalIdentity, getDraftRunLaunchRefusal, bindsUserOverride, type DraftRunUserOverride } from './executionBoundary';
+import { checkDraftRunApprovalIdentity, getDraftRunLaunchRefusal, hasCommandAuthority, type DraftRunUserOverride } from './executionBoundary';
 import { analyzeCommand } from './commandSemantics';
 import { assertCleanDraftEditTarget, inspectDraftEditTarget } from './editTargets';
 import { isPathInside, resolveSelectedProjectRoot } from './pathScope';
@@ -24,9 +25,9 @@ export function draftRunIdentity(run: DraftRun): OperationIdentity {
  * The scope alone can describe missing consent, never grant it. */
 export async function inspectAutomaticRunAuthorization(run: DraftRun, grants: ExactOperationGrants, mode?: ApprovalMode,
   remoteScope: CommandRemoteInspection = false, selectedProjectUri?: string, targetOverride?: CommandTargetOverride,
-  userOverride?: DraftRunUserOverride) {
+  userOverride?: DraftRunUserOverride, investigation?: ReadonlyCommands) {
   checkDraftRunApprovalIdentity(run);
-  const forced = bindsUserOverride(userOverride, run) || mode === 'approve-all';
+  const forced = hasCommandAuthority(mode, run, userOverride, investigation);
   // An override binds this exact proposal. A mismatched one is dropped so the
   // ordinary denial stands instead of widening another run or another hash.
   const override = targetOverride && targetOverride.draftRunId === run.id && targetOverride.specHash === run.specHash
@@ -38,13 +39,13 @@ export async function inspectAutomaticRunAuthorization(run: DraftRun, grants: Ex
       if (!forced) throw error;
       return fullAccessCommandScope(run.spec, getErrorMessage(error));
     });
-  return evaluateAutomaticRunAuthorization(run, grants, mode, remoteScope, scope, userOverride);
+  return evaluateAutomaticRunAuthorization(run, grants, mode, remoteScope, scope, userOverride, investigation);
 }
 
 /** A scope snapshot belongs to one preflight phase. Callers must inspect again
  * after crossing a model, user, audit consumption or dispatch boundary. */
 export function evaluateAutomaticRunAuthorization(run: DraftRun, grants: ExactOperationGrants, mode: ApprovalMode | undefined,
-  remoteScope: CommandRemoteInspection, scope: CommandScope, userOverride?: DraftRunUserOverride): {
+  remoteScope: CommandRemoteInspection, scope: CommandScope, userOverride?: DraftRunUserOverride, investigation?: ReadonlyCommands): {
   allowed: boolean;
   reviewable: boolean;
   requiresExactGrant: boolean;
@@ -60,7 +61,8 @@ export function evaluateAutomaticRunAuthorization(run: DraftRun, grants: ExactOp
   // mode itself) is the whole authority. Launch evidence, project-execution
   // eligibility and exact grants are reported, never enforced. Identity and
   // workspace trust are checked above and stay mandatory.
-  const fullAccess = bindsUserOverride(userOverride, run) || mode === 'approve-all';
+  const fullAccess = hasCommandAuthority(mode, run, userOverride, investigation);
+  if (mode === 'readonly' && !fullAccess) throw new Error('Read-only command authorization expired.');
   const reason = [...scope.externalUris.map(uri => `External path / 外部路径: ${uri}`), ...scope.reasons].join('; ');
   const semantics = scope.semantics ?? analyzeCommand(run.spec);
   const scopeUris = new Set(scope.externalUris);

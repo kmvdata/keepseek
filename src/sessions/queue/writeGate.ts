@@ -18,7 +18,7 @@ export type WriteGateResult =
   | {
       allowed: false;
       /** Stable reason for logs and UI. */
-      code: 'no_authority' | 'lease_not_held';
+      code: 'no_authority' | 'lease_not_held' | 'readonly_mode';
       /** Human-readable explanation (already localized by the authority). */
       message: string;
     };

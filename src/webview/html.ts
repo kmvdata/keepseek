@@ -22,6 +22,7 @@ export function getHtmlForWebview(input: {
   ]));
   // 两个审批模式图标内部使用 currentColor，Webview 侧以 CSS mask 着色。
   const approvalModeIconUris = {
+    readonly: String(input.webview.asWebviewUri(vscode.Uri.joinPath(input.extensionUri, 'resources', 'approval-mode', 'readonly.svg'))),
     ask: String(input.webview.asWebviewUri(vscode.Uri.joinPath(input.extensionUri, 'resources', 'approval-mode', 'always-ask.svg'))),
     'approve-all': String(input.webview.asWebviewUri(vscode.Uri.joinPath(input.extensionUri, 'resources', 'approval-mode', 'approve-all.svg')))
   };

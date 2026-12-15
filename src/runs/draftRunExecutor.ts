@@ -569,8 +569,13 @@ class DraftRunPseudoterminal implements vscode.Pseudoterminal {
 
 function validatePermit(draftRun: DraftRun, permit: ExecutionPermit): void {
   if (draftRun.historyInvalidationId || draftRun.historyOriginUnverified) throw new Error('DraftRun was detached by editing its source history.');
-  if (permit.source !== 'user_click' && permit.source !== 'delegated_approver') {
-    throw new Error('DraftRun requires a user-click or delegated approval permit.');
+  if (permit.source === 'readonly_policy' || draftRun.authorizationSource === 'readonly_policy') {
+    if (permit.source !== 'readonly_policy' || draftRun.authorizationSource !== permit.source
+      || draftRun.spec.launch?.kind !== 'shell' || draftRun.spec.restricted) {
+      throw new Error('Invalid read-only command permit.');
+    }
+  } else if (permit.source !== 'user_click' && permit.source !== 'delegated_approver') {
+    throw new Error('Invalid DraftRun permit source.');
   }
   if (permit.source === 'delegated_approver' && draftRun.authorizationSource !== permit.source) {
     throw new Error('Delegated permit requires a delegated approval record.');

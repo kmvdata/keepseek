@@ -199,6 +199,7 @@ export const skillsImplementationFragment: WebviewFragment = {
       }
 
       function getCreateSkillDisabledReason() {
+        if (state.approvalMode === 'readonly') return t('readonlyModeBlocked');
         if (!getSkillsState().workspaceTrusted) {
           return t('createSkillWorkspaceUntrusted');
         }

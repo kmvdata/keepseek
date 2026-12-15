@@ -1,9 +1,7 @@
 import type { WebviewFragment } from '../composition';
 
 // 审批模式图标按钮与弹出菜单。图标资源由 html.ts 以 webview URI 暴露在
-// window.keepseekApprovalModeIconUris；两个 SVG 内部描边使用 currentColor，
-// 直接作为 <img src> 会固定成 SVG 默认色（深色主题下不可见），所以用
-// CSS mask + background: currentColor 着色。
+// window.keepseekApprovalModeIconUris；统一用 CSS mask + currentColor 适配主题。
 
 export const approvalModeDeclarationFragment: WebviewFragment = {
   id: 'composer.approval-mode.declaration',
@@ -17,6 +15,11 @@ export const approvalModeStateFragment: WebviewFragment = {
   id: 'composer.approval-mode.state',
   source: `
       var composerApprovalModeMenuOpen = false;
+      var composerApprovalModes = [
+        { mode: 'readonly', labelKey: 'approvalReadonly', descriptionKey: 'approvalReadonlyDescription' },
+        { mode: 'ask', labelKey: 'approvalAsk', descriptionKey: 'approvalAskDescription' },
+        { mode: 'approve-all', labelKey: 'approvalApproveAll', descriptionKey: 'approvalApproveAllDescription' }
+      ];
 `.slice(1)
 };
 
@@ -46,8 +49,9 @@ export const approvalModeBindingsFragment: WebviewFragment = {
           if (!option || option.disabled) { return; }
           event.preventDefault();
           event.stopPropagation();
-          var mode = option.dataset.approvalMode === 'approve-all' ? 'approve-all' : 'ask';
-          vscode.postMessage({ type: 'setApprovalMode', mode: mode });
+          var mode = option.dataset.approvalMode;
+          if (!composerApprovalModes.some(function(item) { return item.mode === mode; })) return;
+          vscode.postMessage({ type: 'setApprovalMode', sessionId: state.activeSessionId, mode: mode });
           closeComposerApprovalModeMenu();
         });
       }
@@ -113,19 +117,11 @@ export const approvalModeRenderFragment: WebviewFragment = {
         return icon;
       }
 
-      function getComposerApprovalModeLabelKey(mode) {
-        return mode === 'approve-all' ? 'approvalApproveAll' : 'approvalAsk';
-      }
-
-      function getComposerApprovalModeDescriptionKey(mode) {
-        return mode === 'approve-all'
-          ? 'approvalApproveAllDescription'
-          : 'approvalAskDescription';
-      }
-
       function renderComposerApprovalMode() {
         if (!composerApprovalModeButton) { return; }
-        var currentMode = state.approvalMode === 'approve-all' ? 'approve-all' : 'ask';
+        var current = composerApprovalModes.find(function(item) { return item.mode === state.approvalMode; })
+          || composerApprovalModes[1];
+        var currentMode = current.mode;
         var readiness = getCommandSettingReadiness('approvalMode');
         var readinessText = readiness === 'error' ? t('approvalModeLoadFailed')
           : readiness === 'loading' ? t('approvalModeRestoring') : '';
@@ -134,8 +130,8 @@ export const approvalModeRenderFragment: WebviewFragment = {
         if (locked) {
           composerApprovalModeMenuOpen = false;
         }
-        var currentLabel = t(getComposerApprovalModeLabelKey(currentMode));
-        var buttonHelp = lockText || t(getComposerApprovalModeDescriptionKey(currentMode));
+        var currentLabel = t(current.labelKey);
+        var buttonHelp = lockText || t(current.descriptionKey);
 
         applyComposerApprovalModeIcon(
           composerApprovalModeButton.querySelector('.composer-approval-mode-icon'),
@@ -158,22 +154,19 @@ export const approvalModeRenderFragment: WebviewFragment = {
           currentMode,
           locked ? 'locked' : 'ready',
           buttonHelp,
-          t('approvalAsk'),
+          state.isBusy, state.activeSessionId, t('approvalReadonly'), t('approvalAsk'),
           t('approvalApproveAll')
         ].join('|');
         if (composerApprovalModeMenu.dataset.renderKey === renderKey) { return; }
         composerApprovalModeMenu.dataset.renderKey = renderKey;
         composerApprovalModeMenu.innerHTML = '';
-        [
-          { mode: 'ask', labelKey: 'approvalAsk', descriptionKey: 'approvalAskDescription' },
-          { mode: 'approve-all', labelKey: 'approvalApproveAll', descriptionKey: 'approvalApproveAllDescription' }
-        ].forEach(function(item) {
+        composerApprovalModes.forEach(function(item) {
           var isSelected = item.mode === currentMode;
           var option = document.createElement('button');
           option.type = 'button';
           option.className = 'composer-approval-mode-option';
           option.dataset.approvalMode = item.mode;
-          option.disabled = locked;
+          option.disabled = locked || (state.isBusy && item.mode !== 'ask');
           option.setAttribute('role', 'menuitemradio');
           option.setAttribute('aria-checked', isSelected ? 'true' : 'false');
           var label = document.createElement('span');

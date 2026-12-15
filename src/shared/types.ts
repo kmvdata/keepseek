@@ -1084,7 +1084,7 @@ export interface CurrentRunContext {
   metadata: RunContextProjectionMetadata;
 }
 
-export type ApprovalMode = 'ask' | 'approve-all';
+export type ApprovalMode = 'readonly' | 'ask' | 'approve-all';
 
 /**
  * 会话外部读取目录根（`ChatSession.externalReadRoots`）的条数上限。
@@ -2029,7 +2029,7 @@ export interface AgentRunCallbacks {
   /** Mark the boundary after previously completed model output. */
   onModelRoundStart?: () => void;
   onStatus?: (status: AgentActivityInput) => void;
-  onToolRejected?: (event: { toolName: string; errorType: 'subagent_tool_not_exposed' | 'prompt_generation_read_only' }) => void;
+  onToolRejected?: (event: { toolName: string; errorType: 'subagent_tool_not_exposed' | 'prompt_generation_read_only' | 'readonly_edit_forbidden' }) => void;
   onUsageEstimate?: (usage: ContextUsageEstimate) => void;
   onUsage?: (event: UsageEvent) => void;
   onUsageLedgerRecord?: (record: ProviderUsageLedgerRecord) => Promise<void> | void;

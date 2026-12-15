@@ -1,3 +1,5 @@
+import { crossesReadonlyBoundary, isApprovalMode } from '../shared/sessionCommandSettings';
+import { validReadonlyCheckpoint } from './readonlyMode';
 import { OUTPUT_BUDGET_POLICY_VERSION } from '../shared/outputBudget';
 import { normalizeRequestBudget, type RequestBudgetSnapshot } from './requestBudget';
 import { createHash, randomUUID } from 'node:crypto';
@@ -316,7 +318,8 @@ export function normalizeRunCheckpoint(value: unknown): RunCheckpoint | undefine
         proposal.commandRecoveryResponse = proof;
       }
     }
-    if (!validPromptCheckpoint(copy) || !normalizeCheckpointPluginSkills(copy)) return undefined;
+    if ((copy.request.approvalMode !== undefined && !isApprovalMode(copy.request.approvalMode))
+      || !validReadonlyCheckpoint(copy) || !validPromptCheckpoint(copy) || !normalizeCheckpointPluginSkills(copy)) return undefined;
     copy.budgetLimits = normalizeLogicalRunBudgetLimits(copy.budgetLimits);
     if (copy.request.subagentHostContext !== undefined) {
       const context = normalizeSubagentHostContext(copy.request.subagentHostContext);
@@ -468,8 +471,8 @@ export function recoverNoProgressWithUserTurn(cp: RunCheckpoint, request: AgentR
     || endpointHash(source.baseUrl) !== cp.source.endpointHash || request.model.id !== cp.source.modelId
     || JSON.stringify(request.model) !== JSON.stringify(cp.request.model)
     || request.turnIntent !== cp.request.turnIntent
-    // The execution mode axis no longer exists: approval mode is the only
-    // frozen policy dimension, so a checkpoint never disagrees about it.
+    || crossesReadonlyBoundary(cp.request.approvalMode, request.approvalMode)
+    || !validReadonlyCheckpoint(cp)
     || request.contextInstructions !== cp.request.contextInstructions
     || JSON.stringify(workspaceFolders) !== JSON.stringify(cp.workspaceFolders)
     || cp.request.authorizedExternalReferenceUris?.some(uri => !request.authorizedExternalReferenceUris?.includes(uri))

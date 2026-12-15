@@ -188,7 +188,7 @@ export const commandSkillsImplementationFragment: WebviewFragment = {
       function renderCreateSkillCommand() {
         if (!commandCreateSkillButton) { return; }
         var disabledReason = getCreateSkillDisabledReason();
-        commandCreateSkillButton.classList.toggle('hidden', !commandSkillListOpen);
+        commandCreateSkillButton.classList.toggle('hidden', !commandSkillListOpen || state.approvalMode === 'readonly');
         commandCreateSkillButton.disabled = !canChangeContext() || Boolean(disabledReason);
         commandCreateSkillButton.title = !canChangeContext()
           ? t('commandMenuReadonlyWhileBusy')

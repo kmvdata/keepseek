@@ -1,3 +1,5 @@
+import { crossesReadonlyBoundary } from '../shared/sessionCommandSettings';
+import { readonlyToolError, validReadonlyCheckpoint } from './readonlyMode';
 import { draftRunPreparedMessage } from './approvalMode';
 import { applyProviderRequestBudget, createRequestBudgetUsage, resolveProviderRequestBudget } from './requestBudget';
 import { ModelSourceStore, normalizeModelSourceProvider } from '../accounts/accountStore';
@@ -37,6 +39,7 @@ import {
   ContextUsageEstimate,
   DraftEdit,
   DraftRunEnvironmentEntry,
+  ValidationAuthorizationRequest,
   ValidationAuthorizationResult,
   DraftRunProposal,
   PromptCacheDiagnostics,
@@ -391,6 +394,10 @@ export class AgentLoop {
     request = { ...request, requestProtocolVersion: CURRENT_PROVIDER_REQUEST_PROTOCOL_VERSION };
     if (request.checkpoint && request.checkpoint.request.requestProtocolVersion !== CURRENT_PROVIDER_REQUEST_PROTOCOL_VERSION) {
       throw new AgentInterruptedError('waiting_for_user', 'Unsupported persisted request protocol; start a new session. / 不支持旧请求协议，请新建会话。');
+    }
+    if (request.checkpoint && (!validReadonlyCheckpoint(request.checkpoint)
+      || crossesReadonlyBoundary(request.checkpoint.request.approvalMode, request.approvalMode))) {
+      throw new AgentInterruptedError('waiting_for_user', 'Read-only boundary changed. Start a new turn. / 只读范围已改变，请发送新消息。');
     }
     if (!promptIntentMatches(request) || request.checkpoint && (
       !validPromptCheckpoint(request.checkpoint) || request.turnIntent !== request.checkpoint.request.turnIntent
@@ -922,7 +929,7 @@ export class AgentLoop {
     };
     // /draft is a host shortcut before tool dispatch. It has the same
     // write boundary as a model-requested DraftEdit.
-    const mayPrepareDraft = !request.turnIntent
+    const mayPrepareDraft = request.approvalMode !== 'readonly' && !request.turnIntent
       && (!request.subagentContext || request.subagentContext.lane === 'proposal');
     const draftEdit = mayPrepareDraft ? await this.tryCreateDraftEdit(request.prompt, request.language) : undefined;
     this.throwIfAborted(request.signal, request.language);
@@ -2003,11 +2010,11 @@ export class AgentLoop {
         const toolStarted = performance.now();
         this.throwIfAborted(request.signal, request.language);
         const exposureError = getToolExposureError(toolCall.function.name, exposedToolNames, request.turnIntent);
-        if (exposureError) {
-          const rejected = exposureError;
+        const rejected = exposureError ?? readonlyToolError(request, toolCall.function.name);
+        if (rejected) {
           callbacks.onToolRejected?.({
             toolName: toolCall.function.name,
-            errorType: request.turnIntent && !isPromptInspectionTool(toolCall.function.name) ? 'prompt_generation_read_only' : 'subagent_tool_not_exposed'
+            errorType: !exposureError ? 'readonly_edit_forbidden' : request.turnIntent && !isPromptInspectionTool(toolCall.function.name) ? 'prompt_generation_read_only' : 'subagent_tool_not_exposed'
           });
           trace.record({
             type: 'tool_result',
@@ -3702,7 +3709,7 @@ export class AgentLoop {
     workspaceFolder?: string;
     scope: ToolAuthorizationDecision['scope'];
     fingerprint?: string;
-    approvalMode: 'ask' | 'approve-all';
+    approvalMode: ValidationAuthorizationRequest['approvalMode'];
     emitStatus: (status: AgentActivityInput) => void;
   }): Promise<{ decision: ToolAuthorizationDecision; authorizationWaitMs: number }> {
     const deny = (reason: string, denialReason: ValidationAuthorizationResult['denialReason']): ToolAuthorizationDecision => ({
@@ -3716,6 +3723,9 @@ export class AgentLoop {
       toolName: RUN_VALIDATION_TOOL_NAME,
       denialReason
     } as ToolAuthorizationDecision);
+    if (input.approvalMode === 'readonly') {
+      return { decision: deny('Validation disabled in read-only mode.', 'scope_mismatch'), authorizationWaitMs: 0 };
+    }
     const host = input.callbacks.onValidationAuthorizationRequest;
     if (!host) {
       return { decision: deny('The host cannot authorize validation in this run. Nothing executed.',
@@ -3874,6 +3884,8 @@ export class AgentLoop {
     } = {}
   ): Promise<string> {
     try {
+      const denied = readonlyToolError(options.parentRequest, toolCall.function.name);
+      if (denied) return denied;
       const args = this.parseToolArguments(toolCall.function.arguments);
       options.delegation?.observeScope(toolCall.function.name, toolCall.function.arguments);
       switch (toolCall.function.name) {
@@ -3915,7 +3927,7 @@ export class AgentLoop {
           const input = options.delegation?.prepare([rawInput])[0] ?? rawInput;
           const result = await this.subagentTools!.delegateTask(input, context);
           options.delegation?.returned([input], result.content);
-          return this.mergeSubagentProposals(result, draftEdits, draftRuns);
+          return this.mergeSubagentProposals(result, draftEdits, draftRuns, options.parentRequest);
         }
         case DELEGATE_PARALLEL_TOOL_NAME: {
           const context = this.getSubagentInvocationContext(language, options, toolCall.id, draftEdits);
@@ -3935,7 +3947,7 @@ export class AgentLoop {
             failFast: this.readOptionalBoolean(args, 'failFast', false)
           }, context);
           options.delegation?.returned(inputs, result.content);
-          return this.mergeSubagentProposals(result, draftEdits, draftRuns);
+          return this.mergeSubagentProposals(result, draftEdits, draftRuns, options.parentRequest);
         }
         case READ_SUBAGENT_RESULT_TOOL_NAME: {
           const content = (await this.subagentTools!.readResult({
@@ -4119,8 +4131,12 @@ export class AgentLoop {
   private mergeSubagentProposals(
     result: import('./subagents/types').SubagentToolExecution,
     draftEdits: DraftEdit[],
-    draftRuns: DraftRunProposal[]
+    draftRuns: DraftRunProposal[],
+    request?: AgentRequest
   ): string {
+    if (request?.approvalMode === 'readonly' && (result.draftEdits?.length || result.draftRuns?.length)) {
+      return readonlyToolError(request, CREATE_DRAFT_EDIT_TOOL_NAME)!;
+    }
     const conflicts: string[] = [];
     for (const edit of result.draftEdits ?? []) {
       if (draftEdits.some((existing) => existing.uri === edit.uri)) {

@@ -173,7 +173,7 @@ export function decideApproveAllContinuation(input: ApproveAllContinuationInput)
   });
 
   // 1. ask 模式零行为变化：自动续跑绑定「全部批准」本身，不是额外开关。
-  if (input.approvalMode !== 'approve-all') return stop('not_approve_all', { detail: 'mode_is_ask' });
+  if (input.approvalMode !== 'approve-all') return stop('not_approve_all', { detail: 'mode_is_' + input.approvalMode });
 
   // 2. 用户的意图优先于宿主的推进，而且先于任何副作用结果读取：
   //    「先续跑再停」是被明确禁止的顺序。
