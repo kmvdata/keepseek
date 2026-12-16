@@ -867,6 +867,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   private async stopSessionRunWork(sessionId: string): Promise<void> {
     // A pending decision for this session dies with the work it was meant to run.
     this.queuedDraftRunApprovals.delete(sessionId);
+    if (!this.queuedDraftRunApprovals.size) this.clearQueuedDraftRunRetry();
     //  Commands. The batch and the executor are host-wide, so the batch may only
     //    be cancelled when it belongs to this session, and the running command may
     //    only be cancelled when this session owns it.
@@ -1358,6 +1359,18 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   }>();
   /** A queued click older than this is stale: the user has long moved on. */
   private readonly QUEUED_DRAFT_RUN_APPROVAL_TTL_MS = 10 * 60_000;
+  /**
+   * The single retry that spends remembered decisions.
+   *
+   * A remembered decision used to depend on an interaction release, a `run_end`
+   * of an approve-all conversation, or another command finishing; in `ask` and
+   * `readonly` a click given after the conversation's last boundary had none of
+   * them, so the card promised execution forever and even the TTL never fired.
+   * The timer is the missing next attempt: same delay vocabulary as the
+   * approve-all slot retry, at most one pending, cleared wherever the queue is
+   * consumed, dropped or abandoned.
+   */
+  private queuedDraftRunRetryTimer: ReturnType<typeof setTimeout> | undefined;
   /** Drafts whose deferral/rejection was already recorded, keyed by (id, gate). */
   private readonly approveAllDeferredNoted = new Set<string>();
   /**
@@ -1635,6 +1648,9 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       clearTimeout(this.approveAllTimer);
       this.approveAllTimer = undefined;
     }
+    // A remembered decision must not be spent after the provider is gone either.
+    this.clearQueuedDraftRunRetry();
+    this.queuedDraftRunApprovals.clear();
     this.approveAllRerun = undefined;
     // One last best-effort attempt, then drop the schedule: nothing can service a
     // retry once the view is gone.
@@ -2907,6 +2923,9 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
           }
           if (this.draftRunBatches?.state?.sessionId === activeSession.id) this.draftRunBatches.cancel();
           this.dropQueuedDraftRunDecision(activeSession.id, 'mode_changed', { post: false });
+          // A mode switch voids every remembered decision, so nothing may keep a
+          // retry armed for the queue it just emptied.
+          if (!this.queuedDraftRunApprovals.size) this.clearQueuedDraftRunRetry();
           this.externalAuthorizationEpoch++;
           this.externalEffectGrants?.clear();
           this.authorizedExternalExecutionUris?.clear();
@@ -3312,7 +3331,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
           // remembered against this exact draft identity and executed at the next
           // boundary of its own session, so switching conversations while the host
           // is busy can never leave a command that nobody is allowed to approve.
-          if (!this.canStartDraftRunApproval()) {
+          if (!this.canStartDraftRunApproval(draftRun.sessionId)) {
             this.queueDraftRunApproval(draftRun.id, draftRun.specHash, message.autoContinue === true, 'approve');
             return;
           }
@@ -3354,6 +3373,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
           const queuedDecision = this.queuedDraftRunApprovals.get(rejectingSession.id);
           if (queuedDecision?.draftRunId === rejectingRun.id) {
             this.queuedDraftRunApprovals.delete(rejectingSession.id);
+            if (!this.queuedDraftRunApprovals.size) this.clearQueuedDraftRunRetry();
           }
           this.draftRuns.reject(message.id);
           this.postState();
@@ -7048,10 +7068,40 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       : queued && APPROVE_ALL_WINDOW_TRIGGERS.has(queued) ? queued : trigger;
   }
 
-  /** True while a user-clicked command may start right now. */
-  private canStartDraftRunApproval(): boolean {
-    return this.interactionSnapshot(this.stateRevision).canSubmit
-      && this.canStartDraftRunForSession(this.sessionStore.activeSessionId);
+  /**
+   * True while the clicked conversation's command may start right now.
+   *
+   * Deliberately the same predicate the flush path uses, for the clicked session
+   * and not for whatever composer happens to be on screen: the viewed composer's
+   * readiness must never decide another conversation's command. A click judged
+   * unstoppable here is remembered and re-judged by `flushQueuedDraftRunApprovals`.
+   */
+  private canStartDraftRunApproval(sessionId: string): boolean {
+    return this.canStartDraftRunForSession(sessionId);
+  }
+
+  /** Stop the remembered-decision retry; a spent/dropped queue owes no attempt. */
+  private clearQueuedDraftRunRetry(): void {
+    if (!this.queuedDraftRunRetryTimer) return;
+    clearTimeout(this.queuedDraftRunRetryTimer);
+    this.queuedDraftRunRetryTimer = undefined;
+  }
+
+  /**
+   * Schedule the next attempt for remembered decisions.
+   *
+   * `onlySessionId` keeps one conversation's wait from being retried on behalf of
+   * another; the timer is per host, so a second request while one is pending is
+   * already covered by it.
+   */
+  private scheduleQueuedDraftRunRetry(onlySessionId?: string, delayMs = APPROVE_ALL_SLOT_RETRY_MS): void {
+    if (this.titleLifecycleDisposed) return;
+    if (this.queuedDraftRunRetryTimer) return;
+    this.queuedDraftRunRetryTimer = setTimeout(() => {
+      this.queuedDraftRunRetryTimer = undefined;
+      this.flushQueuedDraftRunApprovals(onlySessionId);
+    }, delayMs);
+    this.queuedDraftRunRetryTimer.unref?.();
   }
 
   /**
@@ -7098,6 +7148,9 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     this.queuedDraftRunApprovals.set(run.sessionId, {
       draftRunId, specHash, autoContinue, decision, requestedAt: Date.now()
     });
+    // The click is owed an attempt even when no boundary ever arrives: the timer,
+    // not the release events, is what makes the promise of execution finite.
+    this.scheduleQueuedDraftRunRetry(run.sessionId);
     // No toast: the card itself now states the remembered decision, and the state
     // snapshot is what makes the button say "waiting" instead of looking untouched.
     // The decision is still spent at the next boundary by flushQueuedDraftRunApprovals.
@@ -7144,6 +7197,9 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     const queued = this.queuedDraftRunApprovals.get(sessionId);
     if (!queued) return;
     this.queuedDraftRunApprovals.delete(sessionId);
+    // A dropped decision has no attempt left to make. Leaving the retry armed
+    // would wake the host for a queue that no longer holds anything for it.
+    if (!this.queuedDraftRunApprovals.size) this.clearQueuedDraftRunRetry();
     this.postDraftRunDecisionNotice(sessionId, queued.draftRunId, queued.decision, reason);
     // A caller that publishes a newer snapshot itself (a mode switch) must not have
     // the card repainted against the state it is in the middle of replacing.
@@ -7158,7 +7214,13 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
    * the decision it was made for.
    */
   private flushQueuedDraftRunApprovals(onlySessionId?: string): void {
-    if (!this.queuedDraftRunApprovals.size) return;
+    if (!this.queuedDraftRunApprovals.size) {
+      this.clearQueuedDraftRunRetry();
+      return;
+    }
+    // The TTL is re-judged on every call, so an expired click is retired on the
+    // retry that reaches it instead of only on a boundary that may never come.
+    let waiting = false;
     for (const [sessionId, approval] of [...this.queuedDraftRunApprovals]) {
       if (onlySessionId && sessionId !== onlySessionId) continue;
       const run = this.draftRuns.get(approval.draftRunId);
@@ -7185,7 +7247,10 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         // A rejection has no workspace effect: it only waits for this conversation
         // to stop running, because answering mid-turn would race the proposal the
         // model is still producing.
-        if (this.interactions.currentFor(sessionId)) continue;
+        if (this.interactions.currentFor(sessionId)) {
+          waiting = true;
+          continue;
+        }
         this.queuedDraftRunApprovals.delete(sessionId);
         this.draftRuns.reject(run.id);
         this.postState({ immediate: true });
@@ -7197,17 +7262,30 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         this.dropQueuedDraftRunDecision(sessionId, 'mode_changed');
         continue;
       }
-      if (!this.canStartDraftRunForSession(sessionId)) return;
+      // A busy slot is a wait, not a decision to forget: the remaining queue keeps
+      // its retry and is served once the host is free again.
+      if (!this.canStartDraftRunForSession(sessionId)) {
+        waiting = true;
+        continue;
+      }
       this.queuedDraftRunApprovals.delete(sessionId);
       const session = owner;
       this.activeDraftRunId = run.id;
       this.activeDraftRunSessionId = sessionId;
       this.setAgentActivity({ base: 'executing', phase: 'running_draft_run', toolName: 'keepseek_run_draft', detail: run.spec.reason },
         { sessionId: sessionId });
+      if (this.queuedDraftRunApprovals.size) waiting = true;
+      else this.clearQueuedDraftRunRetry();
       this.postState();
       void this.executeApprovedDraftRun(run.id, approval.autoContinue, session, true);
-      // One command at a time project-wide: later approvals run at the next boundary.
-      return;
+      // One command at a time project-wide: later approvals are served by the retry
+      // that a still-queued decision keeps armed, not by an event that may never come.
+      break;
+    }
+    // Anything still queued (a held slot, a live turn, a later decision) keeps one
+    // bounded retry alive, so "waiting in execution" always has a next attempt.
+    if (this.queuedDraftRunApprovals.size && (waiting || !onlySessionId)) {
+      this.scheduleQueuedDraftRunRetry(onlySessionId);
     }
   }
 
