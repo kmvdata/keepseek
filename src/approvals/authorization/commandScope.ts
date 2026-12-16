@@ -77,7 +77,7 @@ export async function inspectDraftRunScope(run: Pick<DraftRun, 'spec'>, inspectR
     return inspectShellDraftRunScope(run, inspection === true, selectedProjectUri, inspection);
   }
   const allowMissingCwd = inspection === true;
-  const delegate = inspection === 'ask';
+  const delegate = inspection === 'ask' || inspection === 'readonly';
   const argv = argvPartsOf(run.spec);
   if (!argv) throw new Error('The command has no executable content. / 该命令没有可执行内容。');
   const parsed = analyzeCommand(run.spec);
@@ -499,7 +499,7 @@ async function inspectShellDraftRunScope(run: Pick<DraftRun, 'spec'>, allowMissi
   let projectExecutionUnavailable: string | undefined;
   let hostExecutionConsentRequired = false;
   let executionBoundaryFailure: CommandScope['executionBoundaryFailure'];
-  if (inspection === 'ask') {
+  if (inspection === 'ask' || inspection === 'readonly') {
     const backendPlan = resolveExecutionBackendPlan();
     const projectCwd = selectedProjectRoot && isPathInside(selectedProjectRoot, cwd);
     const executionRoot = projectCwd ? selectedProjectRoot : backendPlan.kind === 'host' ? cwd : undefined;

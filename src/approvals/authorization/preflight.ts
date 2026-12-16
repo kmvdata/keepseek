@@ -1,4 +1,3 @@
-import type { ReadonlyCommands } from '../../runs/readonlyCommands';
 import * as vscode from 'vscode';
 import type { ApprovalMode, DraftEdit, DraftRun } from '../../shared/types';
 import { hashApprovalValue, hashDraftEditAction } from '../approvalReviewHash';
@@ -25,27 +24,28 @@ export function draftRunIdentity(run: DraftRun): OperationIdentity {
  * The scope alone can describe missing consent, never grant it. */
 export async function inspectAutomaticRunAuthorization(run: DraftRun, grants: ExactOperationGrants, mode?: ApprovalMode,
   remoteScope: CommandRemoteInspection = false, selectedProjectUri?: string, targetOverride?: CommandTargetOverride,
-  userOverride?: DraftRunUserOverride, investigation?: ReadonlyCommands) {
+  userOverride?: DraftRunUserOverride) {
   checkDraftRunApprovalIdentity(run);
-  const forced = hasCommandAuthority(mode, run, userOverride, investigation);
+  const forced = hasCommandAuthority(mode, run, userOverride);
   // An override binds this exact proposal. A mismatched one is dropped so the
   // ordinary denial stands instead of widening another run or another hash.
   const override = targetOverride && targetOverride.draftRunId === run.id && targetOverride.specHash === run.specHash
     ? targetOverride : undefined;
   // Full access: an inspection that cannot complete is reported, not fatal. The
   // literal argv and cwd still describe exactly what will run.
-  const scope = await inspectDraftRunScope(run, remoteScope, undefined, mode === 'ask', selectedProjectUri, mode, override)
+  const scope = await inspectDraftRunScope(run, remoteScope, undefined, mode === 'ask' || mode === 'readonly',
+    selectedProjectUri, mode, override)
     .catch(error => {
       if (!forced) throw error;
       return fullAccessCommandScope(run.spec, getErrorMessage(error));
     });
-  return evaluateAutomaticRunAuthorization(run, grants, mode, remoteScope, scope, userOverride, investigation);
+  return evaluateAutomaticRunAuthorization(run, grants, mode, remoteScope, scope, userOverride);
 }
 
 /** A scope snapshot belongs to one preflight phase. Callers must inspect again
  * after crossing a model, user, audit consumption or dispatch boundary. */
 export function evaluateAutomaticRunAuthorization(run: DraftRun, grants: ExactOperationGrants, mode: ApprovalMode | undefined,
-  remoteScope: CommandRemoteInspection, scope: CommandScope, userOverride?: DraftRunUserOverride, investigation?: ReadonlyCommands): {
+  remoteScope: CommandRemoteInspection, scope: CommandScope, userOverride?: DraftRunUserOverride): {
   allowed: boolean;
   reviewable: boolean;
   requiresExactGrant: boolean;
@@ -57,22 +57,23 @@ export function evaluateAutomaticRunAuthorization(run: DraftRun, grants: ExactOp
   reason: string;
 } {
   checkDraftRunApprovalIdentity(run);
-  // Full access: the user's decision (a click in ask mode, or the approve-all
-  // mode itself) is the whole authority. Launch evidence, project-execution
-  // eligibility and exact grants are reported, never enforced. Identity and
-  // workspace trust are checked above and stay mandatory.
-  const fullAccess = hasCommandAuthority(mode, run, userOverride, investigation);
+  // Full access: the user's decision (a click in ask/read-only mode, or the
+  // approve-all mode itself) is the whole authority. Launch evidence,
+  // project-execution eligibility and exact grants are reported, never enforced.
+  // Identity and workspace trust are checked above and stay mandatory.
+  const fullAccess = hasCommandAuthority(mode, run, userOverride);
+  const asks = mode === 'ask' || mode === 'readonly';
   if (mode === 'readonly' && !fullAccess) throw new Error('Read-only command authorization expired.');
   const reason = [...scope.externalUris.map(uri => `External path / 外部路径: ${uri}`), ...scope.reasons].join('; ');
   const semantics = scope.semantics ?? analyzeCommand(run.spec);
   const scopeUris = new Set(scope.externalUris);
   if (run.spec.externalCwd && scope.externalUris.length) scopeUris.add(run.spec.cwdUri);
-  const requiresNetworkGrant = mode === 'ask' && needsExactNetworkGrant(run, semantics, remoteScope);
+  const requiresNetworkGrant = asks && needsExactNetworkGrant(run, semantics, remoteScope);
   const requiresExactGrant = scopeUris.size > 0 || requiresNetworkGrant;
   const grantMissing = !fullAccess && requiresExactGrant && !grants.matches(draftRunIdentity(run), scope);
   const launchRefusal = fullAccess ? undefined : getDraftRunLaunchRefusal(scope);
   const ineligible = fullAccess ? undefined : launchRefusal ? { code: 'insufficient_launch_evidence' as const, reason: launchRefusal }
-    : mode === 'ask' ? inspectProjectRunEligibility(run, scope, semantics, reason) : undefined;
+    : asks ? inspectProjectRunEligibility(run, scope, semantics, reason) : undefined;
   const refusal = ineligible ?? (grantMissing ? {
     code: 'external_authorization_required' as const,
     reason: reason || 'An exact external operation grant is required. / 此操作需要事先精确授权外部目标。'

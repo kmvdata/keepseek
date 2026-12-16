@@ -94,7 +94,7 @@ provider tool call
 
 规则：
 
-- `readonly` 父任务只可委派调查、审查和纯读取 Skill。按解析后的实际 lane 与工具集检查，混合批次预检时整批拒绝提案或命令权限。子任务继承只读约束，主模型独自准备调查命令，合并时拒绝子任务返回的 DraftEdit 和 DraftRun。
+- `readonly` 父任务只可委派调查、审查和纯读取 Skill。按解析后的实际 lane 与工具集检查，混合批次预检时整批拒绝提案或命令权限。子任务继承只读约束；主模型可独自准备 DraftRun，但仍像 ask 一样逐条等待用户批准，合并时拒绝子任务返回的 DraftEdit 和 DraftRun。
 
 - child 用通用 `keepseek_read_evidence` 读普通工具证据，用固定 schema 的 `keepseek_read_subagent_result` 按 result ref 分页读完整结论。
 - `keepseek_apply_patch` 只在允许提案的 profile/lane 暴露。

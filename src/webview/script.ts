@@ -3200,7 +3200,7 @@ ${conversationsSessionListFragment.source}
         addGroup(batch, 'history');
       });
       addGroup(liveBatch, 'operation');
-      if (state.approvalMode === 'ask' && !isDraftRunBatchActive(liveBatch)) {
+      if ((state.approvalMode === 'ask' || state.approvalMode === 'readonly') && !isDraftRunBatchActive(liveBatch)) {
         (Array.isArray(state.draftRunBatchSnapshots) ? state.draftRunBatchSnapshots : []).forEach(function(batch) {
           addGroup(batch, 'snapshot');
         });
@@ -3344,10 +3344,7 @@ ${conversationsSessionListFragment.source}
       // A dependency is only a wait while its target can still settle. Once the host
       // converged it the record is needs_replan, so it must not render as waiting.
       var releaseableDependency = Boolean(dependency) && statusValue === 'pending';
-      if (state.approvalMode === 'readonly' && statusValue === 'pending') {
-        displayStatus = draftRun.readonlyCommand === 'untrusted' ? 'readonlyUntrusted'
-          : draftRun.readonlyCommand === 'queued' ? 'readonlyQueued' : 'readonlyPaused';
-      } else if (draftRun.replacementDraftRunId && statusValue === 'needs_replan') {
+      if (draftRun.replacementDraftRunId && statusValue === 'needs_replan') {
         displayStatus = 'superseded';
       } else if ((dependency || target?.status === 'dependency_blocked') && !['done', 'running', 'approved'].includes(statusValue)) {
         displayStatus = statusValue === 'pending' ? 'waiting_prerequisite' : 'dependency_blocked';
@@ -3487,9 +3484,7 @@ ${conversationsSessionListFragment.source}
         && (!recoveryLabel || targetReason !== t('approvalReplanHistoricalStop'))) {
         appendApprovalStateNote(header, targetReason);
       }
-      if (state.approvalMode === 'readonly' && statusValue === 'pending') {
-        actions.append(createDraftRunActionButton(t('draftRunReject'), 'rejectDraftRun', draftRun, true));
-      } else if (releaseableDependency) {
+      if (releaseableDependency) {
         // A wait that can no longer resolve must stay actionable. Releasing clears the
         // wait only; running still rechecks the scope and the current approval policy.
         actions.append(createDraftRunActionButton(t('approvalReleaseDependency'), 'releaseDraftRunDependency', draftRun, false));
@@ -3727,7 +3722,7 @@ ${conversationsSessionListFragment.source}
       if (statusValue === 'needs_replan' || target?.status === 'needs_replan') {
         // Copying a blocked argv back into the composer never executes anything, so
         // Ask and Approve all expose the same correction action.
-        if (state.approvalMode !== 'readonly' && statusValue === 'needs_replan' && !approvalBlocked
+        if (statusValue === 'needs_replan' && !approvalBlocked
           && !draftRun.spec?.restricted && !draftRun.replacementDraftRunId) {
           container.append(createDraftRunActionButton(t('draftRunCloneForCorrection'), 'cloneDraftRun', draftRun, true));
         }
@@ -3735,7 +3730,7 @@ ${conversationsSessionListFragment.source}
       }
       if (statusValue === 'pending') {
         if (draftRun.spec?.restricted) return;
-        if (state.approvalMode !== 'ask' || draftRun.approvalHold) return;
+        if ((state.approvalMode !== 'ask' && state.approvalMode !== 'readonly') || draftRun.approvalHold) return;
         if (approvalBlocked || isHeldDraftRunApproval(target) || (needsAuthorization && externalAuthorized)) {
           var reason = getApprovalDisplayReason(target?.reason);
           if (reason) appendApprovalStateNote(notices, reason);
@@ -3777,7 +3772,7 @@ ${conversationsSessionListFragment.source}
         var uncertainResult = ['failed', 'cancelled'].includes(statusValue)
           && !(draftRun.executionStarted === false && ['not_dispatched', 'spawn_failed'].includes(draftRun.executionPhase))
           && !(draftRun.executionStarted === true && draftRun.executionPhase === 'exited');
-        if (state.approvalMode !== 'readonly' && !draftRun.spec?.restricted && !draftRun.replacementDraftRunId && !uncertainResult) {
+        if (!draftRun.spec?.restricted && !draftRun.replacementDraftRunId && !uncertainResult) {
           container.append(createDraftRunActionButton(t('draftRunClone'), 'cloneDraftRun', draftRun, true));
         }
       }
@@ -3816,7 +3811,6 @@ ${conversationsSessionListFragment.source}
     }
 
     function getDraftRunTitle(statusValue, notDispatched) {
-      if (statusValue === 'readonlyQueued' || statusValue === 'readonlyPaused' || statusValue === 'readonlyUntrusted') return t(statusValue);
       switch (statusValue) {
         case 'preparing': return t('draftRunTitlePreparing');
         case 'needs_replan': return t(notDispatched ? 'draftRunTitleNeedsReplan' : 'draftRunTitleCorrectionNeeded');
@@ -3999,7 +3993,6 @@ ${conversationsSessionListFragment.source}
     }
 
     function getDraftRunStatusLabel(statusValue) {
-      if (statusValue === 'readonlyQueued' || statusValue === 'readonlyPaused' || statusValue === 'readonlyUntrusted') return t('approvalReadonly');
       switch (statusValue) {
         case 'preparing': return t('draftRunStatusPreparing');
         case 'no_changes': return t('draftRunStatusNoChanges');

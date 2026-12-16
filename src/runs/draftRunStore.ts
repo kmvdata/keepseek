@@ -1,4 +1,3 @@
-import { ReadonlyCommands } from './readonlyCommands';
 import { analyzeCommandCapability, normalizeCommandCapabilityDiagnostic, proposalBlockingDiagnostic } from '../approvals/authorization/commandCapability';
 import { CommandCapabilityError, hasCommandAuthority } from '../approvals/authorization/executionBoundary';
 import { hashDraftRunSpec, normalizeDraftRunPlan, normalizeDraftRunSpecForLoad, normalizePythonEnvironment } from './draftRunProposal';
@@ -87,7 +86,6 @@ const UNSAFE_CONTROL_CHARACTER_PATTERN = new RegExp('[\\x00-\\x08\\x0B\\x0C\\x0E
 
 export type WebviewDraftRun = Omit<DraftRun, 'outputHead' | 'outputTail' | 'gitCommitPlan' | 'gitPushAttempt' | 'commandRecoveryResponse'> & {
   output: string;
-  readonlyCommand?: 'queued' | 'paused' | 'untrusted';
 };
 
 export interface DraftRunStoreEvent {
@@ -106,36 +104,6 @@ export interface DraftRunAutoContinuationClaim {
 
 export class DraftRunStore {
   private readonly draftRuns = new Map<string, DraftRun>();
-  private readonly investigations = new Map<string, ReadonlyCommands>();
-
-  public beginInvestigation(sessionId: string, messageId: string, previous?: readonly DraftRunProposal[]): ReadonlyCommands {
-    this.revokeInvestigation(sessionId);
-    const batch = new ReadonlyCommands(sessionId, messageId, previous);
-    this.investigations.set(sessionId, batch);
-    return batch;
-  }
-
-  public investigation(sessionId: string): ReadonlyCommands | undefined {
-    return this.investigations.get(sessionId);
-  }
-
-  public revokeInvestigation(sessionId: string): void {
-    this.investigations.get(sessionId)?.revoke();
-    this.investigations.delete(sessionId);
-  }
-
-  public revokeAllInvestigations(): void {
-    for (const sessionId of this.investigations.keys()) this.revokeInvestigation(sessionId);
-  }
-
-  public hasInvestigationPending(sessionId: string): boolean {
-    const batch = this.investigations.get(sessionId);
-    if (!batch) return false;
-    for (const run of this.draftRuns.values()) {
-      if (run.status === 'pending' && !isHistoryInactive(run) && batch.allows(run)) return true;
-    }
-    return false;
-  }
   private readonly knownDraftRunIds = new Set<string>();
   private readonly knownDisplayIds = new Set<string>();
   private readonly batchDisplays = new Map<string, DraftRunBatchDisplay>();
@@ -191,8 +159,7 @@ export class DraftRunStore {
           || draftRun.approvalHold?.status === 'waiting_user' || draftRun.status === 'pending' && draftRun.spec.restricted)) {
           // The persisted running boundary precedes all adapter calls. Approved
           // records with an explicit no-dispatch fact can request a fresh decision.
-          const canReviewAgain = !draftRun.approvalHold
-            && (draftRun.authorizationSource === 'user_click' || draftRun.authorizationSource === 'readonly_policy');
+          const canReviewAgain = !draftRun.approvalHold && draftRun.authorizationSource === 'user_click';
           draftRun.status = 'pending';
           draftRun.authorizationSource = undefined;
           draftRun.approvedAt = undefined;
@@ -476,7 +443,6 @@ export class DraftRunStore {
   }): DraftRun[] {
     if (this.findHistoryInvalidation(input.sessionId ?? '', input.messageId ?? '', input.agentRunId)) return [];
     const now = new Date().toISOString();
-    const investigation = input.approvalMode === 'readonly' ? this.investigation(input.sessionId ?? '') : undefined;
     const added = input.proposals.filter((proposal) => !this.draftRuns.has(proposal.id)).map((proposal): DraftRun => ({
       ...cloneProposal(proposal),
       agentRunId: input.agentRunId,
@@ -497,11 +463,7 @@ export class DraftRunStore {
     for (const draftRun of added) {
       const replacement = draftRun.spec.replacesDraftRun;
       const replaced = replacement && this.draftRuns.get(replacement.draftRunId);
-      if (replacement && input.approvalMode === 'readonly' && (!replaced || !investigation?.contains(replaced))) {
-        draftRun.status = 'failed';
-        draftRun.error = 'Cannot replace a command from another investigation. / 无法替换其他调查批次的命令。';
-        draftRun.finishedAt = now;
-      } else if (replacement) {
+      if (replacement) {
         if (draftRun.status === 'pending') {
           const diagnostic = proposalBlockingDiagnostic(analyzeCommandCapability(draftRun.spec, undefined, input.approvalMode), input.approvalMode);
           if (diagnostic) {
@@ -528,7 +490,6 @@ export class DraftRunStore {
           }
         }
       }
-      if (!this.knownDraftRunIds.has(draftRun.id)) investigation?.register(draftRun);
       this.draftRuns.set(draftRun.id, draftRun);
       this.knownDraftRunIds.add(draftRun.id);
       this.emitState(draftRun);
@@ -620,7 +581,6 @@ export class DraftRunStore {
     this.assertHistoryTruncationReady(scope);
     const affected = Array.from(this.draftRuns.values()).filter(run => run.sessionId === scope.sessionId
       && isHistoryOriginRemoved(scope, run));
-    this.revokeInvestigation(scope.sessionId);
     this.historyInvalidations.set(scope.id, structuredClone(scope));
     while (this.historyInvalidations.size > MAX_DRAFT_RUN_HISTORY) {
       this.historyInvalidations.delete(this.historyInvalidations.keys().next().value!);
@@ -932,7 +892,6 @@ export class DraftRunStore {
   }
 
   public dispose(): void {
-    this.revokeAllInvestigations();
     if (this.persistenceTimer) {
       clearTimeout(this.persistenceTimer);
       this.persistenceTimer = undefined;
@@ -968,11 +927,9 @@ export class DraftRunStore {
     } = {}
   ): Promise<DraftRun | undefined> {
     const draftRun = this.draftRuns.get(id);
-    // An exact click, approve-all, or a sealed investigation binds the decision.
-    // Command semantics and dependency order remain advisory.
-    const investigation = draftRun && options.approvalMode === 'readonly' ? this.investigation(draftRun.sessionId) : undefined;
-    const userDecided = draftRun && hasCommandAuthority(options.approvalMode, draftRun, options.userOverride, investigation);
-    if (options.approvalMode === 'readonly' && (!userDecided || !options.userApproval?.())) return undefined;
+    // An exact user click or approve-all binds the decision. Command semantics
+    // and dependency order remain advisory.
+    const userDecided = draftRun && hasCommandAuthority(options.approvalMode, draftRun, options.userOverride);
     if (!draftRun || isHistoryInactive(draftRun) || draftRun.status !== 'pending' || !hasNeverDispatched(draftRun)
       || (draftRun.dependency && !userDecided) || this.approving.has(id)) {
       return undefined;
@@ -1008,7 +965,7 @@ export class DraftRunStore {
       draftRun.error = undefined;
       let approvalRevoked = false;
       const assertAuthorized = () => {
-        if ((investigation && !investigation.allows(draftRun)) || options.signal?.aborted) {
+        if (options.signal?.aborted) {
           approvalRevoked = true;
           throw new Error('DraftRun approval was cancelled or revoked.');
         }
@@ -1060,7 +1017,7 @@ export class DraftRunStore {
           const verifiedRemoteLaunch = await options.verifyScope?.(inspectScope);
           const current = await inspectScope();
           await validateDraftRunBeforeApproval(draftRun, authorizedExternalReferenceUris, current, approvalMode,
-            options.userOverride, investigation);
+            options.userOverride);
           // Full access: the decision covers the scope it was given. Identity is
           // still enforced above by checkDraftRunApprovalBoundary.
           if (!fullAccess && ((fingerprint !== undefined && fingerprint !== current.fingerprint)
@@ -1091,7 +1048,7 @@ export class DraftRunStore {
           readonly: boundaryFacts.readonly
         });
         draftRun.status = 'approved';
-        draftRun.authorizationSource = investigation ? 'readonly_policy' : 'user_click';
+        draftRun.authorizationSource = 'user_click';
         draftRun.approvedAt = new Date().toISOString();
         draftRun.updatedAt = draftRun.approvedAt;
         this.emitState(draftRun);
@@ -1110,8 +1067,7 @@ export class DraftRunStore {
 
         await verifyScope();
         assertAuthorized();
-        const permit = investigation ? this.authorization.createReadonlyPermit(draftRun, investigation)
-          : this.authorization.createUserClickPermit(draftRun);
+        const permit = this.authorization.createUserClickPermit(draftRun);
         const { scope: verifiedScope, restrictedLaunch, verifiedRemoteLaunch } = await verifyScope();
         assertAuthorized();
         const abortController = new AbortController();
@@ -1361,12 +1317,10 @@ export class DraftRunStore {
    * loaded or its interaction slot is touched: claiming is a durable mutation and
    * must not happen for a session this pass will not serve.
    */
-  private findReadyAutoContinuationBatch(sessionId: string, readonlyOnly: boolean): DraftRun[] | undefined {
-    const investigation = readonlyOnly ? this.investigation(sessionId) : undefined;
-    if (readonlyOnly && !investigation) return undefined;
+  private findReadyAutoContinuationBatch(sessionId: string): DraftRun[] | undefined {
     const sessionRuns = Array.from(this.draftRuns.values())
       .filter(run => run.sessionId === sessionId && !isHistoryInactive(run)
-        && (investigation ? investigation.allows(run) : run.authorizationSource !== 'readonly_policy'));
+        && run.authorizationSource !== 'readonly_policy');
     if (sessionRuns.some((draftRun) => !TERMINAL_STATUSES.has(draftRun.status))) {
       return undefined;
     }
@@ -1386,8 +1340,8 @@ export class DraftRunStore {
   }
 
   /** True when the session has a continuation a host pass could start now. */
-  public hasReadyAutoContinuation(sessionId: string, readonlyOnly = false): boolean {
-    return this.findReadyAutoContinuationBatch(sessionId, readonlyOnly) !== undefined;
+  public hasReadyAutoContinuation(sessionId: string): boolean {
+    return this.findReadyAutoContinuationBatch(sessionId) !== undefined;
   }
 
   /**
@@ -1395,8 +1349,8 @@ export class DraftRunStore {
    * The in-memory claim happens synchronously; callers must await `persisted`
    * before starting a model request. A stored claim is fail-closed after restart.
    */
-  public claimReadyAutoContinuation(sessionId: string, readonlyOnly = false): DraftRunAutoContinuationClaim | undefined {
-    const readyBatch = this.findReadyAutoContinuationBatch(sessionId, readonlyOnly);
+  public claimReadyAutoContinuation(sessionId: string): DraftRunAutoContinuationClaim | undefined {
+    const readyBatch = this.findReadyAutoContinuationBatch(sessionId);
     if (!readyBatch) {
       return undefined;
     }
@@ -1569,7 +1523,6 @@ export class DraftRunStore {
   }
 
   public clearSession(sessionId: string): void {
-    this.revokeInvestigation(sessionId);
     for (const [id, draftRun] of this.draftRuns) {
       if (draftRun.sessionId !== sessionId || draftRun.status === 'running') {
         continue;

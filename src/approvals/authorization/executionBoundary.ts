@@ -1,4 +1,3 @@
-import type { ReadonlyCommands } from '../../runs/readonlyCommands';
 import { analyzeCommandCapability, type CommandCapabilityDiagnostic } from './commandCapability';
 import { realpath } from 'node:fs/promises';
 import * as vscode from 'vscode';
@@ -37,8 +36,9 @@ export function bindsUserOverride(override: DraftRunUserOverride | undefined, dr
 }
 
 export function hasCommandAuthority(mode: ApprovalMode | undefined, run: DraftRun,
-  click?: DraftRunUserOverride, investigation?: ReadonlyCommands): boolean {
-  if (mode === 'readonly') return investigation?.allows(run) === true;
+  click?: DraftRunUserOverride): boolean {
+  // Ask and read-only commands each require the exact per-card user click;
+  // approve-all is the only mode that grants authority without one.
   return mode === 'approve-all' || bindsUserOverride(click, run);
 }
 
@@ -68,13 +68,13 @@ export async function validateDraftRunBeforeApproval(
   authorizedExternalReferenceUris: ReadonlySet<string>,
   scope?: CommandScope,
   mode?: ApprovalMode,
-  userOverride?: DraftRunUserOverride,
-  investigation?: ReadonlyCommands
+  userOverride?: DraftRunUserOverride
 ): Promise<void> {
-  // Full access: a click in ask mode, or the approve-all mode itself, is the
-  // whole authority. Launch evidence, execution-profile availability and static
-  // capability reports are advisory. Identity, trust and cancellation stay hard.
-  const fullAccess = hasCommandAuthority(mode, draftRun, userOverride, investigation);
+  // Full access: a click in ask/read-only mode, or the approve-all mode itself,
+  // is the whole authority. Launch evidence, execution-profile availability and
+  // static capability reports are advisory. Identity, trust and cancellation
+  // stay hard.
+  const fullAccess = hasCommandAuthority(mode, draftRun, userOverride);
   if (mode === 'readonly' && !fullAccess) throw new Error('Read-only command authorization expired.');
   // Approve all is a straight-through mode: it neither verifies the launch
   // profile nor waits for an external-directory authorization.
@@ -131,4 +131,3 @@ export function checkDraftRunApprovalBoundary(draftRun: DraftRun, authorizedExte
     throw new Error(`Authorize the exact external working directory before running this DraftRun: ${draftRun.spec.cwdLabel}`);
   }
 }
-

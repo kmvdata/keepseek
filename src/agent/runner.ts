@@ -819,6 +819,11 @@ export class AgentLoop {
       const completedPlan = budgetPause
         ? taskPlan.stop(finalMessage)
         : taskPlan.complete(finalMessage, isBlocked || Boolean(delegationStatus?.pending || delegationStatus?.explicitUnfulfilled));
+      // Read-only mode is a hard capability boundary, not only a prompt rule:
+      // no tool, subagent or restored checkpoint may produce a file draft.
+      if (request.approvalMode === 'readonly' && response.draftEdits.length) {
+        throw new Error('Read-only mode cannot prepare DraftEdits or ChangeSets.');
+      }
       const changeSet = createChangeSet({
         runId: trace.runId,
         sessionId: request.sessionId,

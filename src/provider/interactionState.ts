@@ -2,11 +2,12 @@ import type { WebviewMessage } from './webviewMessages';
 import type { ApprovalMode } from '../shared/types';
 import { createHash, randomUUID } from 'node:crypto';
 
-// Discard, reject, cancel and previews never write the project.
+// Discard, reject, cancel and previews never write the project. DraftRun
+// approval is intentionally absent: read-only mode uses the same per-card
+// user decision as ask.
 const implementationActions = new Set<WebviewMessage['type']>([
   'applyDraftEdit', 'applyChangeSet', 'applyAllDraftEdits', 'revertDraftEdit', 'revertChangeSet',
-  'createSkillDraft', 'continueRepair', 'startBackgroundRun', 'resumeBackgroundRun',
-  'approveDraftRun', 'approveDraftRunBatch', 'cloneDraftRun', 'releaseDraftRunDependency', 'authorizeDraftRunCwd'
+  'createSkillDraft', 'continueRepair', 'startBackgroundRun', 'resumeBackgroundRun'
 ]);
 
 export function readonlyActionBlocked(mode: ApprovalMode | undefined, action: WebviewMessage['type']): boolean {
