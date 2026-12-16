@@ -1,8 +1,9 @@
 /**
  * Stable local identities for DeepSeek models whose capabilities and official
- * billing aliases are known. This table is intentionally exact: a new model
- * must be reviewed and added explicitly instead of inheriting facts from a
- * name prefix.
+ * billing aliases are known. Exact names are reviewed explicitly. A dated
+ * snapshot of an already-known family (for example `...-1214`) inherits that
+ * family's identity because its suffix only changes the revision, not the
+ * advertised capabilities. Non-date variants still require an explicit entry.
  */
 export const DEEPSEEK_MODEL_IDENTITY_VERSION = 'deepseek-model-identity-v1';
 
@@ -52,10 +53,31 @@ const KNOWN_DEEPSEEK_MODELS: Readonly<Record<string, DeepSeekModelIdentity>> = O
   'deepseek-v4-pro': PRO_IDENTITY
 });
 
+const DATED_SNAPSHOT_FAMILIES: readonly { family: string; identity: DeepSeekModelIdentity }[] = [
+  { family: 'deepseek-flash', identity: FLASH_IDENTITY },
+  { family: 'deepseek-v4.1-flash', identity: FLASH_IDENTITY },
+  { family: 'deepseek-v4-flash', identity: FLASH_IDENTITY },
+  { family: 'deepseek-v4-pro', identity: PRO_IDENTITY }
+];
+
+/** Month/day, YYYYMMDD or ISO-dated snapshots; an optional deployment label
+ * may follow the date (`...-20261214-preview`). */
+const DATED_SNAPSHOT_SUFFIX = /^(?:(?:\d{4}|\d{6}|\d{8})|(?:\d{4}-\d{2}-\d{2}))(?:-(?:preview|latest))?$/u;
+
 export function getDeepSeekModelIdentity(modelId: string | undefined): DeepSeekModelIdentity | undefined {
   const normalized = normalizeKnownModelId(modelId);
-  const identity = normalized ? KNOWN_DEEPSEEK_MODELS[normalized] : undefined;
-  return identity ? { ...identity } : undefined;
+  if (!normalized) return undefined;
+  const exact = KNOWN_DEEPSEEK_MODELS[normalized];
+  if (exact) return { ...exact };
+  const familyKey = normalizeModelFamilyKey(normalized);
+  for (const entry of DATED_SNAPSHOT_FAMILIES) {
+    const family = normalizeModelFamilyKey(entry.family);
+    if (familyKey === family
+      || (familyKey.startsWith(`${family}-`) && DATED_SNAPSHOT_SUFFIX.test(familyKey.slice(family.length + 1)))) {
+      return { ...entry.identity };
+    }
+  }
+  return undefined;
 }
 
 export function getCanonicalModelIdentity(modelId: string | undefined): string {
@@ -76,4 +98,11 @@ export function isDeepSeekFlashIdentity(
 function normalizeKnownModelId(modelId: string | undefined): string | undefined {
   const normalized = (modelId ?? '').normalize('NFKC').trim().toLowerCase();
   return normalized || undefined;
+}
+
+function normalizeModelFamilyKey(modelId: string): string {
+  return modelId
+    .replace(/[^a-z0-9]+/gu, '-')
+    .replace(/^-+|-+$/gu, '')
+    .replace(/-{2,}/gu, '-');
 }

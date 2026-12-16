@@ -9,6 +9,8 @@
  * - 2026-12-04 probe: one account configured as `provider=qwencloud` at the same
  *   endpoint with the same model. A 64x64 PNG plus "只回复 OK" returned HTTP 200,
  *   the assistant replied `OK`, and usage reported `image_tokens: 184`.
+ * - The `-1214` snapshot was reported working with image input on the same MaaS
+ *   lane, so both dated snapshots are admitted explicitly.
  *
  * The measured identity is the wire lane: endpoint host + model. The local
  * account type only decides which client shape is sent, and both shapes carry
@@ -40,7 +42,9 @@ export interface ImageLaneDecision {
 /** Every live-measured lane, keyed by account type + endpoint host + model. */
 export const MEASURED_IMAGE_LANES = [
   { provider: 'deepseek', baseUrlHost: 'token-plan.maas.qwencloudapi.com', modelId: 'deepseek-v4.1-flash-1017' },
-  { provider: 'qwencloud', baseUrlHost: 'token-plan.maas.qwencloudapi.com', modelId: 'deepseek-v4.1-flash-1017' }
+  { provider: 'qwencloud', baseUrlHost: 'token-plan.maas.qwencloudapi.com', modelId: 'deepseek-v4.1-flash-1017' },
+  { provider: 'deepseek', baseUrlHost: 'token-plan.maas.qwencloudapi.com', modelId: 'deepseek-v4.1-flash-1214' },
+  { provider: 'qwencloud', baseUrlHost: 'token-plan.maas.qwencloudapi.com', modelId: 'deepseek-v4.1-flash-1214' }
 ] as const;
 
 const MEASURED_REASON = {
