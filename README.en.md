@@ -1,6 +1,3 @@
-> **⚠️ Back up your account details before upgrading to 0.5.3**
->
-> Version 0.5.3 ships under a new extension identity, `keepseek.keepseek` (publisher `keepseek`), with a redesigned file layout and configuration structure. It does **not** read, import, or migrate the previous identity's history or account configuration: after upgrading, configure your accounts again, and earlier conversations are not restored. This trade-off prepares KeepSeek for asynchronous multi-agent support, and we apologize for the inconvenience.
 > **English: This document | 中文：[README.md](./README.md)**
 
 <p align="center">
@@ -9,8 +6,28 @@
 
 # KeepSeek
 
-Version 0.5.3 is a fresh baseline: the extension identity is `keepseek.keepseek` (publisher `keepseek`), settings keep the `kmvdata.keepseek` namespace, and the data root is `com.kmvdata.keepseek` inside the host's native application-data directory. Earlier data and settings are not imported. See the storage-baseline section in [AGENTS.md](AGENTS.md) for data locations and reset rules.
-## 1. Turn the Model You Choose into an Agent That Gets Real Work Done
+## 1. What Is KeepSeek?
+
+KeepSeek is an open-source coding agent in the VS Code sidebar: you choose the models, control the context, and decide how edits and commands are approved.
+
+<div align="center">
+
+| | |
+| --- | --- |
+| **Any model** | One entry for DeepSeek, Kimi, GLM, Qwen, OpenAI- and Anthropic-compatible services, and local Ollama—official and third-party endpoints alike |
+| **Project context** | Selections, files, directories, terminal output, debug logs, and line references, expanded on demand |
+| **Agent skills** | Teach reusable workflows with `SKILL.md`; shared Codex-compatible layout, picked with `$` |
+| **Restricted subagents** | Parallel investigation, review, and proposals; intermediate work stays isolated and only distilled results return |
+| **Permissions** | See a diff before every edit and the full proposal before every command—ask, approve-all, read-only, workspace trust |
+| **Undo and redo** | Every Apply is recorded in a ChangeSet and can be reverted to its pre-edit state at any time |
+| **Line-level references and authorization** | Feed context with `<path#L10-L20>`; files outside the workspace need explicit authorization |
+| **Budgets and visible cost** | Context use, cache hits, tokens, and cost broken down by account, model, and source |
+
+</div>
+
+> Maturity: multi-model, Skills, subagents, approval boundaries, and change rollback are fully supported; an MCP runtime, plugin event hooks, `/undo` conversation rollback, and terminal / mobile form factors are not currently in scope.
+
+## 2. Turn the Model You Choose into an Agent That Gets Real Work Done
 
 **KeepSeek is an open-source coding agent in the VS Code sidebar: you choose the models, control the context, and decide how edits and commands are approved.**
 
@@ -30,7 +47,7 @@ If you want to keep control of your APIs, models, and costs while gaining a comp
 
 ---
 
-## 2. From Connecting a Model to Completing a Task
+## 3. From Connecting a Model to Completing a Task
 
 ### 1. Manage Every Model from One Place
 
@@ -92,16 +109,23 @@ Click the **`/` button** below the input box to open the command menu. From here
 
 The menu screenshot above shows a historical UI. The current approval controls work as follows.
 
-There are two approval modes:
+There are three approval modes:
 
+- **Read-only** (`readonly`): discuss and investigate, with no file drafts or ChangeSets. Investigation commands still start as drafts and each needs your approval before it runs;
 - **Ask for approval** (default, `ask`): you approve file writes and commands yourself, individually or as a batch, and each validation run needs its own confirmation;
 - **Approve all** (`approve-all`): the host applies eligible drafts and starts eligible commands immediately after they are created, with no confirmation prompt and no reviewer or approval model.
-The selected mode is saved per project and reused across its sessions, and only a user action in the chat can switch it. Approve all is scoped to the whole project rather than the current session: one pass walks every session that still has pending drafts, advances one unit per session, and lets each completed write trigger the next boundary, so drafts from a session you are not looking at are still served. Commands are dispatched while their owning session is open.
-Both modes keep the hard boundaries: workspace trust, exact external-scope grants, draft identity and hashes, file conflicts, dirty editors, protected paths, and one-time execution permits. Every draft is re-checked before it is written or started.
 
-Approve all never retries inside one pass, and every draft that stays pending has either a scheduled next attempt or a recorded, visible reason. A file draft the host cannot apply is recorded as waiting for manual approval with a manual button that still re-runs the same checks; hard gates such as an untrusted workspace or an unresolved identity never offer a forced apply. A command draft has no manual fallback and states why it did not start.
+<p align="center">
+  <img src="images/approval-card_en.png" alt="KeepSeek approval mode picker" width="420">
+</p>
 
-Project commands and fixed validation run in platform isolation by default and keep an explicit reason when isolation is unavailable; only the user-level `kmvdata.keepseek.projectExecution=host` setting runs them with the extension host account's permissions, where there is no OS sandbox. Stop the task at any time or switch back to Ask for approval to cancel subsequent automatic actions.
+Approval mode is session-owned and saved per project, so new and switched sessions in the same project reuse it; only a user action in the chat can switch it. With Approve all, every session in the project that still has pending drafts keeps moving—including sessions you are not looking at—while commands are dispatched only while their owning session is open.
+
+All three modes keep the hard checks: workspace trust, exact external-scope grants, draft identity and hashes, file conflicts, dirty editors, protected paths, and one-time execution permits. Every draft is re-checked before it is written or started.
+
+Approve all never retries inside one pass, and every draft that stays pending has either a scheduled next attempt or a visible, recorded reason. A file draft the host cannot apply waits for manual approval, where the manual button re-runs the same checks; hard gates such as an untrusted workspace or an unresolved identity never offer a forced apply.
+
+Stop the task at any time or switch back to Ask for approval to cancel subsequent automatic actions. Project commands and fixed validation run in platform isolation by default and keep an explicit reason when isolation is unavailable; only the user-level `kmvdata.keepseek.projectExecution=host` setting runs them with the extension host account\u2019s permissions, where there is no OS sandbox.
 ### 5. Keep Long Tasks Moving—and Keep Costs Visible
 
 Sessions are saved by project and can be bookmarked, renamed, filtered, or copied. For complex work, restricted subagents can investigate, review, or prepare edit proposals in parallel. Their intermediate work stays isolated, only distilled results return to the main session, and final changes retain the same review boundaries. See [SUBAGENTS.md](SUBAGENTS.md) for details.
@@ -126,7 +150,7 @@ Performance starts from the first second VS Code opens: an empty session is read
 
 ---
 
-## 3. Development, Packaging, and Project Resources
+## 4. Development, Packaging, and Project Resources
 
 ### Local Development
 The project requires VS Code `^1.106.0`. Common development commands run through Bun:The project requires VS Code `^1.98.0`. Common development commands run through Bun:
