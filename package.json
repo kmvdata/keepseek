@@ -3,7 +3,7 @@
   "displayName": "KeepSeek — AI Coding Agent",
   "description": "Open-source AI coding agent for VS Code — supports DeepSeek, Kimi, GLM, Qwen, OpenAI/Anthropic-compatible APIs and Ollama. Chat, edit, run commands with approval boundaries.",
   "publisher": "keepseek",
-  "version": "0.5.6",
+  "version": "0.5.8",
   "license": "MIT",
   "icon": "resources/keepseek.png",
   "homepage": "https://github.com/kmvdata/keepseek#readme",
