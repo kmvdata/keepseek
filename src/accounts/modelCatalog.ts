@@ -89,8 +89,8 @@ export function createModelCatalog(
         });
         continue;
       }
-      const guessedContextWindowTokens = getGuessedContextWindowTokens(modelId);
-      const guessedMaxOutputTokens = getGuessedMaxOutputTokens(modelId);
+      const guessedContextWindowTokens = getGuessedContextWindowTokens(modelId, fetched?.name);
+      const guessedMaxOutputTokens = getGuessedMaxOutputTokens(modelId, fetched?.name);
       const contextWindowTokens = manual?.contextWindowTokens
         ?? fetched?.contextWindowTokens
         ?? builtIn?.contextWindowTokens

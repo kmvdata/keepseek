@@ -1,4 +1,7 @@
-import { calculateOutputBudget } from '../shared/outputBudget';
+import {
+  calculateOutputBudget,
+  resolveContextInputCapacityTokens
+} from '../shared/outputBudget';
 import { MIN_EVIDENCE_ENVELOPE_TOKENS } from './evidence/types';
 
 export const CONTEXT_WINDOW_CALIBRATION_VERSION = 2;
@@ -40,6 +43,10 @@ export interface ToolResultAdmissionDecision {
   shouldRollover: boolean;
   estimatedRequestTokens: number;
   learnedEffectiveWindowTokens: number;
+  /** Scaled input used by the admission calculation. */
+  inputBudgetTokens: number;
+  /** Input capacity after reserving the full output target and safety. */
+  inputCapacityTokens: number;
 }
 
 export { MIN_EVIDENCE_ENVELOPE_TOKENS } from './evidence/types';
@@ -84,7 +91,13 @@ export class ToolResultAdmissionController {
       minimumBatchEnvelopeTokens,
       shouldRollover: budget.needsCompaction || available < minimumBatchEnvelopeTokens,
       estimatedRequestTokens: scaledInput + outputReserveTokens + safetyTokens,
-      learnedEffectiveWindowTokens: this.state.learnedEffectiveWindowTokens
+      learnedEffectiveWindowTokens: this.state.learnedEffectiveWindowTokens,
+      inputBudgetTokens: scaledInput,
+      inputCapacityTokens: resolveContextInputCapacityTokens({
+        effectiveWindowTokens: this.state.learnedEffectiveWindowTokens,
+        modelMaxOutputTokens: input.configuredMaxOutputTokens,
+        safetyTokens
+      })
     };
   }
 

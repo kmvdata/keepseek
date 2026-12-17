@@ -9,6 +9,7 @@ import type {
   ModelSelection
 } from '../shared/types';
 import { getAgentRuntimeProfile } from '../shared/modelProfiles';
+import type { ContextCompressionBudgetView } from '../agent/contextUsage';
 import {
   getProviderRequestLane,
   hasProviderNativeReplayFidelityRisk,
@@ -116,6 +117,7 @@ function clonePending(pending: PendingModelSelection): PendingModelSelection {
 export interface ModelSwitchImpact {
   targetContextUsage: ContextUsageEstimate;
   contextWindowTokens: number;
+  inputCapacityTokens?: number;
   usedPercent: number;
   compressionTriggerRatio: number;
   forceRatio: number;
@@ -137,6 +139,10 @@ export function analyzeModelSwitchImpact(input: {
   targetBaseUrl: string;
   settings: AgentSettings;
   targetContextUsage: ContextUsageEstimate;
+  targetContextBudget?: Pick<
+    ContextCompressionBudgetView,
+    'usedPercent' | 'usedInputTokens' | 'inputCapacityTokens' | 'windowTokens'
+  >;
   /** Exact target history projection, when already computed by the caller. */
   targetProjectedHistory?: ChatMessage[];
 }): ModelSwitchImpact {
@@ -165,14 +171,19 @@ export function analyzeModelSwitchImpact(input: {
     input.targetProjectedHistory ?? filterSummaryCoveredMessages(input.session),
     targetLane
   );
-  const ratio = input.targetContextUsage.usedPercent / 100;
+  const usedPercent = input.targetContextBudget?.usedPercent
+    ?? input.targetContextUsage.usedPercent;
+  const ratio = usedPercent / 100;
   const confirmationRiskKeys: string[] = [];
   if (ratio >= profile.contextCompression.forceRatio) {
     confirmationRiskKeys.push('context_force_range');
   } else if (ratio >= profile.contextCompression.triggerRatio) {
     confirmationRiskKeys.push('context_compression_range');
   }
-  if (input.targetContextUsage.usedTokensEstimate >= profile.contextWindowTokens) {
+  const contextWindowExceeded = input.targetContextBudget
+    ? input.targetContextBudget.usedInputTokens >= input.targetContextBudget.windowTokens
+    : input.targetContextUsage.usedTokensEstimate >= profile.contextWindowTokens;
+  if (contextWindowExceeded) {
     confirmationRiskKeys.push('context_window_exceeded');
   }
   if (providerReplayFidelityRisk) {
@@ -182,7 +193,8 @@ export function analyzeModelSwitchImpact(input: {
   return {
     targetContextUsage: input.targetContextUsage,
     contextWindowTokens: profile.contextWindowTokens,
-    usedPercent: input.targetContextUsage.usedPercent,
+    inputCapacityTokens: input.targetContextBudget?.inputCapacityTokens,
+    usedPercent,
     compressionTriggerRatio: profile.contextCompression.triggerRatio,
     forceRatio: profile.contextCompression.forceRatio,
     maxOutputTokens: profile.maxTokens,

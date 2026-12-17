@@ -41,6 +41,7 @@ export function createContextUsageCacheKey(input: {
   requestProtocolVersion?: number;
   toolSchemaVersion?: number;
   toolNames: readonly string[];
+  calibrationFingerprint?: string;
 }): string {
   const hash = createHash('sha256');
   hash.update(JSON.stringify(input));

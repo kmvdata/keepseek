@@ -11,6 +11,7 @@ import type {
 import {
   HistoryCompressor,
   type HistoryCompressionRefreshInput,
+  type HistoryCompressionRefreshPlan,
   type HistoryCompressionRefreshResult
 } from './historyCompressor';
 import { capOversizedFirstUserProviderContent, maintainArchivedToolResults } from './historyArchive';
@@ -117,8 +118,12 @@ export class AgentRequestCoordinator {
     input: HistoryCompressionRefreshInput
   ): Promise<HistoryCompressionRefreshResult | undefined> {
     input = await this.historyCompressor.prepareInput(input);
+    const shouldRefreshNow = (candidate: HistoryCompressionRefreshPlan): boolean => (
+      candidate.mode === 'sync'
+      || (candidate.mode === 'background' && isPromptCacheCold(input.session))
+    );
     let plan = this.historyCompressor.planRefresh(input);
-    if (plan.mode !== 'sync') {
+    if (!shouldRefreshNow(plan)) {
       return plan.changed
         ? {
             state: plan.state,
@@ -134,7 +139,7 @@ export class AgentRequestCoordinator {
     const snipResult = maintainArchivedToolResults(input.session, 'snip', keepRecentTurns);
     if (snipResult.changed) {
       plan = this.historyCompressor.planRefresh(input);
-      if (plan.mode !== 'sync') {
+      if (!shouldRefreshNow(plan)) {
         return {
           state: plan.state,
           changed: true,
@@ -145,7 +150,7 @@ export class AgentRequestCoordinator {
     const pruneResult = maintainArchivedToolResults(input.session, 'prune', keepRecentTurns);
     if (pruneResult.changed) {
       plan = this.historyCompressor.planRefresh(input);
-      if (plan.mode !== 'sync') {
+      if (!shouldRefreshNow(plan)) {
         return {
           state: plan.state,
           changed: true,
@@ -161,7 +166,7 @@ export class AgentRequestCoordinator {
 
     await backgroundRefresh;
     const nextPlan = this.historyCompressor.planRefresh(input);
-    if (nextPlan.mode !== 'sync') {
+    if (!shouldRefreshNow(nextPlan)) {
       return nextPlan.changed
         ? {
             state: nextPlan.state,

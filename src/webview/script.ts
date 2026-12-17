@@ -94,9 +94,8 @@ export function getScript(): string {
         promptCacheDiagnostics: null,
         turnCount: 0,
         contextPercent: 0,
+        contextBudget: null,
         contextCompressionTriggerRatio: 0.8,
-        contextSoftCompactRatio: 0.5,
-        toolResultSnipRatio: 0.6,
         contextCompactForceRatio: 0.9,
         slimToolModeEnabled: false
       },
@@ -593,6 +592,10 @@ export function getScript(): string {
 
     function resetLocalContextUsageEstimate() {
       state.contextUsage = createEmptyContextUsage(state.contextUsage && state.contextUsage.maxTokensEstimate);
+      if (state.usageMetrics) {
+        state.usageMetrics.contextBudget = null;
+        state.usageMetrics.contextPercent = 0;
+      }
       state.contextUsageSessionId = '';
     }
 

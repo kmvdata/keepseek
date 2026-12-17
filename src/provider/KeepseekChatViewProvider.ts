@@ -119,9 +119,11 @@ import {
 import { normalizeProviderReplay } from '../sessions/providerReplayNormalization';
 import {
   createDisplayedSessionContextUsageEstimate,
+  createDisplayedSessionContextUsageView,
   createUnsentSessionContextUsageEstimate,
   toDisplayedSessionContextUsageEstimate,
-  toSessionContextUsageEstimate
+  toSessionContextUsageEstimate,
+  type ContextCompressionBudgetView
 } from '../agent/contextUsage';
 import { ChangeSetStore, type PendingDeleteTarget } from '../edits/changeSetStore';
 import { DraftRunStore, type DraftRunAutoContinuationClaim, type DraftRunStoreEvent, type WebviewDraftRun } from '../runs/draftRunStore';
@@ -169,6 +171,10 @@ import {
   crossesReadonlyBoundary, isApprovalMode, normalizeSessionAgentSettings
 } from '../shared/sessionCommandSettings';
 import { getAgentRuntimeProfile } from '../shared/modelProfiles';
+import {
+  resolveContextInputCapacityTokens,
+  resolveContextSafetyTokens
+} from '../shared/outputBudget';
 import { getErrorMessage } from '../shared/errors';
 import { describeStorageError, isTransientStorageError } from '../shared/storageErrors';
 import { diag, diagBounded } from '../shared/diagLog';
@@ -1453,7 +1459,10 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   private postStateTimer: ReturnType<typeof setTimeout> | undefined;
   private pendingPostStateForceFull = false;
   private pendingPostStateOmitMessages = true;
-  private readonly contextUsageCache = new ContextUsageEstimateCache<ContextUsageEstimate>();
+  private readonly contextUsageCache = new ContextUsageEstimateCache<{
+    usage: ContextUsageEstimate;
+    budget: ContextCompressionBudgetView;
+  }>();
   private readonly contextFileFingerprints = new WeakMap<ContextFile, string>();
   private readonly usageLedgerStore: UsageLedgerStore;
   private readonly usageLedgerFlushes = new Map<string, Promise<void>>();
@@ -6443,7 +6452,12 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     const settings = this.agentSettingsFor(session);
     const contextFiles = session.id === this.sessionStore.activeSessionId ? this.fileContext.getAll() : [];
     const targetProfile = getAgentRuntimeProfile(model, settings);
-    const targetContextUsage = this.contextUsageForSessionDisplay(session, createDisplayedSessionContextUsageEstimate({
+    const targetCalibration = this.getSessionDisplayCalibration(session, model, sourceConfig);
+    const targetWindowTokens = Math.min(
+      targetProfile.contextWindowTokens,
+      targetCalibration?.learnedEffectiveWindowTokens ?? targetProfile.contextWindowTokens
+    );
+    const targetContextView = createDisplayedSessionContextUsageView({
       model,
       agentSettings: settings,
       contextFiles,
@@ -6456,8 +6470,10 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       requestProtocolVersion: session.requestProtocol?.version,
       provider: sourceConfig.provider,
       sourceId: sourceConfig.sourceId,
-      baseUrl: sourceConfig.baseUrl
-    }));
+      baseUrl: sourceConfig.baseUrl,
+      calibration: targetCalibration
+    });
+    const targetContextUsage = this.contextUsageForSessionDisplay(session, targetContextView.usage);
     const targetProjection = buildProviderRequestProjection({
       model,
       agentSettings: settings,
@@ -6470,7 +6486,15 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       prompt: '',
       slimToolNames: session.requestProtocol?.toolNames,
       requestProtocolVersion: session.requestProtocol?.version,
-      maxProjectionTokens: targetProfile.contextWindowTokens * targetProfile.contextCompression.forceRatio,
+      maxProjectionTokens: resolveContextInputCapacityTokens({
+        effectiveWindowTokens: targetWindowTokens,
+        modelMaxOutputTokens: targetProfile.maxTokens,
+        safetyTokens: resolveContextSafetyTokens(
+          Math.ceil(targetWindowTokens * 1.08),
+          Math.abs((targetCalibration?.lastActualInputTokens ?? 0)
+            - (targetCalibration?.lastEstimatedInputTokens ?? 0))
+        )
+      }),
       provider: sourceConfig.provider,
       sourceId: sourceConfig.sourceId,
       baseUrl: sourceConfig.baseUrl
@@ -6483,6 +6507,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       targetBaseUrl: sourceConfig.baseUrl,
       settings,
       targetContextUsage,
+      targetContextBudget: targetContextView.budget,
       targetProjectedHistory: targetProjection.historyProjection.history
     });
   }
@@ -6492,9 +6517,9 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     const hasContextRisk = impact.confirmationRiskKeys.some((risk) => risk.startsWith('context_'));
     const details = [
       hasContextRisk
-        ? this.t('modelSwitchContextRisk', {
+          ? this.t('modelSwitchContextRisk', {
             model: this.getModelLabel(model),
-            window: formatTokenCount(impact.contextWindowTokens),
+            window: formatTokenCount(impact.inputCapacityTokens ?? impact.contextWindowTokens),
             percent: impact.usedPercent.toFixed(2)
           })
         : '',
@@ -11819,23 +11844,37 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     const contextFiles = this.fileContext.getAll();
     const currentRunContext = this.currentRunContextsBySession.get(activeSession.id);
     const selectedModelSource = this.modelSources.find((source) => source.id === selectedModel.sourceId);
-    const contextUsageCacheKey = this.getContextUsageCacheKey(activeSession, selectedModel, contextFiles, currentRunContext);
-    const computedContextUsage = this.contextUsageCache.getOrCompute(contextUsageCacheKey, () =>
-      createDisplayedSessionContextUsageEstimate({
-      model: selectedModel,
-      agentSettings,
+    const displayCalibration = this.getSessionDisplayCalibration(
+      activeSession,
+      selectedModel,
+      selectedModelSource
+    );
+    const contextUsageCacheKey = this.getContextUsageCacheKey(
+      activeSession,
+      selectedModel,
       contextFiles,
       currentRunContext,
-      contextInstructions: activeSession.contextInstructions,
-      messages: this.messages,
-      contextCompression: activeSession.contextCompression,
-      language: this.language,
-      slimToolNames: activeSession.requestProtocol?.toolNames,
-      requestProtocolVersion: activeSession.requestProtocol?.version,
-      provider: selectedModelSource?.provider,
-      sourceId: selectedModel.sourceId,
-      baseUrl: selectedModelSource?.baseUrl
+      displayCalibration
+    );
+    const computedContextView = this.contextUsageCache.getOrCompute(contextUsageCacheKey, () =>
+      createDisplayedSessionContextUsageView({
+        model: selectedModel,
+        agentSettings,
+        contextFiles,
+        currentRunContext,
+        contextInstructions: activeSession.contextInstructions,
+        messages: this.messages,
+        contextCompression: activeSession.contextCompression,
+        language: this.language,
+        slimToolNames: activeSession.requestProtocol?.toolNames,
+        requestProtocolVersion: activeSession.requestProtocol?.version,
+        provider: selectedModelSource?.provider,
+        sourceId: selectedModel.sourceId,
+        baseUrl: selectedModelSource?.baseUrl,
+        calibration: displayCalibration
       }));
+    const computedContextUsage = computedContextView.usage;
+    const computedContextBudget = computedContextView.budget;
     const storedContextUsage = activeSession.contextUsage?.maxTokensEstimate === computedContextUsage.maxTokensEstimate
       ? toDisplayedSessionContextUsageEstimate(activeSession.contextUsage)
       : undefined;
@@ -11849,6 +11888,14 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       ?? computedContextUsage;
     // 只有真实发送给 provider 的字节才算“已用”：未交互会话显示归零估算。
     const contextUsage = this.contextUsageForSessionDisplay(activeSession, selectedContextUsage);
+    const contextBudget = hasSessionProviderRequest(activeSession)
+      ? computedContextBudget
+      : {
+          ...computedContextBudget,
+          usedInputTokens: 0,
+          remainingInputTokens: computedContextBudget.inputCapacityTokens,
+          usedPercent: 0
+        };
     const contextCompression = getAgentRuntimeProfile(selectedModel, agentSettings).contextCompression;
     const lastTurnUsage = this.isBusy ? this.liveTurnUsageForSession(activeSession.id) ?? activeSession.lastTurnUsage : activeSession.lastTurnUsage;
     const referenceCosts = this.referenceCostViews.get(activeSession.id);
@@ -11859,7 +11906,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     const displayTurnUsage = referenceCosts?.lastUserAt === lastUserAt && referenceCosts?.turn
       ? applyReferenceCostView(lastTurnUsage, referenceCosts.turn)
       : isOfficialDeepSeek ? lastTurnUsage : applyReferenceCostView(lastTurnUsage, undefined);
-    const contextPercent = contextUsage.usedPercent;
+    const contextPercent = contextBudget.usedPercent;
 
     const webviewChangeSets = this.changeSets.toWebviewState(activeSession.id);
     const webviewDraftRuns = this.draftRuns.toWebviewState(activeSession.id);
@@ -11941,9 +11988,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
             : undefined,
           turnCount: activeSession.messages.filter((message) => message.role === 'user').length,
           contextPercent,
+          contextBudget,
           contextCompressionTriggerRatio: contextCompression.triggerRatio,
-          contextSoftCompactRatio: contextCompression.softCompactRatio,
-          toolResultSnipRatio: contextCompression.toolResultSnipRatio,
           contextCompactForceRatio: contextCompression.forceRatio,
           slimToolModeEnabled: getConfiguredSlimToolModeEnabled()
         },
@@ -12013,7 +12059,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     session: ChatSession,
     model: KeepseekModel,
     contextFiles: ReturnType<FileContextStore['getAll']>,
-    currentRunContext: CurrentRunContext | undefined
+    currentRunContext: CurrentRunContext | undefined,
+    calibration?: import('../agent/toolResultAdmission').ContextWindowCalibrationState
   ): string {
     const lastMessage = session.messages.at(-1);
     return createContextUsageCacheKey({
@@ -12031,8 +12078,39 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       contextFileFingerprints: contextFiles.map((file) => this.getContextFileFingerprint(file)),
       requestProtocolVersion: session.requestProtocol?.version,
       toolSchemaVersion: session.requestProtocol?.toolSchemaVersion,
-      toolNames: session.requestProtocol?.toolNames ?? []
+      toolNames: session.requestProtocol?.toolNames ?? [],
+      calibrationFingerprint: calibration
+        ? `${calibration.learnedEffectiveWindowTokens}:${calibration.estimatorScale}:`
+          + `${calibration.lastActualInputTokens ?? ''}:${calibration.lastEstimatedInputTokens ?? ''}`
+        : ''
     });
+  }
+
+  /** The latest calibration is only authoritative for the same model/endpoint. */
+  private getSessionDisplayCalibration(
+    session: ChatSession,
+    model: KeepseekModel,
+    source: { provider: ModelSourceProvider; baseUrl: string } | undefined
+  ): import('../agent/toolResultAdmission').ContextWindowCalibrationState | undefined {
+    if (!source) {
+      return undefined;
+    }
+    const endpoint = endpointHash(source.baseUrl ?? '');
+    for (let index = session.messages.length - 1; index >= 0; index -= 1) {
+      const checkpoint = session.messages[index]?.runCheckpoint;
+      const calibration = checkpoint?.state?.epoch?.calibration;
+      if (!checkpoint || !calibration) {
+        continue;
+      }
+      if (checkpoint.source.sourceId !== model.sourceId
+        || checkpoint.source.modelId !== model.id
+        || checkpoint.source.provider !== source.provider
+        || checkpoint.source.endpointHash !== endpoint) {
+        continue;
+      }
+      return calibration;
+    }
+    return undefined;
   }
 
   private getContextFileFingerprint(file: ContextFile): string {

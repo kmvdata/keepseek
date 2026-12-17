@@ -30,8 +30,6 @@ export type DeepSeekV4ModelId =
 
 export interface ContextCompressionSettings {
   keepRecentTurns: number;
-  softCompactRatio: number;
-  toolResultSnipRatio: number;
   triggerRatio: number;
   forceRatio: number;
   summaryBudgetTokens: number;
@@ -87,30 +85,18 @@ const FLASH_PROFILES = {
   'non-thinking': {
     contextCompression: {
       keepRecentTurns: 14,
-      softCompactRatio: 0.38,
-      toolResultSnipRatio: 0.48,
-      triggerRatio: 0.58,
-      forceRatio: 0.72,
       summaryBudgetTokens: 6_000
     }
   },
   high: {
     contextCompression: {
       keepRecentTurns: 12,
-      softCompactRatio: 0.34,
-      toolResultSnipRatio: 0.44,
-      triggerRatio: 0.54,
-      forceRatio: 0.68,
       summaryBudgetTokens: 8_000
     }
   },
   max: {
     contextCompression: {
       keepRecentTurns: 10,
-      softCompactRatio: 0.28,
-      toolResultSnipRatio: 0.38,
-      triggerRatio: 0.46,
-      forceRatio: 0.62,
       summaryBudgetTokens: 10_000
     }
   }
@@ -120,30 +106,18 @@ const PRO_PROFILES = {
   'non-thinking': {
     contextCompression: {
       keepRecentTurns: 18,
-      softCompactRatio: 0.46,
-      toolResultSnipRatio: 0.58,
-      triggerRatio: 0.7,
-      forceRatio: 0.84,
       summaryBudgetTokens: 8_000
     }
   },
   high: {
     contextCompression: {
       keepRecentTurns: 16,
-      softCompactRatio: 0.4,
-      toolResultSnipRatio: 0.52,
-      triggerRatio: 0.62,
-      forceRatio: 0.78,
       summaryBudgetTokens: 12_000
     }
   },
   max: {
     contextCompression: {
       keepRecentTurns: 12,
-      softCompactRatio: 0.32,
-      toolResultSnipRatio: 0.45,
-      triggerRatio: 0.5,
-      forceRatio: 0.7,
       summaryBudgetTokens: 16_000
     }
   }
@@ -154,9 +128,7 @@ const GENERIC_PROFILE = {
   temperature: 1,
   topP: 1,
   contextCompression: {
-    keepRecentTurns: 8,
-    softCompactRatio: 0.5,
-    toolResultSnipRatio: 0.6
+    keepRecentTurns: 8
   }
 } as const;
 
@@ -171,7 +143,7 @@ export function normalizeDeepSeekV4ModelId(modelId: string | undefined): DeepSee
 }
 
 export function getEffectiveContextWindowTokens(
-  model?: Pick<KeepseekModel, 'id' | 'provider' | 'contextWindowTokens'>
+  model?: Pick<KeepseekModel, 'id' | 'provider' | 'contextWindowTokens' | 'fetchedName'>
 ): number {
   const declared = normalizeCapabilityTokens(
     model?.contextWindowTokens,
@@ -182,7 +154,8 @@ export function getEffectiveContextWindowTokens(
   }
   return model && isDeepSeekV4Model(model)
     ? DEEPSEEK_V4_CONTEXT_WINDOW_TOKENS
-    : getGuessedContextWindowTokens(model?.id) ?? DEFAULT_GENERIC_CONTEXT_WINDOW_TOKENS;
+    : getGuessedContextWindowTokens(model?.id, model?.fetchedName)
+      ?? DEFAULT_GENERIC_CONTEXT_WINDOW_TOKENS;
 }
 
 /**

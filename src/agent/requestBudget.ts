@@ -25,6 +25,8 @@ export function resolveProviderRequestBudget(input: {
   baseUrl?: string;
   provider: ModelSourceProvider;
   body: ProviderClientRequest['body'];
+  /** Internal caller cap (history/epoch summaries) below the model output limit. */
+  maxOutputTokensCap?: number;
   calibration?: { learnedEffectiveWindowTokens: number; estimatorScale: number; lastActualInputTokens?: number; lastEstimatedInputTokens?: number };
 }): RequestBudgetSnapshot {
   const profile = getAgentRuntimeProfile(input.model, { thinkingEnabled: false, reasoningEffort: 'high' });
@@ -35,9 +37,12 @@ export function resolveProviderRequestBudget(input: {
       ? createContextUsageEstimateFromAnthropic({ model: input.model, system: body.system ?? [], messages: body.messages, tools: body.tools })
       : createContextUsageEstimateFromMessages({ model: input.model, messages: body.messages, tools: body.tools });
   const calibration = input.calibration;
+  const modelMaxOutputTokens = input.maxOutputTokensCap && input.maxOutputTokensCap > 0
+    ? Math.max(1, Math.min(profile.maxTokens, Math.floor(input.maxOutputTokensCap)))
+    : profile.maxTokens;
   return {
     ...calculateOutputBudget({
-      modelMaxOutputTokens: profile.maxTokens,
+      modelMaxOutputTokens,
       estimatedInputTokens: estimate.usedTokensEstimate,
       effectiveWindowTokens: Math.min(profile.contextWindowTokens, calibration?.learnedEffectiveWindowTokens ?? profile.contextWindowTokens),
       estimatorScale: calibration?.estimatorScale,

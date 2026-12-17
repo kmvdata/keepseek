@@ -1,4 +1,12 @@
-import { getEffectiveContextWindowTokens } from '../shared/modelProfiles';
+import {
+  getAgentRuntimeProfile,
+  getEffectiveContextWindowTokens
+} from '../shared/modelProfiles';
+import {
+  resolveContextInputCapacityTokens,
+  resolveContextSafetyTokens,
+  resolveOutputReserveTargetTokens
+} from '../shared/outputBudget';
 import { DeepSeekFunctionTool, DeepSeekMessage } from './deepseek/types';
 import { isRecord } from '../shared/errors';
 import {
@@ -20,6 +28,44 @@ import { estimateTokenCount } from './tokenEstimate';
 import { projectImagePayloadsForTokenEstimate } from './multimodal/imageTokens';
 
 type ContextUsageBreakdown = ContextUsageEstimate['breakdown'];
+
+const DISPLAY_ESTIMATOR_SCALE = 1.08;
+
+export interface DisplayedSessionContextUsageInput {
+  model: KeepseekModel;
+  agentSettings: AgentSettings;
+  contextFiles: ContextFile[];
+  currentRunContext?: CurrentRunContext;
+  contextInstructions?: string;
+  messages: ChatMessage[];
+  contextCompression?: ContextCompressionState;
+  language: KeepseekLanguage;
+  prompt?: string;
+  slimToolNames?: string[];
+  requestProtocolVersion?: number;
+  provider?: ModelSourceProvider;
+  sourceId?: string;
+  baseUrl?: string;
+  calibration?: {
+    learnedEffectiveWindowTokens: number;
+    estimatorScale: number;
+    lastActualInputTokens?: number;
+    lastEstimatedInputTokens?: number;
+  };
+}
+
+export interface ContextCompressionBudgetView {
+  version: 1;
+  windowTokens: number;
+  inputCapacityTokens: number;
+  usedInputTokens: number;
+  remainingInputTokens: number;
+  outputReserveTokens: number;
+  safetyReserveTokens: number;
+  triggerRatio: number;
+  forceRatio: number;
+  usedPercent: number;
+}
 
 export function createContextUsageEstimate(input: {
   model: KeepseekModel;
@@ -148,27 +194,68 @@ export function createContextUsageEstimateFromAnthropic(input: {
   });
 }
 
-export function createDisplayedSessionContextUsageEstimate(input: {
-  model: KeepseekModel;
-  agentSettings: AgentSettings;
-  contextFiles: ContextFile[];
-  currentRunContext?: CurrentRunContext;
-  contextInstructions?: string;
-  messages: ChatMessage[];
-  contextCompression?: ContextCompressionState;
-  language: KeepseekLanguage;
-  prompt?: string;
-  /** 会话冻结的 slim 工具集；与真实请求保持一致 */
-  slimToolNames?: string[];
-  requestProtocolVersion?: number;
-  provider?: ModelSourceProvider;
-  sourceId?: string;
-  baseUrl?: string;
-}): ContextUsageEstimate {
+export function createDisplayedSessionContextUsageEstimate(
+  input: DisplayedSessionContextUsageInput
+): ContextUsageEstimate {
   // The authoritative provider projection already contains every reasoning byte
   // that will be sent (tool-call reasoning). UI-only
   // v2 final reasoning must not be counted a second time.
   return toSessionContextUsageEstimate(createContextUsageEstimate(input));
+}
+
+/**
+ * The context meter and every compaction threshold share one usable-input
+ * denominator: declared window minus the full output target and safety reserve.
+ * `usedInputTokens` includes system prompt, tool schema and dynamic context,
+ * unlike the older content-only session estimate. The estimate uses the same
+ * default estimator scale as admission; the authoritative runtime budget still
+ * uses the learned calibration.
+ */
+export function createDisplayedSessionContextUsageView(
+  input: DisplayedSessionContextUsageInput
+): { usage: ContextUsageEstimate; budget: ContextCompressionBudgetView } {
+  const profile = getAgentRuntimeProfile(input.model, input.agentSettings);
+  const raw = createContextUsageEstimate({
+    ...input,
+    outputReserveTokens: 0,
+    safetyReserveTokens: 0
+  });
+  const windowTokens = Math.max(1, Math.min(
+    raw.maxTokensEstimate,
+    input.calibration?.learnedEffectiveWindowTokens ?? raw.maxTokensEstimate
+  ));
+  const rawInputTokens = Math.max(0, raw.usedTokensEstimate);
+  const usedInputTokens = Math.ceil(rawInputTokens * Math.max(
+    1,
+    input.calibration?.estimatorScale ?? DISPLAY_ESTIMATOR_SCALE
+  ));
+  const outputReserveTokens = resolveOutputReserveTargetTokens(profile.maxTokens, windowTokens);
+  const safetyReserveTokens = resolveContextSafetyTokens(
+    usedInputTokens,
+    Math.abs((input.calibration?.lastActualInputTokens ?? 0)
+      - (input.calibration?.lastEstimatedInputTokens ?? 0))
+  );
+  const inputCapacityTokens = resolveContextInputCapacityTokens({
+    effectiveWindowTokens: windowTokens,
+    modelMaxOutputTokens: profile.maxTokens,
+    safetyTokens: safetyReserveTokens
+  });
+  const usedPercent = Math.min(100, (usedInputTokens / inputCapacityTokens) * 100);
+  return {
+    usage: toSessionContextUsageEstimate(raw),
+    budget: {
+      version: 1,
+      windowTokens,
+      inputCapacityTokens,
+      usedInputTokens,
+      remainingInputTokens: Math.max(0, inputCapacityTokens - usedInputTokens),
+      outputReserveTokens,
+      safetyReserveTokens,
+      triggerRatio: profile.contextCompression.triggerRatio,
+      forceRatio: profile.contextCompression.forceRatio,
+      usedPercent
+    }
+  };
 }
 
 /**

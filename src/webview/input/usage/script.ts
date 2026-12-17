@@ -90,7 +90,17 @@ export const usageRenderFragment: WebviewFragment = {
         var cacheRateUsage = usageGroups.length > 1
           ? currentUsageGroup
           : usageGroups.length === 1 ? usageGroups[0] : sessionUsage;
-        var usedPercent = clampNumber(metrics.contextPercent, 0, 100);
+        var usedPercent = clampNumber(
+          metrics.contextBudget ? metrics.contextBudget.usedPercent : metrics.contextPercent,
+          0,
+          100
+        );
+        var triggerRatio = metrics.contextBudget
+          ? metrics.contextBudget.triggerRatio
+          : metrics.contextCompressionTriggerRatio;
+        var forceRatio = metrics.contextBudget
+          ? metrics.contextBudget.forceRatio
+          : metrics.contextCompactForceRatio;
         var angle = usedPercent * 3.6;
         var title = t('usageStatsTitle');
         var contextLine = ['usageMetricContextPercent', formatContextPercentValue(usedPercent)];
@@ -138,8 +148,8 @@ export const usageRenderFragment: WebviewFragment = {
           ]);
         }
         contextProgress.style.setProperty('--context-progress-angle', angle + 'deg');
-        contextProgress.classList.toggle('is-warning', usedPercent >= metrics.contextSoftCompactRatio * 100 && usedPercent < metrics.contextCompactForceRatio * 100);
-        contextProgress.classList.toggle('is-danger', usedPercent >= metrics.contextCompactForceRatio * 100);
+        contextProgress.classList.toggle('is-warning', usedPercent >= triggerRatio * 100 && usedPercent < forceRatio * 100);
+        contextProgress.classList.toggle('is-danger', usedPercent >= forceRatio * 100);
         contextProgress.setAttribute('aria-label', title);
         if (contextProgressTitle) { contextProgressTitle.textContent = title; }
         if (contextProgressPercent) {
@@ -177,6 +187,7 @@ export const usageRenderFragment: WebviewFragment = {
           details,
           sessionUsage,
           state.contextUsage,
+          metrics.contextBudget,
           metrics.promptCacheDiagnostics,
           metrics.contextCompressionTriggerRatio,
           metrics.executionTime,
@@ -210,17 +221,39 @@ export const usageRenderFragment: WebviewFragment = {
         var contextUsage = state.contextUsage && typeof state.contextUsage === 'object' ? state.contextUsage : {};
         var breakdown = contextUsage.breakdown && typeof contextUsage.breakdown === 'object'
           ? contextUsage.breakdown : {};
-        var maxTokens = Math.max(1, readNonNegativeNumber(contextUsage.maxTokensEstimate, 1));
-        var usedTokens = clampNumber(readNonNegativeNumber(contextUsage.usedTokensEstimate, 0), 0, maxTokens);
-        var remainingTokens = readNonNegativeNumber(contextUsage.remainingTokensEstimate, maxTokens - usedTokens);
-        var usedPercent = clampNumber(readNonNegativeNumber(contextUsage.usedPercent, metrics.contextPercent), 0, 100);
-        var compactPercent = clampNumber(metrics.contextCompressionTriggerRatio * 100, 0, 100);
-        var compactTokens = Math.floor(maxTokens * metrics.contextCompressionTriggerRatio);
+        var budgetView = metrics.contextBudget && typeof metrics.contextBudget === 'object'
+          ? metrics.contextBudget : null;
+        var maxTokens = budgetView
+          ? Math.max(1, readNonNegativeNumber(budgetView.inputCapacityTokens, 1))
+          : Math.max(1, readNonNegativeNumber(contextUsage.maxTokensEstimate, 1));
+        var usedTokens = budgetView
+          ? clampNumber(readNonNegativeNumber(budgetView.usedInputTokens, 0), 0, maxTokens)
+          : clampNumber(readNonNegativeNumber(contextUsage.usedTokensEstimate, 0), 0, maxTokens);
+        var remainingTokens = budgetView
+          ? readNonNegativeNumber(budgetView.remainingInputTokens, maxTokens - usedTokens)
+          : readNonNegativeNumber(contextUsage.remainingTokensEstimate, maxTokens - usedTokens);
+        var usedPercent = budgetView
+          ? clampNumber(readNonNegativeNumber(budgetView.usedPercent, metrics.contextPercent), 0, 100)
+          : clampNumber(readNonNegativeNumber(contextUsage.usedPercent, metrics.contextPercent), 0, 100);
+        var triggerRatio = budgetView
+          ? budgetView.triggerRatio
+          : metrics.contextCompressionTriggerRatio;
+        var forceRatio = budgetView
+          ? budgetView.forceRatio
+          : metrics.contextCompactForceRatio;
+        var compactPercent = clampNumber(triggerRatio * 100, 0, 100);
+        var compactTokens = Math.floor(maxTokens * triggerRatio);
         var distanceToCompact = Math.max(0, compactTokens - usedTokens);
-        var outputReserve = readNonNegativeNumber(breakdown.outputReserveTokensEstimate, 0);
-        var safetyReserve = readNonNegativeNumber(breakdown.safetyReserveTokensEstimate, 0);
-        var requestContext = Math.max(0, usedTokens - outputReserve - safetyReserve);
-        var statusKey = usedPercent >= metrics.contextCompactForceRatio * 100
+        var outputReserve = budgetView
+          ? readNonNegativeNumber(budgetView.outputReserveTokens, 0)
+          : readNonNegativeNumber(breakdown.outputReserveTokensEstimate, 0);
+        var safetyReserve = budgetView
+          ? readNonNegativeNumber(budgetView.safetyReserveTokens, 0)
+          : readNonNegativeNumber(breakdown.safetyReserveTokensEstimate, 0);
+        var requestContext = budgetView
+          ? usedTokens
+          : Math.max(0, usedTokens - outputReserve - safetyReserve);
+        var statusKey = usedPercent >= forceRatio * 100
           ? 'usageContextCritical'
           : usedPercent >= compactPercent ? 'usageContextApproaching' : 'usageContextHealthy';
         var section = createUsageSection('usageContextWindowTitle');
@@ -265,6 +298,7 @@ export const usageRenderFragment: WebviewFragment = {
         var budgetGrid = usageNode('div', 'usage-context-budget-grid');
         [
           ['usageRequestContext', requestContext],
+          ['usageInputCapacity', maxTokens],
           ['usageOutputReserve', outputReserve],
           ['usagePhysicalRemaining', remainingTokens]
         ].forEach(function(item) {

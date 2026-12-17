@@ -147,11 +147,33 @@ export const usageFormattersFragment: WebviewFragment = {
           promptCacheDiagnostics: metrics.promptCacheDiagnostics || null,
           turnCount: readNonNegativeNumber(metrics.turnCount, 0),
           contextPercent: readNonNegativeNumber(metrics.contextPercent, 0),
+          contextBudget: normalizeContextBudget(metrics.contextBudget),
           contextCompressionTriggerRatio: readRatio(metrics.contextCompressionTriggerRatio, 0.8),
-          contextSoftCompactRatio: readRatio(metrics.contextSoftCompactRatio, 0.5),
-          toolResultSnipRatio: readRatio(metrics.toolResultSnipRatio, 0.6),
           contextCompactForceRatio: readRatio(metrics.contextCompactForceRatio, 0.9),
           slimToolModeEnabled: metrics.slimToolModeEnabled !== false
+        };
+      }
+
+      function normalizeContextBudget(value) {
+        if (!value || typeof value !== 'object') {
+          return null;
+        }
+        var capacity = readNonNegativeNumber(value.inputCapacityTokens, 0);
+        if (!(capacity > 0)) {
+          return null;
+        }
+        var used = readNonNegativeNumber(value.usedInputTokens, 0);
+        return {
+          version: 1,
+          windowTokens: readNonNegativeNumber(value.windowTokens, capacity),
+          inputCapacityTokens: capacity,
+          usedInputTokens: used,
+          remainingInputTokens: readNonNegativeNumber(value.remainingInputTokens, Math.max(0, capacity - used)),
+          outputReserveTokens: readNonNegativeNumber(value.outputReserveTokens, 0),
+          safetyReserveTokens: readNonNegativeNumber(value.safetyReserveTokens, 0),
+          triggerRatio: readRatio(value.triggerRatio, 0.8),
+          forceRatio: readRatio(value.forceRatio, 0.9),
+          usedPercent: Math.min(100, readNonNegativeNumber(value.usedPercent, 0))
         };
       }
 

@@ -82,6 +82,41 @@ export function archiveContextSourcesBeyondBudget(
   };
 }
 
+/**
+ * Preserve the exact provider-visible text of a history message that a summary
+ * intentionally truncated. The summary still covers the message, but a later
+ * turn can recover the full body through keepseek_search_session_archive.
+ */
+export function archiveHistoryMessageForSummary(
+  session: ChatSession,
+  message: ChatMessage,
+  content: string
+): HistoryArchiveEntry | undefined {
+  const normalized = content;
+  if (!normalized.trim()) {
+    return undefined;
+  }
+  const contentHash = sha256(normalized);
+  const id = `archive-${sha256(`${message.id}\0history\0${contentHash}`).slice(0, 20)}`;
+  const archive = [...(session.historyArchive ?? [])];
+  const existing = archive.find((entry) => entry.id === id);
+  if (existing) {
+    return existing;
+  }
+  const entry: HistoryArchiveEntry = {
+    id,
+    messageId: message.id,
+    toolName: 'history_message',
+    role: message.role,
+    content: normalized,
+    contentHash,
+    createdAt: message.createdAt
+  };
+  archive.push(entry);
+  session.historyArchive = archive;
+  return entry;
+}
+
 export function capOversizedFirstUserProviderContent(
   session: ChatSession,
   maxChars = 32_000

@@ -15,6 +15,7 @@ import {
   getAgentRuntimeProfile,
   type AgentRuntimeProfile
 } from '../shared/modelProfiles';
+import { resolveRecentMessageTokenBudget } from '../shared/outputBudget';
 import type { DeepSeekFunctionTool, DeepSeekMessage } from './deepseek/types';
 import type {
   OpenAiResponsesFunctionTool,
@@ -210,6 +211,10 @@ export function buildProviderRequestProjection(
     language: input.language,
     contextCompression: input.contextCompression,
     settings: profile.contextCompression,
+    recentTokenBudget: resolveRecentMessageTokenBudget({
+      effectiveWindowTokens: profile.contextWindowTokens,
+      modelMaxOutputTokens: profile.maxTokens
+    }),
     requestProtocolVersion,
     maxProjectionTokens: input.maxProjectionTokens,
     includeProviderReplay: provider === 'openai-responses' || provider === 'anthropic-compatible'

@@ -44,21 +44,30 @@ import {
 import {
   CONTEXT_COMPRESSION_VERSION,
   buildHistoryProjection,
+  estimateProjectedChatMessageTokens,
   getDurableProtectedMessageIds
 } from './historyProjection';
+import { archiveHistoryMessageForSummary } from './historyArchive';
 import { estimateTokenCount } from './tokenEstimate';
+import { truncateTextToTokenBudget } from './tokenBudgetText';
 import { CURRENT_PROVIDER_REQUEST_PROTOCOL_VERSION, buildProviderPayloadProjection, buildProviderRequestProjection } from './providerRequestProjection';
+import {
+  resolveContextCompressionThresholds,
+  resolveContextInputCapacityTokens,
+  resolveContextSafetyTokens,
+  resolveRecentMessageTokenBudget,
+  type ContextCompressionThresholds
+} from '../shared/outputBudget';
+import {
+  estimateDeepSeekMessageTokens
+} from './protocol';
 import { createUsageEvent, normalizeDeepSeekUsage } from './usageStats';
 import { createUsageLedgerRecords, createUsagePriceSnapshot } from './usageLedger';
 import { createProviderCacheObservation } from './cacheObservation';
 import { createHistorySummaryProvenance } from '../sessions/historyTruncationContext';
 
-const SUMMARY_MAX_INPUT_CHARS = 90_000;
-// Deliberately high: every summary refresh rewrites the synthetic summary message and
-// drops covered messages from the projection, which invalidates DeepSeek's prefix
-// cache from the summary message onward. Keep refreshes rare (a low-frequency
-// cache-invalidation point) instead of sliding the recent-turn window every turn.
-const SUMMARY_INCREMENTAL_MESSAGE_THRESHOLD = 48;
+const SUMMARY_INCREMENTAL_CAPACITY_RATIO = 0.05;
+const MINIMUM_SUMMARY_INCREMENT_TOKENS = 512;
 
 export interface HistoryCompressionRefreshInput {
   session: ChatSession;
@@ -148,6 +157,8 @@ export class HistoryCompressor {
 
     const summaryInput = this.createSummaryRefreshInput(input, settings, protectedState.state);
     const current = measureCompressionProjection(input, protectedState.state);
+    const thresholds = resolveCompressionThresholds(current.budget.modelMaxOutputTokens,
+      current.budget.effectiveWindowTokens, current.budget.safetyTokens, settings);
     const previous = protectedState.state.lastCompression;
     if (previous && previous.netReleasedTokens <= current.budget.safetyTokens
       && previous.protectedCount === current.protectedCount
@@ -167,7 +178,9 @@ export class HistoryCompressor {
       input,
       settings,
       hasSummary: protectedState.state.summaries.length > 0,
-      newCompressibleMessages: summaryInput.newCompressibleMessages
+      newCompressibleMessages: summaryInput.newCompressibleMessages,
+      inputBudgetTokens: current.budget.inputBudgetTokens,
+      thresholds
     })) {
       return {
         state: protectedState.state,
@@ -177,7 +190,7 @@ export class HistoryCompressor {
       };
     }
 
-    if (isRawConversationOverForceRatio(input, settings)) {
+    if (current.budget.inputBudgetTokens >= thresholds.forceTokens) {
       return {
         state: protectedState.state,
         changed: protectedState.changed,
@@ -186,7 +199,7 @@ export class HistoryCompressor {
       };
     }
 
-    if (!protectedState.state.summaries.length && isRawConversationNearContextWindow(input, settings)) {
+    if (!protectedState.state.summaries.length && current.budget.inputBudgetTokens >= thresholds.triggerTokens) {
       return {
         state: protectedState.state,
         changed: protectedState.changed,
@@ -226,12 +239,16 @@ export class HistoryCompressor {
     }
 
     const summaryInput = this.createSummaryRefreshInput(input, settings, protectedState.state);
+    const thresholds = resolveCompressionThresholds(before.budget.modelMaxOutputTokens,
+      before.budget.effectiveWindowTokens, before.budget.safetyTokens, settings);
 
     if (!this.shouldRefreshSummary({
       input,
       settings,
       hasSummary: protectedState.state.summaries.length > 0,
-      newCompressibleMessages: summaryInput.newCompressibleMessages
+      newCompressibleMessages: summaryInput.newCompressibleMessages,
+      inputBudgetTokens: before.budget.inputBudgetTokens,
+      thresholds
     })) {
       return {
         state: protectedState.state,
@@ -241,34 +258,63 @@ export class HistoryCompressor {
     }
 
     try {
+      const summaryBudgetTokens = resolveSummaryBudgetTokens(settings.summaryBudgetTokens, before.budget);
+      const previousSummaries = protectedState.state.summaries.filter((summary) => summary.content.trim());
+      const previousCoveredIds = previousSummaries.flatMap((summary) => summary.coveredMessageIds);
+      const provider = resolveSummaryProvider(input);
+      let selectionBudget = resolveSummaryInputTokenBudget(
+        before.budget,
+        summaryBudgetTokens,
+        input.calibration?.estimatorScale
+      );
       let summaryBatch = this.buildSummaryMessages({
         messagesToSummarize: summaryInput.newCompressibleMessages,
-        summaryBudgetTokens: settings.summaryBudgetTokens,
-        language: input.language
+        summaryBudgetTokens,
+        maxInputTokens: selectionBudget,
+        language: input.language,
+        previousSummaries,
+        session: input.session
       });
-      while (summaryBatch.includedMessageIds.length > 1) {
-        const budget = resolveProviderRequestBudget({ model: input.model, provider: input.sourceConfig?.provider ?? 'openai-compatible',
-          body: { model: input.model.id, messages: summaryBatch.messages, stream: true } });
-        if (!budget.needsCompaction) break;
-        const kept = new Set(summaryBatch.includedMessageIds.slice(0, -1));
-        summaryBatch = this.buildSummaryMessages({ messagesToSummarize: summaryInput.newCompressibleMessages.filter((message) => kept.has(message.id)),
-          summaryBudgetTokens: settings.summaryBudgetTokens, language: input.language });
+      while (summaryBatch.includedMessageIds.length) {
+        const budget = resolveProviderRequestBudget({
+          model: input.model,
+          provider,
+          body: buildSummaryRequestMeasurementBody({
+            provider,
+            modelId: input.model.id,
+            messages: summaryBatch.messages,
+            maxTokens: summaryBudgetTokens
+          }),
+          calibration: input.calibration,
+          maxOutputTokensCap: summaryBudgetTokens
+        });
+        if (budget.actualMaxOutputTokens >= summaryBudgetTokens) break;
+        selectionBudget = Math.floor(selectionBudget * 0.8);
+        if (selectionBudget < 128) {
+          summaryBatch = { messages: [], includedMessageIds: [] };
+          break;
+        }
+        summaryBatch = this.buildSummaryMessages({
+          messagesToSummarize: summaryInput.newCompressibleMessages,
+          summaryBudgetTokens,
+          maxInputTokens: selectionBudget,
+          language: input.language,
+          previousSummaries,
+          session: input.session
+        });
       }
       if (!summaryBatch.includedMessageIds.length) {
-        return {
-          state: protectedState.state,
-          changed: protectedState.changed,
-          reason: 'skipped'
-        };
+        throw new Error('History summary input exceeds available context capacity / 历史摘要输入超出可用上下文容量');
       }
       const completion = await this.completeSummary({
         model: input.model,
         messages: summaryBatch.messages,
-        maxTokens: settings.summaryBudgetTokens,
+        maxTokens: summaryBudgetTokens,
         language: input.language,
         signal: input.signal,
         usageSource: input.usageSource ?? 'summary',
         sourceConfig: input.sourceConfig,
+        calibration: input.calibration,
         sessionId: input.session.id
       });
       if (input.signal?.aborted) return {
@@ -281,16 +327,22 @@ export class HistoryCompressor {
       if (!content) {
         throw new Error('Context summary result was empty.');
       }
-      const settledFacts = protectedState.state.protectionState?.settledFacts?.filter(fact => summaryBatch.includedMessageIds.includes(fact.messageId));
+      const coveredMessageIds = Array.from(new Set([
+        ...previousCoveredIds,
+        ...summaryBatch.includedMessageIds
+      ])).filter((id) => input.session.messages.some((message) => message.id === id));
+      const coveredMessageIdSet = new Set(coveredMessageIds);
+      const coveredMessages = input.session.messages.filter((message) => coveredMessageIdSet.has(message.id));
+      const settledFacts = protectedState.state.protectionState?.settledFacts
+        ?.filter((fact) => coveredMessageIdSet.has(fact.messageId));
       if (settledFacts?.length) content += `\n\nHost settled facts (audit only; never an approval):\n${JSON.stringify(settledFacts)}`;
 
       const now = new Date().toISOString();
       const summary: HistorySummary = {
         id: randomUUID(),
         content,
-        coveredMessageIds: summaryBatch.includedMessageIds,
-        provenance: createHistorySummaryProvenance(summaryInput.newCompressibleMessages
-          .filter(message => summaryBatch.includedMessageIds.includes(message.id))),
+        coveredMessageIds,
+        provenance: createHistorySummaryProvenance(coveredMessages),
         createdAt: now,
         updatedAt: now,
         tokenEstimate: estimateTokenCount(content),
@@ -300,7 +352,7 @@ export class HistoryCompressor {
         version: CONTEXT_COMPRESSION_VERSION
       };
       const candidate: ContextCompressionState = { ...protectedState.state,
-        summaries: [...protectedState.state.summaries, summary], lastCompressedAt: now, lastFailureReason: undefined };
+        summaries: [summary], lastCompressedAt: now, lastFailureReason: undefined };
       const after = measureCompressionProjection(input, candidate);
       const netReleasedTokens = before.budget.estimatedInputTokens - after.budget.estimatedInputTokens;
       const lastCompression: NonNullable<ContextCompressionState['lastCompression']> = {
@@ -322,21 +374,35 @@ export class HistoryCompressor {
           ...protectedState.state,
           lastCompression,
           version: CONTEXT_COMPRESSION_VERSION,
-          summaries: [...protectedState.state.summaries, summary],
+          summaries: [summary],
           protectedMessageIds: protectedState.state.protectedMessageIds,
           lastCompressedAt: now,
           lastFailureReason: undefined
         },
         changed: true,
-        reason: protectedState.state.summaries.length ? 'updated' : 'created',
+        reason: previousSummaries.length ? 'updated' : 'created',
         usageEvents: completion.usageEvent ? [completion.usageEvent] : undefined,
         usageLedgerRecords: completion.usageLedgerRecords
       };
     } catch (error) {
       const failureReason = summarizeFailureReason(error);
+      const failedCompression: NonNullable<ContextCompressionState['lastCompression']> = {
+        version: 1,
+        fingerprint: before.fingerprint,
+        beforeTokens: before.budget.estimatedInputTokens,
+        afterTokens: before.budget.estimatedInputTokens,
+        netReleasedTokens: 0,
+        durationMs: performance.now() - started,
+        protectedCount: before.protectedCount,
+        compressibleCount: before.compressibleCount,
+        costKnown: error instanceof HistorySummaryRequestError
+          && error.usageLedgerRecords.length > 0
+          && error.usageLedgerRecords.every((record) => record.pricingStatus === 'priced')
+      };
       return {
         state: {
           ...protectedState.state,
+          lastCompression: failedCompression,
           lastFailureReason: failureReason
         },
         changed: true,
@@ -371,13 +437,20 @@ export class HistoryCompressor {
   ): {
     newCompressibleMessages: ChatMessage[];
   } {
+    const profile = getAgentRuntimeProfile(input.model, input.agentSettings);
     const projection = buildHistoryProjection({
       history: input.session.messages,
       prompt: input.prompt,
       language: input.language,
       contextCompression: state,
       settings,
-      requestProtocolVersion: input.requestProtocolVersion
+      recentTokenBudget: resolveRecentMessageTokenBudget({
+        effectiveWindowTokens: profile.contextWindowTokens,
+        modelMaxOutputTokens: profile.maxTokens
+      }),
+      requestProtocolVersion: input.requestProtocolVersion,
+      includeProviderReplay: input.sourceConfig?.provider === 'openai-responses'
+        || input.sourceConfig?.provider === 'anthropic-compatible'
     });
     const newCompressibleMessages = input.session.messages.filter((message) => (
       projection.compressibleMessageIds.includes(message.id)
@@ -392,28 +465,39 @@ export class HistoryCompressor {
     settings: ContextCompressionSettings;
     hasSummary: boolean;
     newCompressibleMessages: ChatMessage[];
+    inputBudgetTokens: number;
+    thresholds: ContextCompressionThresholds;
   }): boolean {
     if (!input.newCompressibleMessages.length) {
       return false;
     }
 
-    const ratio = estimateRawConversationRatio(input.input);
-    if (ratio < input.settings.triggerRatio) {
+    if (input.inputBudgetTokens < input.thresholds.triggerTokens) {
       return false;
     }
 
     // C3 失败自锁：上次摘要刷新失败时暂停自动刷新，避免在缓存已受伤的情况下
     // 反复触发可能再次失败的刷新（每次成功刷新都会重写前缀）。只有接近/超过
     // 强制上限时才允许重试，保护上下文窗口。
-    if (input.input.session.contextCompression?.lastFailureReason && ratio < input.settings.forceRatio) {
+    if (input.input.session.contextCompression?.lastFailureReason
+      && input.inputBudgetTokens < input.thresholds.forceTokens) {
       return false;
     }
 
-    if (input.hasSummary && ratio < input.settings.forceRatio) {
-      return input.newCompressibleMessages.length >= Math.max(
-        SUMMARY_INCREMENTAL_MESSAGE_THRESHOLD,
-        input.settings.keepRecentTurns
+    if (input.hasSummary && input.inputBudgetTokens < input.thresholds.forceTokens) {
+      const includeProviderReplay = input.input.sourceConfig?.provider === 'openai-responses'
+        || input.input.sourceConfig?.provider === 'anthropic-compatible';
+      const newCompressibleTokens = input.newCompressibleMessages.reduce((total, message) => total
+        + estimateProjectedChatMessageTokens(
+          message,
+          input.input.requestProtocolVersion ?? CURRENT_PROVIDER_REQUEST_PROTOCOL_VERSION,
+          includeProviderReplay
+        ), 0);
+      const minimumIncrement = Math.max(
+        MINIMUM_SUMMARY_INCREMENT_TOKENS,
+        Math.floor(input.thresholds.inputCapacityTokens * SUMMARY_INCREMENTAL_CAPACITY_RATIO)
       );
+      return newCompressibleTokens >= minimumIncrement;
     }
 
     return true;
@@ -422,24 +506,76 @@ export class HistoryCompressor {
   private buildSummaryMessages(input: {
     messagesToSummarize: ChatMessage[];
     summaryBudgetTokens: number;
+    maxInputTokens: number;
     language: KeepseekLanguage;
+    previousSummaries: readonly HistorySummary[];
+    session: ChatSession;
   }): { messages: DeepSeekMessage[]; includedMessageIds: string[] } {
-    const formatted = formatMessagesForSummary(input.messagesToSummarize, input.language);
+    const system = getSummarySystemPrompt(input.language);
+    const header = getSummaryInputHeader(input.language);
+    const previousSummary = input.previousSummaries
+      .map((summary) => summary.content.trim())
+      .filter(Boolean)
+      .join('\n\n');
+    const previousSummaryBudget = Math.max(0, Math.floor(input.maxInputTokens * 0.3));
+    const boundedPreviousSummary = truncateTextToTokenBudget(
+      previousSummary,
+      previousSummaryBudget,
+      input.language === 'en'
+        ? '[... earlier summary omitted for space ...]'
+        : '[... 旧摘要因空间不足省略 ...]'
+    );
+    const baseUser = buildSummaryUserPrompt({
+      ...input,
+      formattedMessages: header,
+      previousSummary: boundedPreviousSummary
+    });
+    const fixedTokens = estimateDeepSeekMessageTokens({ role: 'system', content: system })
+      + estimateDeepSeekMessageTokens({ role: 'user', content: baseUser });
+    if (fixedTokens >= input.maxInputTokens) {
+      return { messages: [], includedMessageIds: [] };
+    }
+    const blocks: string[] = [header];
+    const includedMessageIds: string[] = [];
+    let remaining = input.maxInputTokens - fixedTokens;
+    for (const message of input.messagesToSummarize) {
+      const fullBlock = formatMessageForSummary(message);
+      const fullTokens = estimateTokenCount(fullBlock) + 2;
+      if (fullTokens <= remaining) {
+        blocks.push(fullBlock);
+        includedMessageIds.push(message.id);
+        remaining -= fullTokens;
+        continue;
+      }
+      const archive = archiveHistoryMessageForSummary(input.session, message, fullBlock);
+      const marker = archive
+        ? (input.language === 'en'
+          ? `\n[... message content omitted; full text: keepseek-archive:${archive.id} ...]`
+          : `\n[... 消息正文已省略；完整内容：keepseek-archive:${archive.id} ...]`)
+        : '';
+      if (remaining < estimateTokenCount(marker) + 2) {
+        break;
+      }
+      const truncated = truncateTextToTokenBudget(fullBlock, remaining - 2, marker);
+      blocks.push(truncated);
+      includedMessageIds.push(message.id);
+      remaining = 0;
+      break;
+    }
+    if (!includedMessageIds.length) {
+      return { messages: [], includedMessageIds: [] };
+    }
+    const user = buildSummaryUserPrompt({
+      ...input,
+      formattedMessages: blocks.join('\n\n'),
+      previousSummary: boundedPreviousSummary
+    });
     return {
       messages: [
-      {
-        role: 'system',
-        content: getSummarySystemPrompt(input.language)
-      },
-      {
-        role: 'user',
-        content: buildSummaryUserPrompt({
-          ...input,
-          formattedMessages: formatted.content
-        })
-      }
+        { role: 'system', content: system },
+        { role: 'user', content: user }
       ],
-      includedMessageIds: formatted.includedMessageIds
+      includedMessageIds
     };
   }
 
@@ -451,6 +587,7 @@ export class HistoryCompressor {
     signal?: AbortSignal;
     usageSource: Extract<UsageSource, 'summary' | 'background'>;
     sourceConfig?: ModelSourceConfigSnapshot;
+    calibration?: HistoryCompressionRefreshInput['calibration'];
     sessionId?: string;
   }): Promise<HistorySummaryCompletionResult> {
     const runtimeProfile = getAgentRuntimeProfile(input.model, {
@@ -458,7 +595,11 @@ export class HistoryCompressor {
       reasoningEffort: 'high',
       compressionThreshold: 'balanced'
     });
-    const maxTokens = runtimeProfile.maxTokens;
+    // `input.maxTokens` is the summary budget, not the model output limit.
+    const summaryMaxTokens = Math.max(1, Math.min(
+      Math.floor(input.maxTokens),
+      runtimeProfile.maxTokens
+    ));
     // This background/pre-run compressor has no durable task reservation
     // owner. Under a positive cost limit leave history intact; the runtime's
     // epoch summarizer uses the shared task ledger and can compact safely.
@@ -466,8 +607,19 @@ export class HistoryCompressor {
       throw new Error('Standalone history summary skipped: no shared task cost reservation; runtime compaction remains available / 独立历史摘要未发送：无法共享任务费用预留，将保留历史并由运行时按任务预算压缩');
     }
     if (this.completion) {
-      const budget = resolveProviderRequestBudget({ model: input.model, provider: input.sourceConfig?.provider ?? 'openai-compatible',
-        body: { model: input.model.id, messages: input.messages, stream: true, max_tokens: maxTokens } });
+      const provider = resolveSummaryProvider(input);
+      const budget = resolveProviderRequestBudget({
+        model: input.model,
+        provider,
+        body: buildSummaryRequestMeasurementBody({
+          provider,
+          modelId: input.model.id,
+          messages: input.messages,
+          maxTokens: summaryMaxTokens
+        }),
+        calibration: input.calibration,
+        maxOutputTokensCap: summaryMaxTokens
+      });
       if (budget.actualMaxOutputTokens < 1) throw new Error('Summary input exceeds context capacity / 摘要输入超出上下文容量');
       const result = await this.completion({ ...input, maxTokens: budget.actualMaxOutputTokens });
       return typeof result === 'string' ? { content: result } : result;
@@ -491,7 +643,7 @@ export class HistoryCompressor {
           // Deterministic summaries reduce unrelated byte drift at the
           // unavoidable summary cache-reset boundary.
           temperature: 0,
-          max_output_tokens: maxTokens
+          max_output_tokens: summaryMaxTokens
         }
       : clientConfig.provider === 'anthropic-compatible'
         ? {
@@ -506,7 +658,7 @@ export class HistoryCompressor {
                 content: [{ type: 'text' as const, text: projectDeepSeekContentText(message.content) }]
               })),
             stream: true,
-            max_tokens: maxTokens,
+            max_tokens: summaryMaxTokens,
             temperature: 0,
             cache_control: isOfficialAnthropicSource(clientConfig)
               ? { type: 'ephemeral' }
@@ -521,13 +673,14 @@ export class HistoryCompressor {
           // Deterministic summaries: a stable completion reduces unrelated byte drift
           // between refreshes (the covered-message change is the unavoidable part).
           temperature: 0,
-          max_tokens: maxTokens,
+          max_tokens: summaryMaxTokens,
           stream_options: {
             include_usage: true
           }
         };
     const budget = await loadProviderRequestBudget({ model: input.model, sourceId: clientConfig.sourceId,
-      baseUrl: clientConfig.baseUrl, provider: clientConfig.provider, body }, this.globalStorageUri);
+      baseUrl: clientConfig.baseUrl, provider: clientConfig.provider, body,
+      calibration: input.calibration, maxOutputTokensCap: summaryMaxTokens }, this.globalStorageUri);
     applyProviderRequestBudget(body, budget);
     const requestId = randomUUID();
     const protocol = clientConfig.provider === 'openai-responses'
@@ -681,23 +834,115 @@ function hasProtectedMessageIdsChanged(left: readonly string[], right: readonly 
   return right.some((id) => !leftIds.has(id));
 }
 
-function estimateRawConversationRatio(input: HistoryCompressionRefreshInput): number {
-  const { budget } = measureCompressionProjection(input, input.session.contextCompression);
-  return (budget.inputBudgetTokens + budget.modelMaxOutputTokens + budget.safetyTokens) / budget.effectiveWindowTokens;
+function resolveCompressionThresholds(
+  modelMaxOutputTokens: number,
+  effectiveWindowTokens: number,
+  safetyTokens: number,
+  settings: ContextCompressionSettings
+): ContextCompressionThresholds {
+  return resolveContextCompressionThresholds({
+    effectiveWindowTokens,
+    modelMaxOutputTokens,
+    safetyTokens,
+    triggerRatio: settings.triggerRatio,
+    forceRatio: settings.forceRatio
+  });
 }
 
-function isRawConversationNearContextWindow(
-  input: HistoryCompressionRefreshInput,
-  settings: ContextCompressionSettings
-): boolean {
-  return estimateRawConversationRatio(input) >= settings.triggerRatio;
+function resolveSummaryProvider(input: {
+  model: KeepseekModel;
+  sourceConfig?: ModelSourceConfigSnapshot;
+}): ModelSourceProvider {
+  if (input.sourceConfig) {
+    return input.sourceConfig.provider;
+  }
+  return MODEL_SOURCE_PROVIDERS.includes(input.model.provider as ModelSourceProvider)
+    ? input.model.provider as ModelSourceProvider
+    : 'openai-compatible';
 }
 
-function isRawConversationOverForceRatio(
-  input: HistoryCompressionRefreshInput,
-  settings: ContextCompressionSettings
-): boolean {
-  return estimateRawConversationRatio(input) >= settings.forceRatio;
+function resolveSummaryBudgetTokens(
+  configuredBudget: number,
+  budget: {
+    effectiveWindowTokens: number;
+    modelMaxOutputTokens: number;
+    safetyTokens: number;
+  }
+): number {
+  const capacity = resolveContextInputCapacityTokens({
+    effectiveWindowTokens: budget.effectiveWindowTokens,
+    modelMaxOutputTokens: budget.modelMaxOutputTokens,
+    safetyTokens: budget.safetyTokens
+  });
+  const byWindow = Math.max(512, Math.floor(capacity * 0.25));
+  return Math.max(1, Math.min(
+    Math.max(1, Math.floor(configuredBudget)),
+    budget.modelMaxOutputTokens,
+    byWindow
+  ));
+}
+
+function resolveSummaryInputTokenBudget(
+  budget: { effectiveWindowTokens: number; modelMaxOutputTokens: number },
+  summaryBudgetTokens: number,
+  estimatorScale: number | undefined
+): number {
+  const safety = resolveContextSafetyTokens(Math.ceil(budget.effectiveWindowTokens * 1.08));
+  // The summary request reserves only its own output budget, not the main
+  // model's full output target. Using the main input capacity here would
+  // reserve that target twice and force needlessly small summary batches.
+  const raw = Math.max(1, Math.floor(budget.effectiveWindowTokens)
+    - summaryBudgetTokens
+    - safety);
+  return Math.max(1, Math.floor(raw / Math.max(1, estimatorScale ?? 1.08)));
+}
+
+function buildSummaryRequestMeasurementBody(input: {
+  provider: ModelSourceProvider;
+  modelId: string;
+  messages: DeepSeekMessage[];
+  maxTokens: number;
+}): DeepSeekChatRequestBody | OpenAiResponsesRequestBody | AnthropicMessagesRequestBody {
+  if (input.provider === 'openai-responses') {
+    return {
+      model: input.modelId,
+      input: input.messages.map((message) => ({
+        role: message.role === 'tool' ? 'user' : message.role,
+        content: message.content ?? ''
+      })),
+      stream: true,
+      store: false,
+      temperature: 0,
+      max_output_tokens: input.maxTokens
+    };
+  }
+  if (input.provider === 'anthropic-compatible') {
+    return {
+      model: input.modelId,
+      system: input.messages
+        .filter((message) => message.role === 'system' && typeof message.content === 'string')
+        .map((message) => ({ type: 'text' as const, text: projectDeepSeekContentText(message.content) })),
+      messages: input.messages
+        .filter((message) => message.role === 'user' && typeof message.content === 'string')
+        .map((message) => ({
+          role: 'user' as const,
+          content: [{ type: 'text' as const, text: projectDeepSeekContentText(message.content) }]
+        })),
+      stream: true,
+      max_tokens: input.maxTokens,
+      temperature: 0
+    };
+  }
+  return {
+    model: input.modelId,
+    messages: input.messages,
+    stream: true,
+    enable_thinking: input.provider === 'qwencloud' ? false : undefined,
+    thinking: input.provider === 'deepseek' ? { type: 'disabled' } : undefined,
+    temperature: 0,
+    max_tokens: input.maxTokens,
+    stream_options: { include_usage: true }
+  };
 }
 
 function getSummarySystemPrompt(language: KeepseekLanguage): string {
@@ -725,6 +970,7 @@ function buildSummaryUserPrompt(input: {
   summaryBudgetTokens: number;
   language: KeepseekLanguage;
   formattedMessages: string;
+  previousSummary?: string;
 }): string {
   const headings = input.language === 'en'
     ? [
@@ -746,39 +992,20 @@ function buildSummaryUserPrompt(input: {
         '需要用 KeepSeek 工具重新读取的路径或引用'
       ];
   const instruction = input.language === 'en'
-    ? `Update the conversation summary. Keep it near ${input.summaryBudgetTokens} tokens or less. Use these headings:\n${headings.map((heading) => `- ${heading}`).join('\n')}`
-    : `请更新会话摘要，尽量控制在 ${input.summaryBudgetTokens} token 以内。使用这些标题：\n${headings.map((heading) => `- ${heading}`).join('\n')}`;
-  return [instruction, input.formattedMessages].filter(Boolean).join('\n\n');
+    ? `Update the conversation summary. Keep it near ${input.summaryBudgetTokens} tokens or less. If a current summary is provided, merge and replace it rather than repeating or appending to it. Use these headings:\n${headings.map((heading) => `- ${heading}`).join('\n')}`
+    : `请更新会话摘要，尽量控制在 ${input.summaryBudgetTokens} token 以内。若提供了当前摘要，请合并替换旧摘要，不要重复或追加。使用这些标题：\n${headings.map((heading) => `- ${heading}`).join('\n')}`;
+  const previous = input.previousSummary?.trim()
+    ? (input.language === 'en'
+      ? `Current summary to update:\n${input.previousSummary}`
+      : `需要更新的当前摘要：\n${input.previousSummary}`)
+    : '';
+  return [instruction, previous, input.formattedMessages].filter(Boolean).join('\n\n');
 }
 
-function formatMessagesForSummary(messages: ChatMessage[], language: KeepseekLanguage): {
-  content: string;
-  includedMessageIds: string[];
-} {
-  const header = language === 'en'
+function getSummaryInputHeader(language: KeepseekLanguage): string {
+  return language === 'en'
     ? 'New older messages to compress. Prefer original file/reference text over expanded file bodies:'
     : '需要压缩的新增较早消息。优先保留原始文件/目录引用文本，不要保留展开后的大段文件正文：';
-  const blocks: string[] = [];
-  const includedMessageIds: string[] = [];
-  let totalChars = header.length;
-
-  for (const message of messages) {
-    const block = formatMessageForSummary(message);
-    if (totalChars + block.length > SUMMARY_MAX_INPUT_CHARS) {
-      blocks.push(language === 'en'
-        ? '[Summary input truncated to stay within the compression prompt budget.]'
-        : '[摘要输入已截断，以控制压缩 prompt 预算。]');
-      break;
-    }
-    blocks.push(block);
-    includedMessageIds.push(message.id);
-    totalChars += block.length;
-  }
-
-  return {
-    content: [header, ...blocks].join('\n\n'),
-    includedMessageIds
-  };
 }
 
 function formatMessageForSummary(message: ChatMessage): string {

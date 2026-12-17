@@ -81,6 +81,10 @@ import {
   type ContextCompressionSettings
 } from '../shared/modelProfiles';
 import {
+  resolveContextInputCapacityTokens,
+  resolveContextSafetyTokens
+} from '../shared/outputBudget';
+import {
   ASK_CHOICES_TOOL_NAME,
   CREATE_DRAFT_EDIT_TOOL_NAME,
   CREATE_INCREMENTAL_DRAFT_EDIT_TOOL_NAME,
@@ -224,7 +228,7 @@ import { isDraftRunShellId } from '../shared/shellResolve';
 import { normalizeApprovalMode } from './approvalMode';
 import { ToolEvidencePersistenceError, ToolEvidenceStore } from './evidence/store';
 import { prepareEvidenceEnvelope, stableStringify } from './evidence/shaping';
-import type { ToolEvidence } from './evidence/types';
+import { MIN_EVIDENCE_ENVELOPE_TOKENS, type ToolEvidence } from './evidence/types';
 import { getCommandRecoveryDeliveries } from './evidence/commandRecoveryDelivery';
 import type { ProviderClientRequest } from './providers/types';
 import { isContextTooLongError, ToolResultAdmissionController } from './toolResultAdmission';
@@ -1072,6 +1076,11 @@ export class AgentLoop {
         imageLaneDecision.reason[request.language === 'en' ? 'en' : 'zh']);
     }
     taskPlan.beginExecution();
+    const projectionCalibration = request.checkpoint?.state?.epoch?.calibration;
+    const projectionWindowTokens = Math.min(
+      runtimeConfig.contextWindowTokens,
+      projectionCalibration?.learnedEffectiveWindowTokens ?? runtimeConfig.contextWindowTokens
+    );
     const buildCurrentProviderProjection = (boundaryIds?: Set<string>): ReturnType<typeof buildProviderRequestProjection> => buildProviderRequestProjection({
       model: request.model,
       agentSettings: request.settings,
@@ -1085,8 +1094,15 @@ export class AgentLoop {
       slimToolNames: request.slimToolNames,
       requestProtocolVersion: request.requestProtocolVersion,
       includeTools: runtimeConfig.toolsEnabled,
-      maxProjectionTokens: runtimeConfig.contextWindowTokens
-        * runtimeConfig.contextCompression.forceRatio,
+      maxProjectionTokens: resolveContextInputCapacityTokens({
+        effectiveWindowTokens: projectionWindowTokens,
+        modelMaxOutputTokens: runtimeConfig.maxTokens,
+        safetyTokens: resolveContextSafetyTokens(
+          Math.ceil(projectionWindowTokens * 1.08),
+          Math.abs((projectionCalibration?.lastActualInputTokens ?? 0)
+            - (projectionCalibration?.lastEstimatedInputTokens ?? 0))
+        )
+      }),
       provider: runtimeConfig.provider,
       sourceId: runtimeConfig.sourceId,
       baseUrl: runtimeConfig.baseUrl,
@@ -1392,6 +1408,20 @@ export class AgentLoop {
       await callbacks.onCheckpoint?.(checkpoint);
     };
     await saveStep();
+    // The retained recent window is a starting point, not an immutable floor.
+    // Under capacity pressure the oldest non-protected recent turns may be
+    // replaced by the epoch seed; the persisted boundary prevents a resume from
+    // resurrecting turns that the rollover already compacted.
+    const retainedBoundaryIds = new Set<string>(
+      epoch.retainedMessageIds
+        ?? [...projection.protectedMessageIds, ...projection.recentMessageIds]
+    );
+    const retainedProtectedIds = new Set(projection.protectedMessageIds);
+    const recentDropCandidates = request.history
+      .filter((message) => projection.recentMessageIds.includes(message.id)
+        && !retainedProtectedIds.has(message.id)
+        && retainedBoundaryIds.has(message.id))
+      .map((message) => message.id);
     const rolloverEpoch = async (reason: ContextEpochRolloverReason): Promise<void> => {
       const compressionStarted = performance.now();
       const summaryUsageBefore = { ...upstreamUsageTotals };
@@ -1431,11 +1461,24 @@ export class AgentLoop {
           epoch.baseHistoryEvidenceRef = archive.evidenceRef;
           this.upsertEpochEvidenceRef(epoch, archive);
         }
+        const seedCapacityTokens = resolveContextInputCapacityTokens({
+          effectiveWindowTokens: admission.state.learnedEffectiveWindowTokens,
+          modelMaxOutputTokens: runtimeConfig.maxTokens,
+          safetyTokens: resolveContextSafetyTokens(
+            Math.ceil(admission.state.learnedEffectiveWindowTokens * 1.08)
+          )
+        });
+        const maxSeedTokens = Math.max(512, Math.floor(seedCapacityTokens * 0.15));
+        const epochSummaryMaxTokens = Math.max(256, Math.min(
+          runtimeConfig.contextCompression.summaryBudgetTokens,
+          Math.floor(maxSeedTokens * 0.5)
+        ));
         let semanticSummary: string | undefined;
         const rolloverFailures: string[] = [];
         try {
           if (epoch.turnInEpoch > 0 || projection.compressibleMessageIds.length > 0) semanticSummary = await this.createEpochSemanticSummary({
             request, runtimeConfig, messages, tools, providerRunState, callbacks: runCallbacks,
+            maxTokens: epochSummaryMaxTokens,
             trace, usageTotals: upstreamUsageTotals, runDeadlineAt: logicalBudget.deadlineAt
           });
         } catch (error) {
@@ -1490,6 +1533,7 @@ export class AgentLoop {
         seed = createEpochSeed({
           ...epochCheckpointInput,
           semanticSummary,
+          maxSeedTokens,
           checkpointEvidence: {
             evidenceRef: hostCheckpointEvidence.evidenceRef,
             contentHash: hostCheckpointEvidence.contentHash!,
@@ -1543,35 +1587,75 @@ export class AgentLoop {
       epoch.commandRecoveryDsmlResultHashes = undefined;
       // This is the explicit cache boundary. The full base lives in immutable
       // evidence; subsequent epochs cannot reload it from the original request.
-      providerProjection = buildCurrentProviderProjection(new Set([
-        ...projection.protectedMessageIds, ...projection.recentMessageIds
-      ]));
-      messages = structuredClone(providerProjection.messages);
-      providerRunState = createInitialProviderRunState();
-      const retainedBaseTokensEstimate = this.estimateCurrentProviderInputTokens(request, messages, tools, providerRunState);
-      const seedMessage: DeepSeekMessage = { role: 'user', content: seed };
-      messages.push(seedMessage);
-      this.appendProviderUserText(providerRunState, seed);
-      if (preservedContinuation) {
-        const content = preservedContinuation.content;
-        const instruction = this.getLengthContinuationInstruction(request.language, !content.trim());
-        if (content) {
-          messages.push({ role: 'assistant', content });
-          if (providerRunState?.protocol === 'openai-responses') {
-            providerRunState.input.push({ role: 'assistant', content });
-            providerRunState.replayItems.push({ role: 'assistant', content });
-          } else if (providerRunState?.protocol === 'anthropic-messages') {
-            const partial: AnthropicMessage = { role: 'assistant', content: [{ type: 'text', text: content }] };
-            providerRunState.messages.push(partial);
-            providerRunState.replayMessages.push(partial);
+      // The seed replaces the dropped history. If the retained recent window is
+      // itself the binding constraint, drop its oldest non-protected turns
+      // until the full output target fits (or no further safe drop exists).
+      const materializeRetained = (boundary: Set<string>) => {
+        providerProjection = buildCurrentProviderProjection(boundary);
+        const candidateMessages = structuredClone(providerProjection.messages);
+        const candidateProvider = createInitialProviderRunState();
+        const baseTokens = this.estimateCurrentProviderInputTokens(
+          request, candidateMessages, tools, candidateProvider
+        );
+        candidateMessages.push({ role: 'user', content: seed });
+        this.appendProviderUserText(candidateProvider, seed);
+        if (preservedContinuation) {
+          const content = preservedContinuation.content;
+          const instruction = this.getLengthContinuationInstruction(request.language, !content.trim());
+          if (content) {
+            candidateMessages.push({ role: 'assistant', content });
+            if (candidateProvider?.protocol === 'openai-responses') {
+              candidateProvider.input.push({ role: 'assistant', content });
+              candidateProvider.replayItems.push({ role: 'assistant', content });
+            } else if (candidateProvider?.protocol === 'anthropic-messages') {
+              const partial: AnthropicMessage = { role: 'assistant', content: [{ type: 'text', text: content }] };
+              candidateProvider.messages.push(partial);
+              candidateProvider.replayMessages.push(partial);
+            }
           }
+          candidateMessages.push({ role: 'user', content: instruction });
+          this.appendProviderUserText(candidateProvider, instruction);
         }
-        messages.push({ role: 'user', content: instruction });
-        this.appendProviderUserText(providerRunState, instruction);
+        return {
+          messages: candidateMessages,
+          provider: candidateProvider,
+          baseTokens,
+          afterTokens: this.estimateCurrentProviderInputTokens(
+            request, candidateMessages, tools, candidateProvider
+          )
+        };
+      };
+      let retained = materializeRetained(retainedBoundaryIds);
+      let afterAdmission = admission.decide({ estimatedInputTokens: retained.afterTokens,
+        configuredMaxOutputTokens: runtimeConfig.maxTokens, phase: 'tool', remainingBatchResults: 1 });
+      let droppedRecentMessageCount = 0;
+      for (const candidateId of recentDropCandidates) {
+        if (!afterAdmission.shouldRollover) {
+          break;
+        }
+        if (!retainedBoundaryIds.has(candidateId)) {
+          continue;
+        }
+        retainedBoundaryIds.delete(candidateId);
+        droppedRecentMessageCount += 1;
+        retained = materializeRetained(retainedBoundaryIds);
+        afterAdmission = admission.decide({ estimatedInputTokens: retained.afterTokens,
+          configuredMaxOutputTokens: runtimeConfig.maxTokens, phase: 'tool', remainingBatchResults: 1 });
       }
-      const afterEstimatedPromptTokens = this.estimateCurrentProviderInputTokens(
-        request, messages, tools, providerRunState
-      );
+      if (droppedRecentMessageCount > 0) {
+        epoch.retainedMessageIds = [...retainedBoundaryIds];
+      }
+      if (afterAdmission.shouldRollover) {
+        if (afterAdmission.outputReserveTokens >= Math.max(1, MIN_EVIDENCE_ENVELOPE_TOKENS)) {
+          epoch.capacityConstrained = true;
+        }
+      } else {
+        epoch.capacityConstrained = false;
+      }
+      messages = retained.messages;
+      providerRunState = retained.provider;
+      const retainedBaseTokensEstimate = retained.baseTokens;
+      const afterEstimatedPromptTokens = retained.afterTokens;
       const estimatedCacheResetTokens = reusablePrefixTokensBeforeRollover;
       const rolloverRecord = epoch.rollovers.at(-1);
       if (rolloverRecord) rolloverRecord.afterEstimatedPromptTokens = afterEstimatedPromptTokens;
@@ -1602,6 +1686,7 @@ export class AgentLoop {
         learnedEffectiveWindowTokens: admission.state.learnedEffectiveWindowTokens,
         reusablePrefixTokensEstimate: reusablePrefixTokensBeforeRollover,
         retainedBaseTokensEstimate,
+        droppedRecentMessageCount,
         estimatedCacheResetTokens, necessity: rolloverNecessity,
         summaryKind, seedHash: hashText(seed), providerProtocol: runDetailsBuilderRef.current?.build().protocol,
         compression: epoch.compression, protectedMessageCount: projection.protectedMessageIds.length,
@@ -1619,10 +1704,11 @@ export class AgentLoop {
         summaryKind
       });
       await saveStep!();
-      const afterAdmission = admission.decide({ estimatedInputTokens: afterEstimatedPromptTokens,
-        configuredMaxOutputTokens: runtimeConfig.maxTokens, phase: 'tool', remainingBatchResults: 1 });
-      if (reason !== 'length_continuation' && afterAdmission.shouldRollover && netReleasedTokens <= Math.max(afterAdmission.minimumBatchEnvelopeTokens, afterAdmission.safetyTokens)) {
-        throw new AgentInterruptedError('waiting_for_user', 'Context capacity blocked after compaction: protected/recent context and recovery state leave no useful page space / 压缩净收益不足，受保护、近期上下文及恢复状态占满容量');
+      if (reason !== 'length_continuation'
+        && afterAdmission.shouldRollover
+        && afterAdmission.outputReserveTokens < Math.max(1, afterAdmission.minimumBatchEnvelopeTokens)) {
+        throw new AgentInterruptedError('waiting_for_user',
+          'Context capacity blocked after compaction: protected/recent context and recovery seed leave less than one evidence batch of output capacity / 压缩后仍无法为至少一个证据信封保留输出空间：受保护/近期上下文与恢复 seed 已占满可用输入容量');
       }
     };
 
@@ -1684,7 +1770,10 @@ export class AgentLoop {
         estimatedInputTokens: this.estimateCurrentProviderInputTokens(request, messages, toolsForTurn, providerRunState),
         configuredMaxOutputTokens: runtimeConfig.maxTokens, phase: 'tool', remainingBatchResults: 0
       });
-      if (!pending && !checkpoint.modelStepRequestHash && beforeAdmission.shouldRollover
+      const capacityRolloverNeeded = beforeAdmission.shouldRollover
+        && !(epoch.capacityConstrained
+          && beforeAdmission.outputReserveTokens >= Math.max(1, MIN_EVIDENCE_ENVELOPE_TOKENS));
+      if (!pending && !checkpoint.modelStepRequestHash && capacityRolloverNeeded
         && (epoch.turnInEpoch > 0 || (epoch.index === 0 && projection.compressibleMessageIds.length > 0))) {
         await rolloverEpoch('minimum_envelope_unfit');
       }
@@ -2677,8 +2766,8 @@ export class AgentLoop {
         remainingBatchResults: 1
       });
       if (!rolloverAfterBatchReason && shouldRolloverForSoftContextPressure({
-        estimatedPromptTokens: estimatedNextInput,
-        learnedEffectiveWindowTokens: admission.state.learnedEffectiveWindowTokens,
+        inputBudgetTokens: nextAdmission.inputBudgetTokens,
+        inputCapacityTokens: nextAdmission.inputCapacityTokens,
         triggerRatio: runtimeConfig.contextCompression.triggerRatio,
         epochIndex: epoch.index,
         turnsInEpoch: epoch.turnInEpoch
@@ -2686,6 +2775,14 @@ export class AgentLoop {
         rolloverAfterBatchReason = 'soft_context_pressure';
       }
       if (!rolloverAfterBatchReason && nextAdmission.shouldRollover) rolloverAfterBatchReason = 'minimum_envelope_unfit';
+      if (rolloverAfterBatchReason
+        && epoch.capacityConstrained
+        && nextAdmission.outputReserveTokens >= Math.max(1, MIN_EVIDENCE_ENVELOPE_TOKENS)) {
+        // The retained floor, not the removable history, is the constraint.
+        // Keep using the reduced output cap instead of paying for another
+        // summary that cannot restore the full output target.
+        rolloverAfterBatchReason = undefined;
+      }
       // A finite tool-budget boundary lands directly. It must not manufacture
       // an epoch or hidden summary merely to make room for the grace response.
       if (rolloverAfterBatchReason && !logicalBudget.isToolBudgetExhausted()) {
@@ -2758,6 +2855,7 @@ export class AgentLoop {
       contextEpochIndex?: number;
       historyCompacted?: boolean;
       protocolMigration?: boolean;
+      maxOutputTokensCap?: number;
       onAcceptedRequest?: (serializedBody: string, id: string) => void;
     } = {}
   ): Promise<DeepSeekStreamResult> {
@@ -2849,7 +2947,8 @@ export class AgentLoop {
     const recoveryCheckpoint = options.usageSource === 'summary' ? undefined : request.checkpoint;
     const resolveBudget = () => resolveProviderRequestBudget({
       model: request.model, sourceId: runtimeConfig.sourceId, baseUrl: runtimeConfig.baseUrl,
-      provider: runtimeConfig.provider, body, calibration: request.checkpoint?.state?.epoch?.calibration
+      provider: runtimeConfig.provider, body, calibration: request.checkpoint?.state?.epoch?.calibration,
+      maxOutputTokensCap: options.maxOutputTokensCap
     });
     let budget = resolveBudget();
     const failure = recoveryCheckpoint?.outputFailure;
@@ -5405,6 +5504,7 @@ export class AgentLoop {
     runtimeConfig: AgentRuntimeConfig;
     messages: DeepSeekMessage[];
     tools: DeepSeekFunctionTool[];
+    maxTokens: number;
     providerRunState?: ProviderNativeRunState;
     callbacks: AgentRunCallbacks;
     trace: AgentInteractionTrace;
@@ -5439,6 +5539,7 @@ export class AgentLoop {
         usageTotals: input.usageTotals,
         usageSource: 'summary',
         toolChoice: 'none',
+        maxOutputTokensCap: input.maxTokens,
         providerRunState: summaryProvider
       }
     );

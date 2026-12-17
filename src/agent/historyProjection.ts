@@ -18,6 +18,8 @@ export interface HistoryProjectionInput {
   language: KeepseekLanguage;
   contextCompression?: ContextCompressionState;
   settings: ContextCompressionSettings;
+  /** Upper bound for the verbatim recent window; the latest turn is always kept. */
+  recentTokenBudget?: number;
   /** Current request protocol identifier for projection diagnostics. */
   requestProtocolVersion?: number;
   /** Count provider-native replay only for a Responses request lane. */
@@ -42,13 +44,16 @@ interface ProtectionContext {
   index: number;
   firstUserMessageId?: string;
   lastUserMessageId?: string;
-  storedProtectedMessageIds: Set<string>;
   pendingMessageIds?: Set<string>;
   settledMessageIds?: Set<string>;
 }
 
-const EXPLICIT_MEMORY_PATTERN = /(?:记住|保留|不要忘记|别忘|以后都按|以后请|始终|总是|偏好|约束|remember|keep this|don't forget|do not forget|always|from now on|preference|constraint)/iu;
-const USER_CORRECTION_PATTERN = /(?:不对|不是|纠正|更正|我说的是|刚才说错|actually|correction|to be clear|that's not|that is not|no,)/iu;
+// These patterns protect durable user intent, not every sentence that happens
+// to contain a common Chinese phrase. "是不是", "总是报错" and similar wording
+// used to pin whole user turns forever and made a small window impossible to
+// compact. Keep only explicit retention/correction forms.
+const EXPLICIT_MEMORY_PATTERN = /(?:记住(?:这一点|这个|以下|这次|，|,|\s)|请记住|不要忘记|别忘记|别忘|以后都按|以后请|今后请|始终按照|始终使用|总是按照|总是使用|偏好是|约束是|\bremember\b|\bkeep this\b|\bdon't forget\b|\bdo not forget\b|\bfrom now on\b|\bpreference\b|\bconstraint\b)/iu;
+const USER_CORRECTION_PATTERN = /(?:^|[，。！？；,.!?;\s])(?:不对[，,。！!？?]|不是这样|不是这个意思|你理解错了|纠正一下|更正一下|我说的是|刚才说错|刚才说错了|实际上[，,]|actually[,\s]|to be clear[,\s]|that's not\b|that is not\b|correction[:：\s])/iu;
 const ERROR_MARKER_PATTERN = /(?:stack trace|traceback|assertionerror|typeerror|referenceerror|syntaxerror|npm err!|error:|exception|failed tests?|test failure|测试失败|报错|错误|异常|失败)/iu;
 const STACK_FRAME_PATTERN = /(?:^\s*at\s+\S+|\n\s*at\s+\S+|\n\s*File\s+"[^"]+",\s+line\s+\d+)/u;
 const DRAFT_RESULT_PATTERN = /(?:Draft edit|pending change|Prepared .*pending|待确认修改|已准备 .*修改|已写入|已删除|Wrote .*\.|Deleted .*|Draft edit created)/iu;
@@ -57,7 +62,13 @@ export function buildHistoryProjection(input: HistoryProjectionInput): HistoryPr
   const settings = input.settings;
   const agentHistory = input.history.filter((message) => message.role === 'user' || message.role === 'assistant');
 
-  const recentMessageIds = selectRecentTurnMessageIds(agentHistory, settings.keepRecentTurns);
+  const recentMessageIds = selectRecentTurnMessageIds(
+    agentHistory,
+    settings.keepRecentTurns,
+    input.recentTokenBudget,
+    CURRENT_AGENT_PROTOCOL_VERSION,
+    input.includeProviderReplay === true
+  );
   const protectedMessageIds = selectProtectedMessageIds(agentHistory, input.contextCompression);
   const summaries = getUsableSummaries(input.contextCompression);
   const coveredMessageIds = new Set(summaries.flatMap((summary) => summary.coveredMessageIds));
@@ -144,7 +155,7 @@ function capProjectionToTokenBudget(
   return capped;
 }
 
-function estimateProjectedChatMessageTokens(
+export function estimateProjectedChatMessageTokens(
   message: ChatMessage,
   _requestProtocolVersion: number,
   includeProviderReplay = false
@@ -195,7 +206,6 @@ export function getDurableProtectedMessageIds(
   const agentHistory = history.filter((message) => message.role === 'user' || message.role === 'assistant');
   const firstUserMessageId = agentHistory.find((message) => message.role === 'user')?.id;
   const lastUserMessageId = [...agentHistory].reverse().find((message) => message.role === 'user')?.id;
-  const storedProtectedMessageIds = new Set(contextCompression?.protectedMessageIds ?? []);
   const protectedMessageIds = new Set<string>();
 
   agentHistory.forEach((message, index) => {
@@ -203,7 +213,6 @@ export function getDurableProtectedMessageIds(
       index,
       firstUserMessageId,
       lastUserMessageId,
-      storedProtectedMessageIds,
       pendingMessageIds: new Set(contextCompression?.protectionState?.pendingMessageIds),
       settledMessageIds: new Set(contextCompression?.protectionState?.settledMessageIds)
     });
@@ -230,9 +239,6 @@ export function getAutoProtectionReason(
   if (message.contextMeta?.isProtected) {
     return message.contextMeta.protectedReason?.trim() || 'stored_message_protection';
   }
-  if (context.storedProtectedMessageIds.has(message.id)) {
-    return 'stored_session_protection';
-  }
   if (message.role === 'user' && message.id === context.firstUserMessageId) {
     return 'first_user_request';
   }
@@ -245,7 +251,7 @@ export function getAutoProtectionReason(
   if (message.role === 'user' && USER_CORRECTION_PATTERN.test(message.content)) {
     return 'user_correction';
   }
-  if (hasSignificantErrorText(message.content)) {
+  if (hasSignificantErrorText(message.content, message.role)) {
     return 'important_error_or_test_output';
   }
   if (message.role === 'assistant' && DRAFT_RESULT_PATTERN.test(message.content)) {
@@ -267,7 +273,6 @@ function selectProtectedMessageIds(
 ): Set<string> {
   const firstUserMessageId = history.find((message) => message.role === 'user')?.id;
   const lastUserMessageId = [...history].reverse().find((message) => message.role === 'user')?.id;
-  const storedProtectedMessageIds = new Set(contextCompression?.protectedMessageIds ?? []);
   const protectedMessageIds = new Set<string>();
 
   history.forEach((message, index) => {
@@ -275,7 +280,6 @@ function selectProtectedMessageIds(
       index,
       firstUserMessageId,
       lastUserMessageId,
-      storedProtectedMessageIds,
       pendingMessageIds: new Set(contextCompression?.protectionState?.pendingMessageIds),
       settledMessageIds: new Set(contextCompression?.protectionState?.settledMessageIds)
     });
@@ -287,17 +291,46 @@ function selectProtectedMessageIds(
   return protectedMessageIds;
 }
 
-function selectRecentTurnMessageIds(history: ChatMessage[], keepRecentTurns: number): Set<string> {
+function selectRecentTurnMessageIds(
+  history: ChatMessage[],
+  keepRecentTurns: number,
+  recentTokenBudget: number | undefined,
+  requestProtocolVersion: number,
+  includeProviderReplay: boolean
+): Set<string> {
   const ids = new Set<string>();
+  const maxTurns = Math.max(1, Math.floor(keepRecentTurns));
+  const budget = typeof recentTokenBudget === 'number'
+    && Number.isFinite(recentTokenBudget) && recentTokenBudget > 0
+    ? Math.floor(recentTokenBudget)
+    : undefined;
   let userTurns = 0;
-  for (let index = history.length - 1; index >= 0; index -= 1) {
-    const message = history[index];
-    ids.add(message.id);
-    if (message.role === 'user') {
-      userTurns += 1;
-      if (userTurns >= keepRecentTurns) {
-        break;
-      }
+  let usedTokens = 0;
+  let end = history.length - 1;
+  while (end >= 0) {
+    let start = end;
+    while (start >= 0 && history[start].role !== 'user') {
+      start -= 1;
+    }
+    const groupStart = start >= 0 ? start : 0;
+    const group = history.slice(groupStart, end + 1);
+    const groupTokens = group.reduce((total, message) => total
+      + estimateProjectedChatMessageTokens(message, requestProtocolVersion, includeProviderReplay), 0);
+    if (userTurns > 0 && (userTurns >= maxTurns
+      || (budget !== undefined && usedTokens + groupTokens > budget))) {
+      break;
+    }
+    for (const message of group) {
+      ids.add(message.id);
+    }
+    usedTokens += groupTokens;
+    if (start < 0) {
+      break;
+    }
+    userTurns += 1;
+    end = start - 1;
+    if (userTurns >= maxTurns && budget === undefined) {
+      break;
     }
   }
   return ids;
@@ -334,10 +367,16 @@ function formatSyntheticSummaryMessage(summary: HistorySummary, language: Keepse
   return [...header, '', summary.content.trim()].join('\n');
 }
 
-function hasSignificantErrorText(content: string): boolean {
+function hasSignificantErrorText(content: string, role: ChatMessage['role']): boolean {
   const normalized = content.trim();
   if (!ERROR_MARKER_PATTERN.test(normalized)) {
     return false;
+  }
+  if (role === 'user') {
+    // User prose often mentions "error" or "失败" while asking for a change.
+    // Keep it protected only when the pasted content is itself a failure
+    // artifact (stack frame or fenced output).
+    return normalized.includes('```') || STACK_FRAME_PATTERN.test(normalized);
   }
   return normalized.length > 280 ||
     normalized.split('\n').length >= 3 ||
