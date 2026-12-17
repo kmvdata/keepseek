@@ -224,6 +224,14 @@
           "scope": "window",
           "markdownDescription": "Maximum bytes KeepSeek reads from one referenced or workspace text file. Binary, media, archive, and otherwise unreadable files are still rejected."
         },
+        "kmvdata.keepseek.maxDroppedFileBytes": {
+          "type": "integer",
+          "default": 20000000,
+          "minimum": 1,
+          "maximum": 100000000,
+          "scope": "window",
+          "markdownDescription": "Maximum total bytes a path-less drop may be staged from the Webview to the Host in chunks. It controls only that staging upper bound: it does not affect reference inlining thresholds or the single-read limit of the read/write tools. Files over the limit fall back to selecting the original file as a path reference. / 无路径拖入时从 Webview 到宿主分块暂存的总字节上限。它只控制该暂存上限，不影响引用内联阈值，也不影响读写工具的单次读取上限；超过上限时回退为选择原文件并按路径引用。"
+        },
         "kmvdata.keepseek.patch.maxPayloadBytes": {
           "type": "integer",
           "default": 1048576,

@@ -50,6 +50,7 @@ export type WebviewStateKey =
   | 'isMac'
   | 'language'
   | 'maxFileBytes'
+  | 'maxDroppedFileBytes'
   | 'messages'
   | 'modelRequestTimeoutSeconds'
   | 'modelSelection'

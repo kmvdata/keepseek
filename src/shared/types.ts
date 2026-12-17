@@ -1094,6 +1094,14 @@ export type ApprovalMode = 'readonly' | 'ask' | 'approve-all';
  */
 export const MAX_STORED_EXTERNAL_READ_ROOTS = 64;
 
+/**
+ * 会话外部读取精确文件（`ChatSession.externalReadFiles`）的条数上限。
+ *
+ * 与目录根分开存储：文件授权只等于该精确文件，不能派生子树。数量上限同时
+ * 用于序列化截断与读取校验，避免写侧无上限、读侧丢弃整张表。
+ */
+export const MAX_STORED_EXTERNAL_READ_FILES = 256;
+
 export interface ChatSession {
   /** Host-only automatic naming state; never part of Provider history. */
   autoTitle?: import('../sessions/sessionTitle').SessionTitleMetadata;
@@ -1125,6 +1133,11 @@ export interface ChatSession {
    * 授权：恢复时仍要逐项复查 scheme 与禁止根（R2）。
    */
   externalReadRoots?: Array<{ alias: string; uri: string }>;
+  /**
+   * 本轮 input 产生的外部精确文件别名表（持久化）。只等于该文件本身，不派生
+   * 目录子树、不参与写入；恢复时仍需复查 scheme、归属会话与普通文件类型。
+   */
+  externalReadFiles?: Array<{ alias: string; uri: string }>;
   id: string;
   title: string;
   messages: ChatMessage[];

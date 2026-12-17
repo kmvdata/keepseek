@@ -37,10 +37,15 @@ import { executionSegmentId, taskForSegment, taskGoal, taskUserMessages, type Us
 import { executionTimeView, reconcileExecutionTime, UserTaskClock } from '../sessions/executionTimeStats';
 import { createRunCheckpoint, inheritTaskBudget, checkpointCopy, endpointHash, getCheckpointPluginSnapshot, grantCheckpointToolBudgetSegment, isResumableToolBudgetCheckpoint, recoverNoProgressWithUserTurn, recoveryBlocker, type RunCheckpoint } from '../agent/runCheckpoint';
 import { createHash, randomUUID } from 'node:crypto';
+import { lstat, rm } from 'node:fs/promises';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { getExplorerFileUris, getFileReferenceAuthorizationKey, resolveFileReferenceUri } from '../context/references/fileReference';
 import { getExternalReadAlias } from '../context/references/referenceAuthorization';
+import {
+  DROPPED_FILE_REFERENCE_STORAGE_DIR,
+  DroppedFileUploadManager
+} from './droppedFileUpload';
 import { AgentRunAbortedError, AgentRunner } from '../agent/runner';
 import { assertPluginSkillsCurrent } from '../agent/pluginSkillRuntime';
 import { recordLocalPerformance } from '../agent/logging/performanceTrace';
@@ -105,7 +110,8 @@ import {
   ValidationAuthorizationRequest,
   ValidationAuthorizationResult,
   WorkspaceSummary,
-  MAX_STORED_EXTERNAL_READ_ROOTS
+  MAX_STORED_EXTERNAL_READ_ROOTS,
+  MAX_STORED_EXTERNAL_READ_FILES
 } from '../shared/types';
 import { markTaskPlanReadyForValidation } from '../agent/taskPlan';
 import { getConfiguredKeepseekLanguage, getKeepseekLanguageName, localize, normalizeKeepseekLanguage, type KeepseekLanguage } from '../shared/i18n';
@@ -159,6 +165,7 @@ import {
   getConfiguredExecutionBackend,
   getConfiguredModelRequestTimeoutMs,
   getConfiguredMaxFileBytes,
+  getConfiguredMaxDroppedFileBytes,
   getConfiguredPromptCacheTtlMs,
   getConfiguredSkillContextBudgetChars,
   getConfiguredTotalContextBudgetTokens,
@@ -189,7 +196,7 @@ import type { StartupPerformanceTrace } from '../shared/startupPerformance';
 import { ContextUsageEstimateCache, createContextUsageCacheKey } from '../agent/contextUsageCache';
 import { focusView } from './focusView';
 import { saveModelRequestTimeout } from './requestTimeoutSettings';
-import type { DroppedFileReferenceInput, PromptImageInput, PromptReferenceInput, WebviewMessage } from './webviewMessages';
+import type { PromptImageInput, PromptReferenceInput, WebviewMessage } from './webviewMessages';
 import { InteractionTraceLogService } from '../agent/logging/interactionTrace';
 import { applyChangeSetEventToRunDetails } from '../agent/logging/runDetails';
 import { fetchModelSourceBalance } from '../agent/balance';
@@ -228,7 +235,6 @@ import {
   createTextReferenceFileName,
   getDocumentSelectionTextReferenceSource,
   getTextReferenceDocumentName,
-  sanitizeDroppedFileName,
   sanitizeTextReferenceFileName,
   TEXT_REFERENCE_STORAGE_DIR,
   type TextReferenceSource
@@ -294,8 +300,6 @@ const STARTUP_COMPOSER_PROJECTION_TIMEOUT_MS = 600;
  * exceeds this becomes a stated safety-recovery failure instead of a spinner. */
 const STARTUP_STAGE_BUDGET_MS = 60_000;
 const MAX_DELETE_CONFIRMATION_PATHS = 10;
-/** Session-scoped copies of dropped files that carried no absolute path. */
-const DROPPED_FILE_REFERENCE_STORAGE_DIR = 'dropped-file-references';
 /** A save that hangs may delay, but never block, a reference insert or a send. */
 const REFERENCE_DOCUMENT_SAVE_TIMEOUT_MS = 2_000;
 const SESSION_STORAGE_KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/u;
@@ -537,6 +541,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   private readonly slimToolNamesBySession = new Map<string, string[]>();
   private readonly authorizedExternalReferenceUris = new Set<string>();
   private readonly authorizedExternalReadRoots = new Set<string>();
+  private readonly droppedFileUploads: DroppedFileUploadManager;
   private readonly views = new Set<vscode.WebviewView>();
   private backgroundAvailableScripts: SafeNpmScript[] = [];
   private modelSources: ModelSource[] = [];
@@ -1145,6 +1150,9 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     this.activeSessionEntryRevision = this.stateRevision + 1;
     this.postToWebview({ type: 'sessionChanged', sessionId: this.sessionStore.activeSessionId, revision: this.stateRevision + 1 });
     this.postState({ immediate: true, forceFull: true });
+    // An upload belongs to the conversation that started it; navigating away
+    // must abort it instead of letting a later message land in the new one.
+    void this.droppedFileUploads.abortOtherSessions(this.sessionStore.activeSessionId).catch(() => undefined);
   }
   private historyTruncationRecovery?: Promise<void>;
   /** Abort controllers per running session; parallel sessions never share one. */
@@ -1510,6 +1518,10 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       onSettled: () => this.flushSessionTitleCompletions()
     });
     this.usageLedgerStore = new UsageLedgerStore(this.globalStorageUri);
+    this.droppedFileUploads = new DroppedFileUploadManager(this.globalStorageUri, {
+      isSessionActive: (sessionId) => sessionId === this.sessionStore.activeSessionId
+        && Boolean(this.sessionStore.getSessionById(sessionId))
+    });
     this.traceLogService = new InteractionTraceLogService(this.globalStorageUri);
     this.skillStore = new SkillStore(this.globalState, new SkillDiscovery({ extensionUri }));
     this.sourceStore = new ModelSourceStore(this.globalStorageUri);
@@ -1707,6 +1719,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       this.interactions.update(operation, 'preparing_context', session.id);
       this.interactionFailure = undefined;
       this.clearSessionTransientState();
+      await this.restoreSessionExternalReadGrants(session);
       this.abortPrompt();
       this.backgroundRunCoordinator.clear();
       this.backgroundRunModelSelections.clear();
@@ -2319,72 +2332,189 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
-  public async insertDroppedFileReferencesToInput(files: DroppedFileReferenceInput[], sessionId?: string): Promise<void> {
-    if (!Array.isArray(files) || !files.length) {
+  /**
+   * Path-less drop staging: metadata first, then one acknowledged chunk at a time.
+   * Nothing is read from the dropped file before the host accepts the metadata.
+   */
+  private async beginDroppedFileUpload(
+    message: Extract<WebviewMessage, { type: 'beginDroppedFileUpload' }>
+  ): Promise<void> {
+    const requestId = typeof message.requestId === 'string' ? message.requestId.slice(0, 200) : '';
+    let result: Awaited<ReturnType<DroppedFileUploadManager['begin']>>;
+    try {
+      result = await this.droppedFileUploads.begin({
+        name: message.name,
+        size: message.size,
+        mimeType: message.mimeType,
+        lastModified: message.lastModified,
+        sessionId: message.sessionId
+      }, getConfiguredMaxDroppedFileBytes());
+    } catch {
+      result = { ok: false, reason: 'storage_unavailable' };
+    }
+    if (!result.ok) {
+      this.postToWebview({ type: 'droppedFileUploadRejected', requestId, reason: result.reason });
       return;
     }
+    this.postToWebview({ type: 'droppedFileUploadStarted', requestId, uploadId: result.uploadId });
+  }
 
+  private async appendDroppedFileUpload(
+    message: Extract<WebviewMessage, { type: 'appendDroppedFileUpload' }>
+  ): Promise<void> {
+    let result: Awaited<ReturnType<DroppedFileUploadManager['append']>>;
     try {
-      const maxBytes = getConfiguredMaxFileBytes();
-      // The copy belongs to the session that dropped it: it outlives the source
-      // file and is reclaimed with the conversation, not with the original.
-      const requestedSessionKey = String(sessionId ?? '').trim();
-      const sessionKey = SESSION_STORAGE_KEY_PATTERN.test(requestedSessionKey) ? requestedSessionKey : randomUUID();
-      const dropDir = vscode.Uri.joinPath(this.globalStorageUri, DROPPED_FILE_REFERENCE_STORAGE_DIR, sessionKey, randomUUID());
-      await vscode.workspace.fs.createDirectory(dropDir);
+      result = await this.droppedFileUploads.append(message.uploadId, message.offset, message.dataBase64);
+    } catch {
+      await this.droppedFileUploads.abort(message.uploadId);
+      result = { ok: false, reason: 'write_failed' };
+    }
+    if (result.ok) {
+      this.postToWebview({ type: 'droppedFileUploadChunkAck', uploadId: message.uploadId, nextOffset: result.nextOffset });
+      return;
+    }
+    this.postToWebview({ type: 'droppedFileUploadFailed', uploadId: message.uploadId, reason: result.reason });
+  }
 
-      let inserted = 0;
-      let skipped = 0;
+  private async finishDroppedFileUpload(
+    message: Extract<WebviewMessage, { type: 'finishDroppedFileUpload' }>
+  ): Promise<void> {
+    let result: Awaited<ReturnType<DroppedFileUploadManager['finish']>>;
+    try {
+      result = await this.droppedFileUploads.finish(message.uploadId);
+    } catch {
+      await this.droppedFileUploads.abort(message.uploadId);
+      result = { ok: false, reason: 'write_failed' };
+    }
+    if (!result.ok) {
+      this.postToWebview({ type: 'droppedFileUploadFailed', uploadId: message.uploadId, reason: result.reason });
+      return;
+    }
+    const stillActive = result.sessionId === this.sessionStore.activeSessionId
+      && Boolean(this.sessionStore.getSessionById(result.sessionId));
+    if (!stillActive) {
+      await this.discardCompletedDroppedUpload(result.uri);
+      this.postToWebview({ type: 'droppedFileUploadFailed', uploadId: message.uploadId, reason: 'invalid_session' });
+      return;
+    }
+    try {
+      // The grant is exact-file only. The staging directory never becomes a root.
+      await this.authorizeExternalReferenceUri(result.uri);
+    } catch {
+      await this.discardCompletedDroppedUpload(result.uri);
+      this.postToWebview({ type: 'droppedFileUploadFailed', uploadId: message.uploadId, reason: 'storage_unavailable' });
+      return;
+    }
+    if (result.sessionId !== this.sessionStore.activeSessionId
+      || !this.sessionStore.getSessionById(result.sessionId)) {
+      this.authorizedExternalReferenceUris.delete(
+        getFileReferenceAuthorizationKey(vscode.Uri.file(result.uri.fsPath))
+      );
+      await this.discardCompletedDroppedUpload(result.uri);
+      this.postToWebview({ type: 'droppedFileUploadFailed', uploadId: message.uploadId, reason: 'invalid_session' });
+      return;
+    }
+    // No save: the host just wrote this copy under globalStorage, so no user
+    // editor buffer stands behind it (and it must never become a save target).
+    this.postToWebview({
+      type: 'insertFileReference',
+      path: result.uri.fsPath,
+      startLine: 0,
+      endLine: 0,
+      sessionId: result.sessionId
+    });
+    this.postToWebview({ type: 'droppedFileUploadFinished', uploadId: message.uploadId });
+  }
 
-      for (const file of files) {
-        if (!file || typeof file.dataBase64 !== 'string') {
+  private async discardCompletedDroppedUpload(uri: vscode.Uri): Promise<void> {
+    if (uri.scheme !== 'file') return;
+    try {
+      await rm(path.dirname(uri.fsPath), { recursive: true, force: true });
+    } catch {
+      // The startup stale sweep retries leftovers; never surface a transient FS fault.
+    }
+  }
+
+  /**
+   * Explicit fallback for a drop that could not be staged. Only a user click on
+   * the warning action opens a files-only dialog; the chosen real path becomes
+   * an ordinary exact external reference, with no 20MB staging cap.
+   */
+  private async requestDroppedFileFallback(
+    message: Extract<WebviewMessage, { type: 'requestDroppedFileFallback' }>
+  ): Promise<void> {
+    const sessionId = typeof message.sessionId === 'string' ? message.sessionId.trim() : '';
+    if (!sessionId || sessionId !== this.sessionStore.activeSessionId
+      || !this.sessionStore.getSessionById(sessionId)) {
+      return;
+    }
+    const action = this.t('droppedFileFallbackAction');
+    const reason = typeof message.reason === 'string' ? message.reason : '';
+    const prompt = reason === 'too_large'
+      ? this.t('droppedFileTooLargeFallback', { limit: formatBytes(getConfiguredMaxDroppedFileBytes()) })
+      : this.t('droppedFileFallbackPrompt');
+    let choice: string | undefined;
+    try {
+      choice = await vscode.window.showWarningMessage(prompt, action);
+    } catch {
+      return;
+    }
+    if (choice !== action) {
+      return;
+    }
+    if (sessionId !== this.sessionStore.activeSessionId || !this.sessionStore.getSessionById(sessionId)) {
+      return;
+    }
+    let picked: vscode.Uri[] | undefined;
+    try {
+      picked = await vscode.window.showOpenDialog({
+        canSelectFiles: true,
+        canSelectFolders: false,
+        canSelectMany: true,
+        openLabel: this.t('droppedFileFallbackPickLabel')
+      });
+    } catch (error) {
+      vscode.window.showErrorMessage(this.t('cannotAddExternalFileReference', { message: getErrorMessage(error) }));
+      return;
+    }
+    if (!picked?.length) {
+      return;
+    }
+    let skipped = 0;
+    try {
+      for (const uri of picked) {
+        if (sessionId !== this.sessionStore.activeSessionId) {
+          return;
+        }
+        let stat: vscode.FileStat;
+        try {
+          stat = await vscode.workspace.fs.stat(uri);
+        } catch {
           skipped += 1;
           continue;
         }
-
-        const declaredSize = typeof file.size === 'number' ? file.size : undefined;
-        const maxBase64Length = Math.ceil(maxBytes / 3) * 4 + 4;
-        if ((declaredSize !== undefined && declaredSize > maxBytes) || file.dataBase64.length > maxBase64Length) {
+        if (stat.type !== vscode.FileType.File) {
           skipped += 1;
           continue;
         }
-
-        const bytes = Buffer.from(file.dataBase64, 'base64');
-        const expectedSize = declaredSize ?? bytes.byteLength;
-        if (!bytes.byteLength && expectedSize > 0) {
-          skipped += 1;
-          continue;
+        await this.authorizeExternalReferenceUri(uri);
+        if (sessionId !== this.sessionStore.activeSessionId || !this.sessionStore.getSessionById(sessionId)) {
+          return;
         }
-        if (bytes.byteLength > maxBytes || expectedSize > maxBytes) {
-          skipped += 1;
-          continue;
-        }
-
-        const fileName = sanitizeDroppedFileName(file.name);
-        const fileDir = vscode.Uri.joinPath(dropDir, randomUUID());
-        await vscode.workspace.fs.createDirectory(fileDir);
-        const fileUri = vscode.Uri.joinPath(fileDir, fileName);
-        await vscode.workspace.fs.writeFile(fileUri, bytes);
-        await this.authorizeExternalReferenceUri(fileUri);
-        // No save: the host just wrote this copy under globalStorage, so no user
-        // editor buffer stands behind it (and it must never become a save target).
         this.postToWebview({
           type: 'insertFileReference',
-          path: fileUri.fsPath,
+          path: uri.scheme === 'file' ? uri.fsPath : uri.toString(),
           startLine: 0,
-          endLine: 0
+          endLine: 0,
+          sessionId
         });
-        inserted += 1;
-      }
-
-      if (skipped > 0) {
-        vscode.window.showWarningMessage(this.t('skippedDroppedFiles', { count: skipped }));
-      }
-      if (!inserted && skipped === 0) {
-        vscode.window.showWarningMessage(this.t('didNotFindDroppedFiles'));
       }
     } catch (error) {
-      vscode.window.showErrorMessage(this.t('cannotImportDroppedFile', { message: getErrorMessage(error) }));
+      vscode.window.showErrorMessage(this.t('cannotAddExternalFileReference', { message: getErrorMessage(error) }));
+      return;
+    }
+    if (skipped > 0) {
+      vscode.window.showWarningMessage(this.t('skippedDroppedFiles', { count: skipped }));
     }
   }
 
@@ -2587,6 +2717,10 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
    * does. Best effort  a deletion flow must not fail on cleanup. */
   private async forgetSessionAttachments(sessionId: string): Promise<void> {
     await this.composerImageStaging().deleteSession(sessionId);
+    await this.forgetDroppedFileReferenceStorage(sessionId);
+  }
+
+  private async forgetDroppedFileReferenceStorage(sessionId: string): Promise<void> {
     const sessionKey = typeof sessionId === 'string' ? sessionId.trim() : '';
     if (!SESSION_STORAGE_KEY_PATTERN.test(sessionKey)) return;
     try {
@@ -3219,8 +3353,20 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       case 'openMessageImage':
         await this.openMessageImage(message.sessionId, message.sha256);
         return;
-      case 'insertDroppedFileReferences':
-        await this.insertDroppedFileReferencesToInput(message.files, message.sessionId);
+      case 'beginDroppedFileUpload':
+        await this.beginDroppedFileUpload(message);
+        return;
+      case 'appendDroppedFileUpload':
+        await this.appendDroppedFileUpload(message);
+        return;
+      case 'finishDroppedFileUpload':
+        await this.finishDroppedFileUpload(message);
+        return;
+      case 'abortDroppedFileUpload':
+        await this.droppedFileUploads.abort(message.uploadId);
+        return;
+      case 'requestDroppedFileFallback':
+        await this.requestDroppedFileFallback(message);
         return;
       case 'ingestComposerImagePaths':
         await this.ingestComposerImagePathsToInput(message.paths, message.sessionId);
@@ -5054,6 +5200,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         this.taskPlansBySession.delete(sessionId);
         await this.usageLedgerStore.deleteSession(sessionId);
         this.referenceCostViews.delete(sessionId);
+        await this.droppedFileUploads.abortSession(sessionId);
         await this.forgetSessionAttachments(sessionId);
       }
 
@@ -5145,7 +5292,15 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     }
 
     try {
+      const existingIds = new Set(
+        (await this.sessionStore.getOtherWorkspaceSessionSummaries(normalizedWorkspaceKey)).map((session) => session.id)
+      );
+      const deletedIds = uniqueSessionIds.filter((sessionId) => existingIds.has(sessionId));
       await this.sessionStore.deleteOtherWorkspaceSessions(normalizedWorkspaceKey, uniqueSessionIds);
+      for (const sessionId of deletedIds) {
+        await this.droppedFileUploads.abortSession(sessionId);
+        await this.forgetSessionAttachments(sessionId);
+      }
       await this.postOtherWorkspaceSessions(normalizedWorkspaceKey);
       await this.postOtherWorkspaces();
     } catch (error) {
@@ -5192,7 +5347,13 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         return;
       }
 
+      const doomedSessionIds = (await this.sessionStore.getOtherWorkspaceSessionSummaries(normalizedWorkspaceKey))
+        .map((session) => session.id);
       await this.sessionStore.deleteOtherWorkspace(normalizedWorkspaceKey);
+      for (const sessionId of doomedSessionIds) {
+        await this.droppedFileUploads.abortSession(sessionId);
+        await this.forgetSessionAttachments(sessionId);
+      }
       this.postToWebview({ type: 'otherWorkspaceDeleted', workspaceKey: normalizedWorkspaceKey });
       await this.postOtherWorkspaces();
     } catch (error) {
@@ -5471,7 +5632,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       () => this.startupStage('recovery:history', () => this.recoverHistoryTruncation(session)));
     this.assertSessionContextOwner(session, generation);
     // 切换会话后按该会话持久化的根重建；截断恢复会清空内存集合，重建在其后。
-    this.restoreSessionExternalReadRoots(session);
+    await this.restoreSessionExternalReadGrants(session);
     this.sessionRecoveryReady = true;
     diag('recovery:ready');
     this.postState({ immediate: true, omitMessages: true });
@@ -6818,9 +6979,13 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     const key = getFileReferenceAuthorizationKey(normalizedUri);
-    if (await this.readReferenceTargetType(normalizedUri) === vscode.FileType.Directory
-      && !this.isForbiddenExternalReadRoot(normalizedUri)) {
-      this.authorizedExternalReadRoots.add(key);
+    if (await this.readReferenceTargetType(normalizedUri) === vscode.FileType.Directory) {
+      // The extension's own storage directories (dropped copies, text copies,
+      // images) can never be directory roots. Do not fall through to the exact
+      // file set either: a directory is not a file grant.
+      if (!this.isForbiddenExternalReadRoot(normalizedUri)) {
+        this.authorizedExternalReadRoots.add(key);
+      }
       return;
     }
     this.authorizedExternalReferenceUris.add(key);
@@ -6842,14 +7007,28 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       .slice(0, MAX_STORED_EXTERNAL_READ_ROOTS);
   }
 
+  private serializeExternalReadFiles(): ChatSession['externalReadFiles'] {
+    if (!this.authorizedExternalReferenceUris.size) {
+      return undefined;
+    }
+    return [...this.authorizedExternalReferenceUris]
+      .map(uri => ({ alias: getExternalReadAlias(uri), uri }))
+      .sort((a, b) => a.alias < b.alias ? -1 : a.alias > b.alias ? 1 : 0)
+      .slice(0, MAX_STORED_EXTERNAL_READ_FILES);
+  }
+
   /**
-   * 按会话恢复外部目录根：会话切换与重启后的首次请求前都必须完成。
+   * 按会话恢复外部目录根与精确文件授权：会话切换与重启后的首次请求前都
+   * 必须完成。
    *
    * 逐项复查禁止根（globalStorage 下的副本不是授权根）与非 URI，命中即丢弃。
+   * 精确文件额外复查：必须是普通文件，且 globalStorage 下只接受该会话自己的
+   * dropped-file-references/<sessionId>/ 子文件；编辑会话文件不能扩大授权。
    * 截断恢复会清空内存集合，因此重建必须发生在它之后。
    */
-  private restoreSessionExternalReadRoots(session: ChatSession): void {
+  private async restoreSessionExternalReadGrants(session: ChatSession): Promise<void> {
     this.authorizedExternalReadRoots.clear();
+    this.authorizedExternalReferenceUris.clear();
     for (const root of session.externalReadRoots ?? []) {
       let uri: vscode.Uri;
       try {
@@ -6862,6 +7041,55 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       }
       this.authorizedExternalReadRoots.add(root.uri);
     }
+    for (const file of session.externalReadFiles ?? []) {
+      let uri: vscode.Uri;
+      try {
+        uri = vscode.Uri.parse(file.uri, true);
+      } catch {
+        continue;
+      }
+      if (uri.scheme !== 'file') {
+        continue;
+      }
+      const normalized = vscode.Uri.file(uri.fsPath);
+      if (vscode.workspace.getWorkspaceFolder(normalized)) {
+        continue;
+      }
+      if (this.isForbiddenExternalReadRoot(normalized)
+        && !this.isOwnSessionDroppedFile(normalized, session.id)) {
+        continue;
+      }
+      let info: import('node:fs').Stats;
+      try {
+        info = await lstat(normalized.fsPath);
+      } catch {
+        continue;
+      }
+      if (!info.isFile() || info.isSymbolicLink()) {
+        continue;
+      }
+      this.authorizedExternalReferenceUris.add(getFileReferenceAuthorizationKey(normalized));
+    }
+  }
+
+  /** Only this session's own staging subtree may contribute exact files. */
+  private isOwnSessionDroppedFile(uri: vscode.Uri, sessionId: string): boolean {
+    if (uri.scheme !== 'file' || this.globalStorageUri.scheme !== 'file') {
+      return false;
+    }
+    if (!SESSION_STORAGE_KEY_PATTERN.test(sessionId)) {
+      return false;
+    }
+    const stagingRoot = vscode.Uri.joinPath(
+      this.globalStorageUri,
+      DROPPED_FILE_REFERENCE_STORAGE_DIR,
+      sessionId
+    );
+    const relative = path.relative(stagingRoot.fsPath, uri.fsPath);
+    return Boolean(relative)
+      && relative !== '..'
+      && !relative.startsWith(`..${path.sep}`)
+      && !path.isAbsolute(relative);
   }
 
   /** Activity of one session, defaulting to idle without inventing a shared state. */
@@ -10410,7 +10638,10 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       // 没有根就是死链。别名只是展示与解析标签，恢复时逐项复查。
       // A detached run owns no view input, so the viewed session's roots must not
       // be written into another conversation.
-      if (!detached) activeSession.externalReadRoots = this.serializeExternalReadRoots();
+      if (!detached) {
+        activeSession.externalReadRoots = this.serializeExternalReadRoots();
+        activeSession.externalReadFiles = this.serializeExternalReadFiles();
+      }
       if (draftRunTail && !truncation) {
         this.draftRuns.bindResultsToMessage(draftRunTail.draftRunIds, userMessage.id);
       }
@@ -11180,7 +11411,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         }
         this.approvalDataReady = ready;
         // 重启后首次请求前重建外部目录根：ext- 别名没有根就无法解析。
-        if (ready) this.restoreSessionExternalReadRoots(this.sessionStore.getActiveSession());
+        if (ready) await this.restoreSessionExternalReadGrants(this.sessionStore.getActiveSession());
         this.sessionRecoveryReady = ready;
         this.commandSettingsReadiness.approvalMode = ready ? 'ready' : 'error';
         this.postStartupSettingsPatch();
@@ -11305,6 +11536,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       // Quarantined corruption is kept for a week so it can be reported, then removed.
       // This runs off the startup path and never gates the composer.
       if (this.approvalDataReady) void this.sweepQuarantinedStorage();
+      void this.droppedFileUploads.cleanupStale().catch(() => undefined);
       void this.refreshBalance();
       void Promise.all([subagentTask, validationTask]);
     })().catch((error: unknown) => {
@@ -11700,6 +11932,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       this.postToWebview({ type: 'historyCleanupSessionReplacement', previousSessionId, sessionId: this.sessionStore.activeSessionId });
     };
     try {
+      await this.droppedFileUploads.abortSession(target.id);
+      await this.forgetDroppedFileReferenceStorage(target.id);
       const result = await this.sessionStore.forgetHistoryCleanup([target.id]);
       this.taskPlansBySession.delete(target.id); this.repairLoopsBySession.delete(target.id);
       this.currentRunContextsBySession.delete(target.id); this.slimToolNamesBySession.delete(target.id);
@@ -12022,6 +12256,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
           : { base: 'idle', phase: 'idle', updatedAt: this.agentActivityFor(activeSession.id).updatedAt,
             sequence: this.agentActivityFor(activeSession.id).sequence },
         maxFileBytes: getConfiguredMaxFileBytes(),
+        maxDroppedFileBytes: getConfiguredMaxDroppedFileBytes(),
         // The composer crops to the long edge this lane really recognises, so no
         // uploaded byte is resampled away by the model.
         attachmentImageMaxEdge: resolveImageAttachmentMaxEdge({

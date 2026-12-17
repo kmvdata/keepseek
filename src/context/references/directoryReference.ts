@@ -166,7 +166,8 @@ async function expandPromptDirectoryReference(
     const listing = await listWorkspaceDirectoryEntries(reference.uri, {
       recursive: false,
       maxEntries: limit,
-      includeWorkspaceFolder
+      includeWorkspaceFolder,
+      skipSymbolicLinks: !vscode.workspace.getWorkspaceFolder(reference.uri)
     });
     // 外部目录一律用 ext- 别名标签：绝对路径会随会话持久化并重放给之后
     // 每一条请求，把宿主目录结构写进模型读到的文本。
@@ -174,20 +175,30 @@ async function expandPromptDirectoryReference(
       ? undefined
       : getExternalReadAliasPath(reference.uri, grants.roots);
     const pathLabel = externalAliasPath ?? getWorkspaceResourcePath(reference.uri, includeWorkspaceFolder);
+    const entries = externalAliasPath
+      ? listing.entries.map((entry) => ({
+          ...entry,
+          path: getExternalReadAliasPath(vscode.Uri.parse(entry.uri), grants.roots) ?? entry.path
+        }))
+      : listing.entries;
     const browseExample = externalAliasPath
       ? language === 'en'
         ? `Browse it with keepseek_list_workspace_directory({ path: "${externalAliasPath}", recursive: false })`
         : `浏览示例：keepseek_list_workspace_directory({ path: "${externalAliasPath}", recursive: false })`
       : undefined;
+    const searchExample = language === 'en'
+      ? `Search inside it with keepseek_search_workspace({ query: "keyword", path: "${pathLabel}" })`
+      : `内部搜索示例：keepseek_search_workspace({ query: "keyword", path: "${pathLabel}" })`;
 
     return formatExpandedDirectoryReference({
       heading: reference.target,
       pathLabel,
-      entries: listing.entries,
+      entries,
       truncated: listing.truncated,
       limit,
       language,
-      browseExample
+      browseExample,
+      searchExample
     });
   } catch {
     return undefined;
@@ -203,6 +214,8 @@ function formatExpandedDirectoryReference(input: {
   language: KeepseekLanguage;
   /** 外部目录的别名浏览示例；工作区内目录为 undefined。 */
   browseExample?: string;
+  /** Search example for this authorized directory label. */
+  searchExample?: string;
 }): string {
   const title = input.language === 'en'
     ? `Directory reference: <${input.heading}>`
@@ -227,7 +240,7 @@ function formatExpandedDirectoryReference(input: {
       ]
     : [];
 
-  const browse = input.browseExample ? [input.browseExample] : [];
+  const browse = [input.browseExample, input.searchExample].filter((value): value is string => Boolean(value));
   return [title, guidance, pathLine, entriesTitle, ...entries, ...browse, ...truncated].join('\n');
 }
 

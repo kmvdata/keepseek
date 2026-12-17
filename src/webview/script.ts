@@ -128,6 +128,7 @@ export function getScript(): string {
         sequence: 0
       },
       maxFileBytes: 200000,
+      maxDroppedFileBytes: 20000000,
       attachmentImageMaxEdge: 1568,
       // The Host publishes this project's remembered history range; the panel
       // falls back to the default only while the first snapshot is missing.

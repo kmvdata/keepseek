@@ -34,6 +34,7 @@ import {
   SessionRequestProtocol,
   WorkspaceSummary,
   MAX_STORED_EXTERNAL_READ_ROOTS,
+  MAX_STORED_EXTERNAL_READ_FILES,
 } from '../shared/types';
 import {
   DEFAULT_SESSION_AGENT_SETTINGS,
@@ -1697,6 +1698,7 @@ export function normalizeStoredSessions(
       pendingHistoryTruncation: normalizePendingHistoryTruncation(item.pendingHistoryTruncation, item.id, normalizeStoredMessage),
       activeSkillIds: normalizeStringArray(item.activeSkillIds),
       externalReadRoots: normalizeStoredExternalReadRoots(item.externalReadRoots),
+      externalReadFiles: normalizeStoredExternalReadFiles(item.externalReadFiles),
       projectScopeUri: normalizeProjectScopeUri(item.projectScopeUri),
       frozenImplicitSkillIds: normalizeStringArray(item.frozenImplicitSkillIds),
       requestProtocol,
@@ -2307,10 +2309,19 @@ function normalizeOptionalNonNegativeInteger(value: unknown): number | undefined
  * 仍要逐项复查 scheme 与禁止根（R2）。
  */
 function normalizeStoredExternalReadRoots(value: unknown): Array<{ alias: string; uri: string }> | undefined {
+  return normalizeStoredExternalReadGrantTable(value, MAX_STORED_EXTERNAL_READ_ROOTS);
+}
+
+/** 外部精确文件授权表；与目录根分开存储，校验规则相同但上限独立。 */
+function normalizeStoredExternalReadFiles(value: unknown): Array<{ alias: string; uri: string }> | undefined {
+  return normalizeStoredExternalReadGrantTable(value, MAX_STORED_EXTERNAL_READ_FILES);
+}
+
+function normalizeStoredExternalReadGrantTable(value: unknown, maxEntries: number): Array<{ alias: string; uri: string }> | undefined {
   if (!Array.isArray(value)) {
     return undefined;
   }
-  if (value.length > MAX_STORED_EXTERNAL_READ_ROOTS) {
+  if (value.length > maxEntries) {
     return undefined;
   }
   const roots: Array<{ alias: string; uri: string }> = [];

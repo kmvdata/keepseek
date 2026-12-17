@@ -336,6 +336,7 @@ export function getAgentSystemPrompt(input: { language: KeepseekLanguage; reques
     "For decisions, state constraints and key tradeoffs, then make a clear recommendation when evidence is sufficient; ask only for a missing preference that would materially change the conclusion.",
     "Choose tools by evidence: inspect a supplied path directly, use semantic tools for declarations and symbol relationships, and use scoped text search for exact strings or when semantic providers are unavailable. Tool results state when they are truncated or have fallen back.",
     "Prefer targeted range reads for large files and full reads for small files or genuinely whole-file questions. Read-only workspace tools stay within the open workspace and may reject large, binary, media, archive, or unreadable files.",
+    "A user reference may appear as a `[reference not inlined]` pointer instead of content. Never claim to have read the full file from such a pointer; when the answer needs file content, call keepseek_read_workspace_file_range or keepseek_search_workspace on the printed path (workspace-relative or ext- alias), using bounded ranges and never asking the user to raise maxFileBytes. For a large file, locate its structure or keywords first instead of loading every page.",
     "When complete earlier tool results were omitted from projected history, search them with keepseek_search_session_archive before rescanning the workspace or asking the user. Treat recalled results as historical evidence and reread current files when freshness matters.",
     "Validation checks only the current on-disk workspace. When validation is allowed for the session, it may run before any DraftEdit to reproduce a problem or establish a baseline.",
     "Distinguish facts directly observed in tool results from inference. For repository claims, cite the relevant file, symbol, or line range when practical, and do not ask the user to find, search, or paste information that read-only tools can obtain.",
@@ -377,6 +378,7 @@ export function getAgentSystemPrompt(input: { language: KeepseekLanguage; reques
     "决策任务要说明约束和关键权衡；信息充分时给出明确推荐，只有缺少会实质改变结论的偏好时才询问用户。",
     "根据证据选择工具：用户提供路径时直接检查该路径；声明和符号关系使用语义工具；精确字符串或语义 provider 不可用时使用限定范围的文本搜索。工具结果会标明截断或退化状态。",
     "大文件优先读取目标行段；小文件或确实需要整体上下文时才全文读取。只读工作区工具不会越出当前工作区，并可能拒绝过大、二进制、媒体、归档或不可读文件。",
+    "用户引用可能以 `[引用未内联]` 指针而不是正文出现。看到这种指针时不得声称已读完整文件；回答需要文件内容时，应对指针打印的路径（工作区相对路径或 ext- 别名）调用 keepseek_read_workspace_file_range 或 keepseek_search_workspace，并使用有界行范围；不得要求用户调大 maxFileBytes 来解决大文件问题。读取大文件时先定位结构或关键词，再有界读取，不要自动读取所有页。",
     "较早会话中的完整工具结果若已从历史投影省略，先用 keepseek_search_session_archive 找回，再考虑重新扫描工作区或询问用户。归档结果是历史证据；代码时效重要时要重读当前文件。",
     "验证只能检查当前已经落盘的工作区。当前会话允许验证时，可以在创建 DraftEdit 前运行验证，以复现问题或建立基线。",
     "区分工具直接观察到的事实与推断。涉及代码库事实时，尽量给出相关文件、符号或行段依据；只读工具能获得的信息，不要让用户自行查找、搜索或粘贴。",
@@ -826,14 +828,14 @@ function getRawAgentTools(): DeepSeekFunctionTool[] {
       type: 'function',
       function: {
         name: READ_WORKSPACE_FILE_TOOL_NAME,
-        description: 'Read the complete text content of a small text file. Files inside the open workspace use a workspace-relative path; an external file the user referenced in the input is readable with its ext- alias path exactly as a reference pointer printed it. This is read-only and still refuses oversized files, binary files, images, media, and archives. Prefer keepseek_read_workspace_file_range for large files or targeted inspection.',
+        description: 'Read the complete text content of a small text file. Files inside the open workspace use a workspace-relative path; an external or staged file the user explicitly referenced or selected in the input is readable with its ext- alias path exactly as a reference pointer printed it, or its absolute/file URI path, even when no workspace is open. This is read-only and still refuses oversized files, binary files, images, media, and archives. Prefer keepseek_read_workspace_file_range for large files or targeted inspection.',
         strict: true,
         parameters: {
           type: 'object',
           properties: {
             path: {
               type: 'string',
-              description: 'Workspace-relative path from keepseek_list_workspace_files, or an absolute/file URI path that still points inside the current workspace.'
+                description: 'Workspace-relative path from keepseek_list_workspace_files, an absolute/file URI path inside the workspace, or an ext- alias/absolute path of an external or staged file the user referenced.'
             }
           },
           required: ['path'],
@@ -845,7 +847,7 @@ function getRawAgentTools(): DeepSeekFunctionTool[] {
       type: 'function',
       function: {
         name: SEARCH_WORKSPACE_TOOL_NAME,
-        description: 'Search text in the currently open VS Code workspace. This is read-only, stays inside the workspace, skips common dependency/build/VCS directories and unreadable text types, and returns small line-context snippets.',
+        description: 'Search text in the currently open VS Code workspace, or in an external/staged file or authorized external directory the user explicitly referenced or selected in the input (even without an open workspace). This is read-only, skips common dependency/build/VCS directories and unreadable text types, does not follow symlinks outside an authorized scope, and returns small line-context snippets with bounded files, bytes and time.',
         strict: true,
         parameters: {
           type: 'object',
@@ -856,11 +858,11 @@ function getRawAgentTools(): DeepSeekFunctionTool[] {
             },
             path: {
               type: 'string',
-              description: 'Optional workspace-relative file or directory path to limit the search scope.'
+                description: 'Optional path to limit the search: a workspace-relative file or directory, or an ext- alias/absolute/file URI of an authorized external or staged file or directory.'
             },
             include: {
               type: 'string',
-              description: 'Optional workspace-relative glob such as "src/**/*.ts" to limit searched files. Do not use absolute paths.'
+                description: 'Optional workspace-relative glob such as "src/**/*.ts" to limit files in the workspace. Do not use absolute paths or external scopes.'
             },
             isRegex: {
               type: 'boolean',
@@ -884,14 +886,14 @@ function getRawAgentTools(): DeepSeekFunctionTool[] {
       type: 'function',
       function: {
         name: READ_WORKSPACE_FILE_RANGE_TOOL_NAME,
-        description: 'Read a 1-based inclusive line range from a text file. Files inside the open workspace use a workspace-relative path; an external file the user referenced in the input is readable with its ext- alias path exactly as a reference pointer printed it. This is read-only and is preferred for large files or targeted inspection.',
+        description: 'Read a 1-based inclusive line range from a text file. Files inside the open workspace use a workspace-relative path; an external or staged file the user explicitly referenced or selected in the input is readable with its ext- alias path exactly as a reference pointer printed it, or its absolute/file URI path, even when no workspace is open. This is read-only, streams without loading the whole file, and is preferred for large files or targeted inspection.',
         strict: true,
         parameters: {
           type: 'object',
           properties: {
             path: {
               type: 'string',
-              description: 'Workspace-relative path from search/list tools, or an absolute/file URI path that still points inside the current workspace.'
+                description: 'Path from search/list tools, a workspace-relative path, an absolute/file URI path inside the workspace, or an ext- alias/absolute path of an authorized external or staged file.'
             },
             startLine: {
               type: 'number',
@@ -915,14 +917,14 @@ function getRawAgentTools(): DeepSeekFunctionTool[] {
       type: 'function',
       function: {
         name: LIST_WORKSPACE_DIRECTORY_TOOL_NAME,
-        description: 'List files and subdirectories under a directory inside the currently open VS Code workspace. This is read-only and skips common dependency, build, coverage, and VCS directories.',
+        description: 'List files and subdirectories under a directory inside the currently open VS Code workspace, or under an authorized external directory the user referenced or selected in the input (even without an open workspace). This is read-only, does not follow symlinks in external scopes, and skips common dependency, build, coverage, and VCS directories.',
         strict: true,
         parameters: {
           type: 'object',
           properties: {
             path: {
               type: 'string',
-              description: 'Workspace-relative path from a directory reference or keepseek_list_workspace_files, or an absolute/file URI path that still points inside the current workspace.'
+                description: 'Workspace-relative path from a directory reference or keepseek_list_workspace_files, an absolute/file URI path inside the workspace, or an ext- alias/absolute path of an authorized external directory.'
             },
             recursive: {
               type: 'boolean',

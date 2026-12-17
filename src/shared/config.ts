@@ -16,6 +16,8 @@ import {
 export const DEFAULT_DEEPSEEK_BASE_URL = 'https://api.deepseek.com';
 export const DEFAULT_WORKSPACE_TOOL_FILE_LIMIT = 2_000;
 export const DEFAULT_MAX_FILE_BYTES = 200_000;
+export const DEFAULT_MAX_DROPPED_FILE_BYTES = 20_000_000;
+export const MAX_DROPPED_FILE_BYTES = 100_000_000;
 export const DEFAULT_PATCH_MAX_PAYLOAD_BYTES = 1_048_576;
 export const DEFAULT_PATCH_MAX_HUNKS = 256;
 export const DEFAULT_PATCH_MAX_CHANGED_BYTES = 2_097_152;
@@ -163,6 +165,19 @@ export function getConfiguredModels(): KeepseekModel[] {
 
 export function getConfiguredMaxFileBytes(): number {
   return vscode.workspace.getConfiguration(KEEPSEEK_CONFIGURATION_NAMESPACE).get('maxFileBytes', DEFAULT_MAX_FILE_BYTES);
+}
+
+/**
+ * Total bytes a path-less drop may be staged through the Webview -> Host
+ * chunked upload. It is only the staging cap: reference inlining thresholds
+ * and read-tool limits are independent. Over the cap the user is asked to pick
+ * the original file instead, which becomes a path reference.
+ */
+export function getConfiguredMaxDroppedFileBytes(): number {
+  const configured = vscode.workspace
+    .getConfiguration(KEEPSEEK_CONFIGURATION_NAMESPACE)
+    .get<number>('maxDroppedFileBytes', DEFAULT_MAX_DROPPED_FILE_BYTES);
+  return normalizeIntegerInRange(configured, 1, MAX_DROPPED_FILE_BYTES, DEFAULT_MAX_DROPPED_FILE_BYTES);
 }
 
 export function getConfiguredUsagePricingMap(): Record<string, UsageCostRates> {
@@ -569,4 +584,3 @@ function normalizeNonNegativeNumber(value: unknown, fallback: number): number {
   const number = Number(value);
   return Number.isFinite(number) && number >= 0 ? number : fallback;
 }
-

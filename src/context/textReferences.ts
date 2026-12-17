@@ -62,10 +62,33 @@ export function sanitizeDroppedFileName(name: string): string {
   const baseName = rawName.split(/[\\/]+/u).pop() || 'dropped-file';
   const invalidCharacters = new Set(['<', '>', ':', '"', '/', '\\', '|', '?', '*']);
   const safeCharacters = Array.from(baseName, (character) => {
-    const code = character.charCodeAt(0);
-    return code < 32 || invalidCharacters.has(character) ? '_' : character;
+    const code = character.codePointAt(0) ?? 0;
+    return code < 32 || code === 127 || invalidCharacters.has(character) ? '_' : character;
   }).join('');
-  const sanitized = safeCharacters.replace(/^\.+$/u, 'dropped-file').slice(0, 160);
+  // Windows drops trailing dots/spaces and refuses device names such as CON or
+  // NUL (also with an extension). Apply those rules to every platform's staged
+  // copy so a session created on one OS stays usable on another.
+  const withoutTrailing = safeCharacters.replace(/[. ]+$/u, '');
+  if (!withoutTrailing || /^\.+$/u.test(withoutTrailing)) {
+    return 'dropped-file';
+  }
+  const lastDot = withoutTrailing.lastIndexOf('.');
+  const hasShortExtension = lastDot > 0 && Array.from(withoutTrailing.slice(lastDot)).length <= 25;
+  let stem = hasShortExtension ? withoutTrailing.slice(0, lastDot) : withoutTrailing;
+  const extension = hasShortExtension ? withoutTrailing.slice(lastDot) : '';
+  if (/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/iu.test(stem)) {
+    stem = `_${stem}`;
+  }
+  // Limit by Unicode code points so a surrogate pair is never split.
+  const maxStemChars = Math.max(1, 120 - Array.from(extension).length);
+  stem = Array.from(stem).slice(0, maxStemChars).join('').replace(/[. ]+$/u, '');
+  if (!stem) {
+    stem = 'dropped-file';
+  }
+  if (/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/iu.test(stem)) {
+    stem = `_${stem}`;
+  }
+  const sanitized = `${stem}${extension}`;
   return sanitized || 'dropped-file';
 }
 

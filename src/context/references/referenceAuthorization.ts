@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { realpath } from 'node:fs/promises';
+import { lstat, realpath } from 'node:fs/promises';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 
@@ -61,15 +61,46 @@ export async function isExternalReadAuthorized(
     return false;
   }
   if (grants.files.has(uri.toString())) {
-    return true;
-  }
-  if (!grants.roots.size) {
-    return false;
+    // An exact-file grant is never a directory grant. Re-check the actual
+    // entry: a path that turned into a directory, a link, or vanished must not
+    // silently become a listing/search root through the files set.
+    try {
+      const info = await lstat(uri.fsPath);
+      if (info.isFile() && !info.isSymbolicLink()) {
+        return true;
+      }
+    } catch {
+      // Fall through to the canonical checks below; a vanished path grants nothing.
+    }
   }
 
   // 目标必须能被真实解析：不存在或无法 canonical 化的路径不构成授权。
   const canonical = await canonicalPathOf(uri.fsPath);
   if (!canonical) {
+    return false;
+  }
+
+  // Exact-file grants are compared on the canonical path too. This keeps a
+  // Windows/macOS case variation of the same regular file usable while still
+  // refusing a symlink alias: a granted path that is itself a link never
+  // authorizes its target, and Linux remains case-sensitive by path identity.
+  if (grants.files.size) {
+    for (const value of grants.files) {
+      const filePath = fsPathOf(value);
+      if (!filePath) continue;
+      let info;
+      try {
+        info = await lstat(filePath);
+      } catch {
+        continue;
+      }
+      if (!info.isFile() || info.isSymbolicLink()) continue;
+      if (await canonicalPathOf(filePath) === canonical) {
+        return true;
+      }
+    }
+  }
+  if (!grants.roots.size) {
     return false;
   }
 

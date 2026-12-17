@@ -323,7 +323,7 @@ export class FileContextStore {
 
 function getConfiguredContextLimits(): ContextLimits {
   const config = vscode.workspace.getConfiguration(KEEPSEEK_CONFIGURATION_NAMESPACE);
-  // maxFileBytes 只保留 IPC 体积语义（webview 拖入副本与图片），不再是上下文文件的阈值。
+  // maxFileBytes 只保留图片与文本选择快照的 IPC 体积语义，不再是上下文文件的阈值。
   const defaults = resolveReferenceInlineLimits();
   return {
     fileChars: defaults.contextFileChars,

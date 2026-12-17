@@ -1,10 +1,10 @@
-import { KEEPSEEK_CONFIGURATION_NAMESPACE } from '../../shared/identity';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { DEFAULT_KEEPSEEK_LANGUAGE, normalizeKeepseekLanguage, type KeepseekLanguage } from '../../shared/i18n';
 import { getMarkdownFence, getMarkdownLanguage } from '../../shared/markdown';
 import { isReadableTextContent, shouldSkipTextUri } from '../../shared/textFileGuards';
+import { BoundedTextFileError, streamTextFileLines } from './boundedTextFile';
 import { hasUnsafeReferenceTargetCharacters, isInsideMarkdownFence, isStandaloneReferenceLine } from './referenceSyntax';
 import {
   createExternalReadGrants,
@@ -28,6 +28,49 @@ export { isReadableTextContent };
 
 const FILE_REFERENCE_PATTERN = /<([^<>\n]+)>/gu;
 const FILE_REFERENCE_LINE_PATTERN = /^(?<path>.+)#L(?<startLine>\d+)(?:C(?<startColumn>\d+))?(?:-(?:L(?<endLine>\d+))?(?:C(?<endColumn>\d+))?)?$/u;
+/** Safe fallbacks when an older caller did not supply declaration-derived limits. */
+const DEFAULT_REFERENCE_SMALL_FILE_CHARS = 2_000;
+const DEFAULT_REFERENCE_PER_REFERENCE_CHARS = 2_000;
+/** Provider-backed resources cannot stream ranges via Node, so they get a bounded read. */
+const NON_FILE_REFERENCE_READ_MAX_BYTES = 1_000_000;
+/** Hard safety cap on bytes scanned for one reference; hit => honest pointer. */
+const REFERENCE_SCAN_MAX_BYTES = 64 * 1024 * 1024;
+const DEFAULT_REFERENCE_LANGUAGE_BY_EXTENSION: Record<string, string> = {
+  '.bat': 'bat',
+  '.c': 'c',
+  '.cmd': 'bat',
+  '.cpp': 'cpp',
+  '.cs': 'csharp',
+  '.css': 'css',
+  '.go': 'go',
+  '.h': 'c',
+  '.hpp': 'cpp',
+  '.htm': 'html',
+  '.html': 'html',
+  '.ini': 'ini',
+  '.java': 'java',
+  '.js': 'javascript',
+  '.json': 'json',
+  '.jsx': 'javascriptreact',
+  '.kt': 'kotlin',
+  '.md': 'markdown',
+  '.mjs': 'javascript',
+  '.py': 'python',
+  '.rb': 'ruby',
+  '.rs': 'rust',
+  '.sh': 'shellscript',
+  '.sql': 'sql',
+  '.swift': 'swift',
+  '.toml': 'toml',
+  '.ts': 'typescript',
+  '.tsx': 'typescriptreact',
+  '.txt': 'plaintext',
+  '.xml': 'xml',
+  '.yaml': 'yaml',
+  '.yml': 'yaml',
+  '.php': 'php',
+  '.ps1': 'powershell'
+};
 
 export interface PromptFileReference {
   matchStart: number;
@@ -86,8 +129,6 @@ export async function expandFileReferencesInPrompt(prompt: string, options: Expa
   // 阈值与剩余预算都在这一趟固定：T4 要求每条引用的决策在提交时一次完成，
   // 后面的引用不会因为访问顺序看到变化中的值。
   const inlineLimits = normalizeFileReferenceInlineLimits(options.referenceInlineLimits);
-  // T3：字符阈值未接入时，沿用旧的字节上限作为迁移期兜底，保证行为不变。
-  const legacyMaxFileBytes = inlineLimits.smallFileChars === undefined ? getReferenceExpansionMaxBytes() : undefined;
   let remainingInlineChars = inlineLimits.perMessageChars;
   let expandedPrompt = '';
   let cursor = 0;
@@ -102,7 +143,6 @@ export async function expandFileReferencesInPrompt(prompt: string, options: Expa
       smallFileChars: inlineLimits.smallFileChars,
       perReferenceChars: inlineLimits.perReferenceChars,
       perMessageChars: inlineLimits.perMessageChars,
-      legacyMaxFileBytes,
       remainingInlineChars
     });
     if (expansion.kind === 'skip') {
@@ -297,8 +337,6 @@ interface ReferenceExpansionLimits {
   perReferenceChars?: number;
   /** 本消息可内联的总字符数（PER_MESSAGE_CHARS）；未提供表示不设预算。 */
   perMessageChars?: number;
-  /** 迁移期字节兜底；字符阈值接入后为 undefined。 */
-  legacyMaxFileBytes?: number;
   remainingInlineChars?: number;
 }
 
@@ -341,23 +379,22 @@ async function expandPromptFileReference(
     }
 
     // 字节只用于无行范围引用的廉价预筛：命中即出指针，不打开文档。
-    if (reference.startLine <= 0) {
-      if (limits.smallFileChars !== undefined) {
-        if (stat.size > limits.smallFileChars * 4) {
-          return pointer(getPassthroughThresholdReason(limits.language, limits.smallFileChars));
-        }
-      } else if (limits.legacyMaxFileBytes !== undefined && stat.size > limits.legacyMaxFileBytes) {
-        return pointer(getFileSizeReason(limits.language, limits.legacyMaxFileBytes));
-      }
+    const smallFileChars = limits.smallFileChars ?? DEFAULT_REFERENCE_SMALL_FILE_CHARS;
+    const perReferenceChars = limits.perReferenceChars ?? DEFAULT_REFERENCE_PER_REFERENCE_CHARS;
+    if (reference.startLine <= 0 && stat.size > smallFileChars * 4) {
+      return pointer(getPassthroughThresholdReason(limits.language, smallFileChars));
     }
 
-    const document = await vscode.workspace.openTextDocument(reference.uri);
-    const content = getReferenceDocumentText(document, reference.startLine, reference.endLine, reference.startColumn, reference.endColumn);
+    // Stream only the requested lines (or the prefix needed to prove the
+    // threshold). A line-range reference on a huge file never opens the whole
+    // document and never materializes the rest of the file.
+    const read = await readReferenceContent(reference, limits, smallFileChars, perReferenceChars);
+    if (read.kind === 'oversize') {
+      return pointer(read.reason);
+    }
+    const content = read.content;
     if (!isReadableTextContent(content)) {
       return pointer(getUnreadableContentReason(limits.language));
-    }
-    if (limits.legacyMaxFileBytes !== undefined && getTextByteLength(content) > limits.legacyMaxFileBytes) {
-      return pointer(getFileSizeReason(limits.language, limits.legacyMaxFileBytes));
     }
 
     // One reference is either inlined in full or described by a pointer. A
@@ -380,15 +417,165 @@ async function expandPromptFileReference(
       text: formatExpandedFileReference({
         heading: prompt.slice(reference.replacementStart, reference.matchEnd).trim(),
         content,
-        languageId: getMarkdownLanguage(document.languageId)
+        languageId: getMarkdownLanguage(getReferenceLanguageId(reference.uri))
       }),
       inlineChars
     };
-  } catch {
+  } catch (error) {
+    if (error instanceof BoundedTextFileError) {
+      if (error.code === 'too_large') {
+        return pointer(getResourceReadLimitReason(limits.language, reference.uri.scheme));
+      }
+      if (error.code === 'binary' || error.code === 'unreadable') {
+        return pointer(getUnreadableContentReason(limits.language));
+      }
+    }
     // Unknown target or provider failure: keep the user's own text rather than
     // pointing at a file that could not even be stat'ed.
     return SKIP_REFERENCE_EXPANSION;
   }
+}
+
+type ReferenceContentRead =
+  | { kind: 'content'; content: string }
+  | { kind: 'oversize'; reason: ReferencePointerReason };
+
+async function readReferenceContent(
+  reference: PromptFileReference,
+  limits: ReferenceExpansionLimits,
+  smallFileChars: number,
+  perReferenceChars: number
+): Promise<ReferenceContentRead> {
+  const lineRange = reference.startLine > 0;
+  const primaryLimit = lineRange ? perReferenceChars : smallFileChars;
+  const remaining = limits.remainingInlineChars;
+  const hardLimit = remaining === undefined ? primaryLimit : Math.min(primaryLimit, remaining);
+  const oversizeReason = (length: number): ReferencePointerReason => {
+    if (length > primaryLimit) {
+      return lineRange
+        ? getPerReferenceThresholdReason(limits.language, perReferenceChars)
+        : getPassthroughThresholdReason(limits.language, smallFileChars);
+    }
+    return getInlineBudgetReason(limits.language, remaining ?? 0, limits.perMessageChars);
+  };
+  const readOptions = {
+    label: getUriFileName(reference.uri),
+    language: limits.language,
+    maxReadBytes: reference.uri.scheme === 'file' ? undefined : NON_FILE_REFERENCE_READ_MAX_BYTES,
+    maxStreamBytes: REFERENCE_SCAN_MAX_BYTES
+  };
+
+  if (!lineRange) {
+    let content = '';
+    let hasLines = false;
+    let exceeded = false;
+    const stream = await streamTextFileLines(reference.uri, readOptions, (line) => {
+      content = hasLines ? `${content}\n${line}` : line;
+      hasLines = true;
+      if (content.length > hardLimit) {
+        exceeded = true;
+        return false;
+      }
+      return undefined;
+    });
+    if (exceeded) {
+      return { kind: 'oversize', reason: oversizeReason(content.length) };
+    }
+    if (stream.stoppedEarly) {
+      return { kind: 'oversize', reason: getResourceReadLimitReason(limits.language, reference.uri.scheme) };
+    }
+    return { kind: 'content', content };
+  }
+
+  const collected: Array<{ lineNumber: number; text: string }> = [];
+  let lastLine = '';
+  let hasLastLine = false;
+  let content = '';
+  let hasPiece = false;
+  let exceeded = false;
+  const stream = await streamTextFileLines(reference.uri, readOptions, (line, lineNumber) => {
+    lastLine = line;
+    hasLastLine = true;
+    if (lineNumber < reference.startLine) {
+      return undefined;
+    }
+    if (lineNumber > reference.endLine) {
+      return false;
+    }
+    collected.push({ lineNumber, text: line });
+    const piece = referenceRangeLinePiece(reference, line, lineNumber);
+    content = hasPiece ? `${content}\n${piece}` : piece;
+    hasPiece = true;
+    if (content.length > hardLimit) {
+      exceeded = true;
+      return false;
+    }
+    return undefined;
+  });
+  if (exceeded) {
+    return { kind: 'oversize', reason: oversizeReason(content.length) };
+  }
+  if (stream.stoppedEarly && (collected[collected.length - 1]?.lineNumber ?? 0) < reference.endLine) {
+    return { kind: 'oversize', reason: getResourceReadLimitReason(limits.language, reference.uri.scheme) };
+  }
+  if (!collected.length) {
+    if (!hasLastLine) {
+      return { kind: 'content', content: '' };
+    }
+    // VS Code clamps a start line beyond EOF to the last line. Reproduce that
+    // without opening the document, using the last line the stream observed.
+    const startColumn = reference.startColumn > 0 ? clampColumn(reference.startColumn - 1, lastLine.length) : 0;
+    const endColumn = reference.endColumn > 0 ? clampColumn(reference.endColumn - 1, lastLine.length) : lastLine.length;
+    const suffix = lastLine.slice(startColumn, endColumn);
+    return suffix.length > hardLimit
+      ? { kind: 'oversize', reason: oversizeReason(suffix.length) }
+      : { kind: 'content', content: suffix };
+  }
+  const finalContent = buildReferenceRangeContent(reference, collected, stream.stoppedEarly);
+  return finalContent.length > hardLimit
+    ? { kind: 'oversize', reason: oversizeReason(finalContent.length) }
+    : { kind: 'content', content: finalContent };
+}
+
+function referenceRangeLinePiece(reference: PromptFileReference, line: string, lineNumber: number): string {
+  const startColumn = reference.startColumn > 0 ? clampColumn(reference.startColumn - 1, line.length) : 0;
+  const endColumn = reference.endColumn > 0 ? clampColumn(reference.endColumn - 1, line.length) : line.length;
+  if (lineNumber === reference.startLine && lineNumber === reference.endLine) {
+    return line.slice(startColumn, Math.max(startColumn, endColumn));
+  }
+  if (lineNumber === reference.startLine) {
+    return line.slice(startColumn);
+  }
+  if (lineNumber === reference.endLine) {
+    return line.slice(0, endColumn);
+  }
+  return line;
+}
+
+function buildReferenceRangeContent(
+  reference: PromptFileReference,
+  collected: Array<{ lineNumber: number; text: string }>,
+  stoppedEarly: boolean
+): string {
+  const pieces: string[] = [];
+  for (const entry of collected) {
+    let piece = entry.text;
+    const startColumn = reference.startColumn > 0 ? clampColumn(reference.startColumn - 1, piece.length) : 0;
+    const endColumn = reference.endColumn > 0 ? clampColumn(reference.endColumn - 1, piece.length) : piece.length;
+    if (entry.lineNumber === reference.startLine) {
+      piece = piece.slice(startColumn);
+    }
+    if (entry.lineNumber === reference.endLine) {
+      const length = Math.max(0, endColumn - (entry.lineNumber === reference.startLine ? startColumn : 0));
+      piece = piece.slice(0, length);
+    } else if (!stoppedEarly && entry === collected[collected.length - 1] && reference.endColumn > 0) {
+      // The stream reached EOF before the requested end line: VS Code clamps the
+      // end position onto this last existing line and still applies the column.
+      piece = piece.slice(0, Math.max(0, endColumn - (entry.lineNumber === reference.startLine ? startColumn : 0)));
+    }
+    pieces.push(piece);
+  }
+  return pieces.join('\n');
 }
 
 /**
@@ -433,6 +620,8 @@ interface ReferencePointerReason {
   text: string;
   /** True when the reason itself already states the budget in force. */
   statesBudget: boolean;
+  /** False when no read/search example can be executed for this target. */
+  executable?: boolean;
 }
 
 /**
@@ -465,12 +654,20 @@ function formatReferencePointer(input: {
   const readExample = location
     ? `keepseek_read_workspace_file_range({ path: "${location}", startLine: 1, endLine: 200 })`
     : 'keepseek_read_workspace_file';
-  const browseExample = location
-    ? `keepseek_list_workspace_directory({ path: "${location}", recursive: false, maxFiles: 100 })`
-    : 'keepseek_list_workspace_directory';
+  // A file pointer's location is a file, not a directory: browsing it as a
+  // directory would be a call the tool must reject. Search with the same path,
+  // however, is executable and is the fastest way to locate a section.
+  const searchExample = location
+    ? `keepseek_search_workspace({ query: "keyword", path: "${location}" })`
+    : 'keepseek_search_workspace';
+  if (input.reason.executable === false) {
+    return input.language === 'en'
+      ? `[reference not inlined] ${heading}${locationClause} (reason: ${reason}).`
+      : `[引用未内联] ${heading}${locationClause}（原因：${reason}）。`;
+  }
   return input.language === 'en'
-    ? `[reference not inlined] ${heading}${locationClause} (reason: ${reason}). Read it with ${readExample}; browse a directory with ${browseExample}.`
-    : `[引用未内联] ${heading}${locationClause}（原因：${reason}）。读取示例 ${readExample}；浏览目录示例 ${browseExample}。`;
+    ? `[reference not inlined] ${heading}${locationClause} (reason: ${reason}). Read it with ${readExample}; locate sections with ${searchExample}.`
+    : `[引用未内联] ${heading}${locationClause}（原因：${reason}）。读取示例 ${readExample}；定位章节可搜索 ${searchExample}。`;
 }
 
 function formatReferenceLabel(reference: PromptFileReference, language: KeepseekLanguage): string {
@@ -570,7 +767,8 @@ function getUnauthorizedReferenceReason(language: KeepseekLanguage): ReferencePo
     text: language === 'en'
       ? 'this external path has no read authorization; reference it again in the input first'
       : '该外部路径没有读取授权，需要重新引用后才能读取',
-    statesBudget: false
+    statesBudget: false,
+    executable: false
   };
 }
 
@@ -610,22 +808,24 @@ function normalizeLimitValue(value: number | undefined): number | undefined {
 function getUnsupportedTypeReason(language: KeepseekLanguage): ReferencePointerReason {
   return {
     text: language === 'en' ? 'this file type is outside the inlineable text set' : '该文件类型不在可内联的文本范围内',
-    statesBudget: false
+    statesBudget: false,
+    executable: false
   };
 }
 
 function getUnreadableContentReason(language: KeepseekLanguage): ReferencePointerReason {
   return {
     text: language === 'en' ? 'the content is not readable text' : '内容不是可读文本',
-    statesBudget: false
+    statesBudget: false,
+    executable: false
   };
 }
 
-function getFileSizeReason(language: KeepseekLanguage, maxFileBytes: number): ReferencePointerReason {
+function getResourceReadLimitReason(language: KeepseekLanguage, scheme: string): ReferencePointerReason {
   return {
     text: language === 'en'
-      ? `the file exceeds the per-file inline limit of ${formatInlineCount(maxFileBytes)} bytes`
-      : `超过单文件内联上限 ${formatInlineCount(maxFileBytes)} 字节`,
+      ? `the ${scheme} resource exceeds the safe bounded read limit`
+      : `${scheme} 资源超过安全的有界读取上限`,
     statesBudget: false
   };
 }
@@ -673,16 +873,30 @@ function isLineBreak(value: string): boolean {
   return value === '\n' || value === '\r';
 }
 
-function getTextByteLength(content: string): number {
-  return new TextEncoder().encode(content).byteLength;
-}
-
-function getReferenceExpansionMaxBytes(): number {
-  return vscode.workspace.getConfiguration(KEEPSEEK_CONFIGURATION_NAMESPACE).get('maxFileBytes', 200_000);
-}
-
 export function getUriFileName(uri: vscode.Uri): string {
   return path.basename(uri.fsPath || uri.path) || uri.fsPath || uri.path || 'file';
+}
+
+/**
+ * Language id for a reference fence without opening a full document.
+ *
+ * An already-open editor buffer is authoritative; otherwise a small extension
+ * map and `plaintext` are enough to label the fence. `openTextDocument` would
+ * load an arbitrarily large file just to pick a Markdown tag.
+ */
+export function getReferenceLanguageId(uri: vscode.Uri): string {
+  const uriKey = uri.toString();
+  const openDocument = vscode.workspace.textDocuments.find((document) => {
+    if (document.uri.toString() === uriKey) {
+      return true;
+    }
+    return uri.scheme === 'file' && document.uri.scheme === 'file' && document.uri.fsPath === uri.fsPath;
+  });
+  if (openDocument) {
+    return openDocument.languageId;
+  }
+  const extension = path.extname(uri.fsPath || uri.path).toLowerCase();
+  return DEFAULT_REFERENCE_LANGUAGE_BY_EXTENSION[extension] ?? 'plaintext';
 }
 
 export function formatReferenceLineLabel(

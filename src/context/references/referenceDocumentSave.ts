@@ -4,9 +4,10 @@ import * as vscode from 'vscode';
  * Saves the editor buffer behind a composer reference when the reference is
  * inserted into the composer or submitted.
  *
- * Reference expansion reads the open document buffer (`openTextDocument().getText()`),
- * which can be dirty while disk still holds the old bytes. Saving here keeps the
- * two in step and avoids a later Apply/command tripping over a dirty editor.
+ * Reference expansion streams the on-disk bytes without opening the whole
+ * document, and a dirty editor buffer can differ from disk. Saving here keeps
+ * the two in step and avoids expansion or a later Apply/command reading stale
+ * bytes or tripping over a dirty editor.
  *
  * This writes the user's own buffer, not model output: it never goes through
  * DraftEdit/ChangeSet, approval, or a project write lease. The conditions below

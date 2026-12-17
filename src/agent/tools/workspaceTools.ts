@@ -1,9 +1,8 @@
 import { createHash } from 'node:crypto';
-import { stat, realpath } from 'node:fs/promises';
+import { readdir, realpath, stat } from 'node:fs/promises';
 import { hashApprovalValue } from '../../approvals/approvalReviewHash';
-import { assertOperationPath } from '../../approvals/authorization/protectedTargets';
+import { assertOperationPath, isProtectedOperationPath } from '../../approvals/authorization/protectedTargets';
 import { findCanonicalWorkspaceFolder } from '../../approvals/authorization/pathScope';
-import { createReadStream } from 'node:fs';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { getConfiguredWorkspaceReadMaxBytes, getConfiguredWorkspaceToolFileLimit } from '../../shared/config';
@@ -11,7 +10,6 @@ import { formatBytes } from '../../shared/format';
 import { isReadableTextContent, shouldSkipTextUri } from '../../shared/textFileGuards';
 import type { KeepseekLanguage } from '../../shared/i18n';
 import {
-  getWorkspaceResourcePath,
   listWorkspaceDirectoryEntries,
   SKIPPED_WORKSPACE_DIRECTORY_NAMES,
   WORKSPACE_DIRECTORY_GLOB_EXCLUDE
@@ -19,10 +17,14 @@ import {
 import {
   createExternalReadGrants,
   getExternalReadAlias,
+  getExternalReadAliasPath,
   isExternalReadAuthorized,
+  isPathInside,
   parseExternalReadAlias,
   type ExternalReadGrants
 } from '../../context/references/referenceAuthorization';
+import { BoundedTextFileError, readBoundedLineRange, streamTextFileLines } from '../../context/references/boundedTextFile';
+import { getReferenceLanguageId } from '../../context/references/fileReference';
 import { READ_WORKSPACE_FILE_RANGE_TOOL_NAME } from '../protocol';
 import { stableWorkspaceRootId } from '../subagents/pathScope';
 
@@ -36,12 +38,12 @@ const SEARCH_LINE_MAX_CHARS = 500;
 const SEARCH_CONTEXT_MAX_BYTES = 32_000;
 const SEARCH_RESULT_TOTAL_CHAR_LIMIT = 60_000;
 const SEARCH_FALLBACK_MAX_READ_BYTES = 1_000_000;
+const SEARCH_MAX_SCANNED_BYTES = 64 * 1024 * 1024;
+const SEARCH_MAX_SCAN_DURATION_MS = 20_000;
 const MAX_SEARCH_QUERY_CHARS = 1_000;
 const DEFAULT_RANGE_READ_MAX_BYTES = 64_000;
 const MAX_RANGE_READ_MAX_BYTES = 200_000;
 const MAX_RANGE_READ_LINES = 5_000;
-const STREAM_READ_CHUNK_BYTES = 64 * 1024;
-const READABILITY_SAMPLE_CHARS = 8192;
 const BINARY_PREFIX_BYTES = 4096;
 
 export interface WorkspaceSearchInput {
@@ -97,6 +99,8 @@ interface WorkspaceTextSearchApi {
 interface WorkspaceSearchScope {
   include?: vscode.GlobPattern;
   filterUri?: vscode.Uri;
+  /** Authorized external/staged files or directories searched by the bounded engine. */
+  externalTargets?: vscode.Uri[];
 }
 
 interface WorkspaceSearchHit {
@@ -118,6 +122,15 @@ interface WorkspaceSearchCollection {
   engine: 'vscode' | 'fallback';
   candidateFilesTruncated: boolean;
   skippedFiles: WorkspaceSearchSkippedFiles;
+}
+
+interface StreamingSearchState {
+  hits: WorkspaceSearchHit[];
+  truncated: boolean;
+  candidateFilesTruncated: boolean;
+  skippedFiles: WorkspaceSearchSkippedFiles;
+  scannedBytes: number;
+  startedAt: number;
 }
 
 interface WorkspaceSearchLine {
@@ -153,21 +166,6 @@ interface WorkspaceRangeReadData {
   nextStartLine?: number;
   sizeBytes?: number;
 }
-
-type InternalRangeReadData = Omit<
-  WorkspaceRangeReadData,
-  | 'path'
-  | 'uri'
-  | 'languageId'
-  | 'requestedStartLine'
-  | 'requestedEndLine'
-  | 'hasMore'
-  | 'nextStartLine'
-  | 'sizeBytes'
->;
-type TextEncoderLike = {
-  encode(input?: string): Uint8Array;
-};
 
 export interface ExternalReadScope {
   uri: string;
@@ -236,7 +234,6 @@ export class WorkspaceToolService implements WorkspaceToolAdapter {
 
   public async inspectExternalRead(rawPath: string): Promise<ExternalReadScope | undefined> {
     const folders = vscode.workspace.workspaceFolders ?? [];
-    if (!folders.length) return undefined;
     const uri = this.resolveWorkspaceFileUriCandidate(rawPath, folders);
     const inside = this.isUriInsideWorkspace(uri);
     if (uri.scheme !== 'file') {
@@ -249,7 +246,12 @@ export class WorkspaceToolService implements WorkspaceToolAdapter {
     const authorized = this.userReadOnce === uri.toString() || await isExternalReadAuthorized(grants, uri);
     if (!inside) assertOperationPath(uri.fsPath);
     // Avoid even statting an unauthorized external reference.
-    if (!inside && !authorized) return { uri: uri.toString(), canonicalUri: uri.toString(), authorized: false, fingerprint: '' };
+    if (!inside && !authorized) {
+      if (grants.files.has(uri.toString())) {
+        throw new Error('The referenced external file no longer exists or is not a regular file. / 引用的外部文件已不存在或不再是普通文件。');
+      }
+      return { uri: uri.toString(), canonicalUri: uri.toString(), authorized: false, fingerprint: '' };
+    }
     const canonical = await realpath(uri.fsPath).catch((error: NodeJS.ErrnoException) => {
       if (inside && error.code === 'ENOENT') return undefined;
       throw error;
@@ -369,20 +371,27 @@ export class WorkspaceToolService implements WorkspaceToolAdapter {
     const requestedLimit = normalizeDirectoryListLimit(maxFiles, 100);
     const limit = Math.min(configuredLimit, requestedLimit);
     const includeWorkspaceFolder = (vscode.workspace.workspaceFolders?.length ?? 0) > 1;
+    const external = !vscode.workspace.getWorkspaceFolder(uri);
     const listing = await listWorkspaceDirectoryEntries(uri, {
       recursive,
       maxEntries: limit,
       maxDepth: 8,
-      includeWorkspaceFolder
+      includeWorkspaceFolder,
+      skipSymbolicLinks: external,
+      validateDirectory: external ? (child) => this.isExternalReadFullyAuthorized(child) : undefined,
+      formatPath: external ? (child, defaultPath) => this.getLabel(child) || defaultPath : undefined
     });
 
+    const entries = external
+      ? listing.entries.map((entry) => ({ ...entry, uri: entry.path }))
+      : listing.entries;
     return JSON.stringify({
       ok: true,
-      path: getWorkspaceResourcePath(uri, includeWorkspaceFolder),
-      uri: uri.toString(),
+      path: this.getLabel(uri),
+      uri: this.getResultUri(uri),
       recursive,
-      entries: listing.entries,
-      count: listing.entries.length,
+      entries,
+      count: entries.length,
       limit,
       truncated: listing.truncated,
       excluded: WORKSPACE_TOOL_EXCLUDED_DIRECTORIES
@@ -395,16 +404,6 @@ export class WorkspaceToolService implements WorkspaceToolAdapter {
     options: WorkspaceSearchExecutionOptions = {}
   ): Promise<string> {
     this.throwIfSearchStopped(options, language);
-    const folders = vscode.workspace.workspaceFolders ?? [];
-    if (!folders.length) {
-      return JSON.stringify({
-        ok: false,
-        error: language === 'en'
-          ? 'Open a workspace before searching project files.'
-          : '请先打开一个工作区，再搜索工程文件。'
-      });
-    }
-
     const query = input.query.trim();
     if (!query) {
       return JSON.stringify({
@@ -540,11 +539,11 @@ export class WorkspaceToolService implements WorkspaceToolAdapter {
       });
     }
 
-    const languageId = await this.detectLanguageId(uri);
+    const languageId = this.detectLanguageId(uri);
     return JSON.stringify({
       ok: true,
       path: this.getLabel(uri),
-      uri: uri.toString(),
+      uri: this.getResultUri(uri),
       languageId,
       sizeBytes: encodedSize,
       size: formatBytes(encodedSize),
@@ -595,7 +594,22 @@ export class WorkspaceToolService implements WorkspaceToolAdapter {
     if (vscode.workspace.getWorkspaceFolder(uri)) {
       return vscode.workspace.asRelativePath(uri, (vscode.workspace.workspaceFolders?.length ?? 0) > 1);
     }
-    return uri.fsPath;
+    if (uri.scheme === 'file') {
+      // External authorized files and directories use the same stable ext-
+      // alias path a pointer prints, so any tool result can be passed straight
+      // back as a path argument. In particular a staged drop gets its own
+      // single-file alias instead of advertising the internal storage tree.
+      return getExternalReadAliasPath(uri, this.authorizedExternalReadRoots) ?? uri.fsPath;
+    }
+    return uri.fsPath || uri.toString();
+  }
+
+  /** Result `uri` is safe for prompt/evidence: external paths use the alias label. */
+  private getResultUri(uri: vscode.Uri): string {
+    if (!vscode.workspace.getWorkspaceFolder(uri)) {
+      return this.getLabel(uri);
+    }
+    return uri.toString();
   }
 
   private async collectSearchHits(
@@ -606,6 +620,9 @@ export class WorkspaceToolService implements WorkspaceToolAdapter {
     options: WorkspaceSearchExecutionOptions
   ): Promise<WorkspaceSearchCollection> {
     this.throwIfSearchStopped(options, language);
+    if (scope.externalTargets?.length) {
+      return await this.collectExternalSearchHits(input, scope.externalTargets, limit, language, options);
+    }
     const textSearchApi = vscode.workspace as unknown as WorkspaceTextSearchApi;
     if (typeof textSearchApi.findTextInFiles === 'function') {
       try {
@@ -693,77 +710,301 @@ export class WorkspaceToolService implements WorkspaceToolAdapter {
     const foundUris = await vscode.workspace.findFiles(include, WORKSPACE_TOOL_GLOB_EXCLUDE, candidateLimit + 1);
     const candidateFilesTruncated = foundUris.length > candidateLimit;
     const uris = candidateFilesTruncated ? foundUris.slice(0, candidateLimit) : foundUris;
-    const hits: WorkspaceSearchHit[] = [];
-    let truncated = false;
-    const skippedFiles = createEmptySearchSkippedFiles();
+    const state: StreamingSearchState = {
+      hits: [],
+      truncated: false,
+      candidateFilesTruncated: false,
+      skippedFiles: createEmptySearchSkippedFiles(),
+      scannedBytes: 0,
+      startedAt: Date.now()
+    };
     const matcher = createSearchMatcher(input.query, input.isRegex === true, input.matchCase === true);
 
     for (const uri of uris.sort((left, right) => this.getLabel(left).localeCompare(this.getLabel(right), undefined, { sensitivity: 'base' }))) {
       this.throwIfSearchStopped(options, language);
-      if (hits.length >= limit) {
-        truncated = true;
+      if (state.hits.length >= limit || this.searchScanBudgetReached(state)) {
+        state.truncated = true;
         break;
       }
       if (!this.canUseSearchUri(uri, scope.filterUri) || shouldSkipTextUri(uri)) {
-        skippedFiles.unsupported += 1;
+        state.skippedFiles.unsupported += 1;
         continue;
       }
-
-      try {
-        const stat = await vscode.workspace.fs.stat(uri);
-        if (stat.type !== vscode.FileType.File) {
-          skippedFiles.unsupported += 1;
-          continue;
-        }
-        if (stat.size > SEARCH_FALLBACK_MAX_READ_BYTES) {
-          skippedFiles.oversized += 1;
-          continue;
-        }
-        const bytes = await vscode.workspace.fs.readFile(uri);
-        const content = this.decodeWorkspaceText(bytes, uri, language).replace(/\r\n?/gu, '\n');
-        const lines = content.split('\n');
-        for (let index = 0; index < lines.length && hits.length < limit; index += 1) {
-          this.throwIfSearchStopped(options, language);
-          matcher.lastIndex = 0;
-          let match = matcher.exec(lines[index] ?? '');
-          while (match && hits.length < limit) {
-            const startCharacter = match.index;
-            const endCharacter = startCharacter + Math.max(match[0].length, 1);
-            hits.push({
-              uri,
-              range: new vscode.Range(index, startCharacter, index, endCharacter),
-              previewText: lines[index],
-              sourceLines: lines
-            });
-            if (!matcher.global) {
-              break;
-            }
-            if (match[0].length === 0) {
-              matcher.lastIndex += 1;
-            }
-            match = matcher.exec(lines[index] ?? '');
-          }
-        }
-      } catch (error) {
-        if (isSearchStopped(error)) {
-          throw error;
-        }
-        skippedFiles.unreadable += 1;
-        // Skip files that cannot be read safely by the fallback search path.
-      }
+      await this.scanFileWithStreamingMatcher(uri, matcher, limit, language, options, state);
     }
 
     return {
-      hits,
-      truncated: truncated || hits.length >= limit || candidateFilesTruncated,
+      hits: state.hits,
+      truncated: state.truncated || state.hits.length >= limit || candidateFilesTruncated,
       engine: 'fallback',
       candidateFilesTruncated,
-      skippedFiles
+      skippedFiles: state.skippedFiles
     };
+  }
+
+  private searchScanBudgetReached(state: StreamingSearchState): boolean {
+    return state.scannedBytes >= SEARCH_MAX_SCANNED_BYTES
+      || Date.now() - state.startedAt >= SEARCH_MAX_SCAN_DURATION_MS;
+  }
+
+  /**
+   * Bounded line-by-line matching. File size alone never skips a file; the
+   * shared byte budget, the hit limit and the run deadline are the limits.
+   */
+  private async scanFileWithStreamingMatcher(
+    uri: vscode.Uri,
+    matcher: RegExp,
+    limit: number,
+    language: KeepseekLanguage,
+    options: WorkspaceSearchExecutionOptions,
+    state: StreamingSearchState,
+    verify?: (uri: vscode.Uri) => Promise<boolean>
+  ): Promise<void> {
+    if (shouldSkipTextUri(uri)) {
+      state.skippedFiles.unsupported += 1;
+      return;
+    }
+    if (verify && !await verify(uri)) {
+      state.skippedFiles.unreadable += 1;
+      return;
+    }
+    const maxStreamBytes = Math.max(1, SEARCH_MAX_SCANNED_BYTES - state.scannedBytes);
+    try {
+      const stream = await streamTextFileLines(uri, {
+        label: this.getLabel(uri),
+        language,
+        maxReadBytes: uri.scheme === 'file' ? undefined : SEARCH_FALLBACK_MAX_READ_BYTES,
+        maxStreamBytes
+      }, (line, lineNumber) => {
+        this.throwIfSearchStopped(options, language);
+        if (state.hits.length >= limit || this.searchScanBudgetReached(state)) {
+          return false;
+        }
+        state.scannedBytes += this.encoder.encode(line).byteLength + 1;
+        matcher.lastIndex = 0;
+        let match = matcher.exec(line);
+        while (match && state.hits.length < limit) {
+          const startCharacter = match.index;
+          const endCharacter = startCharacter + Math.max(match[0].length, 1);
+          state.hits.push({
+            uri,
+            range: new vscode.Range(lineNumber - 1, startCharacter, lineNumber - 1, endCharacter),
+            previewText: line
+          });
+          if (!matcher.global) {
+            break;
+          }
+          if (match[0].length === 0) {
+            matcher.lastIndex += 1;
+          }
+          match = matcher.exec(line);
+        }
+        return undefined;
+      });
+      if (stream.stoppedEarly || state.hits.length >= limit) {
+        state.truncated = true;
+      }
+    } catch (error) {
+      if (isSearchStopped(error)) {
+        throw error;
+      }
+      if (error instanceof BoundedTextFileError) {
+        if (error.code === 'too_large') {
+          state.skippedFiles.oversized += 1;
+        } else if (error.code === 'not_file') {
+          state.skippedFiles.unsupported += 1;
+        } else {
+          state.skippedFiles.unreadable += 1;
+        }
+      } else {
+        state.skippedFiles.unreadable += 1;
+      }
+    }
+  }
+
+  private async isExternalReadFullyAuthorized(uri: vscode.Uri): Promise<boolean> {
+    if (uri.scheme !== 'file') {
+      return false;
+    }
+    if (isProtectedOperationPath(uri.fsPath)) {
+      return false;
+    }
+    const grants = this.getExternalReadGrants();
+    if (!await isExternalReadAuthorized(grants, uri)) {
+      return false;
+    }
+    const canonical = await realpath(uri.fsPath).catch(() => undefined);
+    if (!canonical) {
+      return false;
+    }
+    if (isProtectedOperationPath(canonical)) {
+      return false;
+    }
+    const canonicalUri = vscode.Uri.file(canonical);
+    if (canonicalUri.toString() === uri.toString()) {
+      return true;
+    }
+    return await isExternalReadAuthorized(grants, canonicalUri);
+  }
+
+  private async collectExternalSearchHits(
+    input: WorkspaceSearchInput,
+    targets: vscode.Uri[],
+    limit: number,
+    language: KeepseekLanguage,
+    options: WorkspaceSearchExecutionOptions
+  ): Promise<WorkspaceSearchCollection> {
+    const state: StreamingSearchState = {
+      hits: [],
+      truncated: false,
+      candidateFilesTruncated: false,
+      skippedFiles: createEmptySearchSkippedFiles(),
+      scannedBytes: 0,
+      startedAt: Date.now()
+    };
+    const matcher = createSearchMatcher(input.query, input.isRegex === true, input.matchCase === true);
+    const candidateLimit = getConfiguredWorkspaceToolFileLimit();
+    const candidates: vscode.Uri[] = [];
+    const verify = (uri: vscode.Uri): Promise<boolean> => this.isExternalReadFullyAuthorized(uri);
+    const pushCandidate = (uri: vscode.Uri): boolean => {
+      if (candidates.length >= candidateLimit) {
+        state.candidateFilesTruncated = true;
+        state.truncated = true;
+        return false;
+      }
+      candidates.push(uri);
+      return true;
+    };
+    const walk = async (directoryUri: vscode.Uri): Promise<void> => {
+      let entries: import('node:fs').Dirent[];
+      try {
+        entries = await readdir(directoryUri.fsPath, { withFileTypes: true });
+      } catch {
+        state.skippedFiles.unreadable += 1;
+        return;
+      }
+      entries.sort((left, right) => left.name.localeCompare(right.name, undefined, { sensitivity: 'base' }));
+      for (const entry of entries) {
+        this.throwIfSearchStopped(options, language);
+        if (this.searchScanBudgetReached(state)) {
+          state.truncated = true;
+          return;
+        }
+        if (candidates.length >= candidateLimit) {
+          state.candidateFilesTruncated = true;
+          state.truncated = true;
+          return;
+        }
+        // Never follow a symlink/junction, on any platform. A link that stays
+        // inside the grant is rare enough that skipping it is safer than
+        // reasoning about Windows junction and POSIX link traversal.
+        if (entry.isSymbolicLink()) {
+          continue;
+        }
+        const childUri = vscode.Uri.joinPath(directoryUri, entry.name);
+        if (entry.isDirectory()) {
+          if (SKIPPED_WORKSPACE_DIRECTORY_NAMES.has(entry.name)) {
+            continue;
+          }
+          if (!await verify(childUri)) {
+            continue;
+          }
+          await walk(childUri);
+          continue;
+        }
+        if (entry.isFile() && await verify(childUri)) {
+          if (!pushCandidate(childUri)) {
+            return;
+          }
+        }
+      }
+    };
+    for (const target of targets) {
+      this.throwIfSearchStopped(options, language);
+      if (this.searchScanBudgetReached(state)) {
+        state.truncated = true;
+        break;
+      }
+      if (target.scheme !== 'file') {
+        state.skippedFiles.unsupported += 1;
+        continue;
+      }
+      let info: import('node:fs').Stats;
+      try {
+        info = await stat(target.fsPath);
+      } catch {
+        state.skippedFiles.unreadable += 1;
+        continue;
+      }
+      if (!await verify(target)) {
+        state.skippedFiles.unreadable += 1;
+        continue;
+      }
+      if (info.isFile()) {
+        pushCandidate(target);
+      } else if (info.isDirectory()) {
+        await walk(target);
+      } else {
+        state.skippedFiles.unsupported += 1;
+      }
+    }
+    candidates.sort((left, right) => this.getLabel(left).localeCompare(this.getLabel(right), undefined, { sensitivity: 'base' }));
+    for (const candidate of candidates) {
+      this.throwIfSearchStopped(options, language);
+      if (state.hits.length >= limit || this.searchScanBudgetReached(state)) {
+        state.truncated = true;
+        break;
+      }
+      await this.scanFileWithStreamingMatcher(candidate, matcher, limit, language, options, state, verify);
+    }
+    return {
+      hits: state.hits,
+      truncated: state.truncated || state.hits.length >= limit,
+      engine: 'fallback',
+      candidateFilesTruncated: state.candidateFilesTruncated,
+      skippedFiles: state.skippedFiles
+    };
+  }
+
+  private authorizedExternalSearchTargets(): vscode.Uri[] {
+    const roots: vscode.Uri[] = [];
+    const files: vscode.Uri[] = [];
+    for (const value of this.authorizedExternalReadRoots) {
+      try {
+        const uri = vscode.Uri.parse(value);
+        if (uri.scheme === 'file') roots.push(uri);
+      } catch {
+        // An unparsable grant can never be a search target.
+      }
+    }
+    for (const value of this.authorizedExternalReferenceUris) {
+      try {
+        const uri = vscode.Uri.parse(value);
+        if (uri.scheme === 'file') files.push(uri);
+      } catch {
+        // Skip malformed grants.
+      }
+    }
+    // A file already reachable through an authorized directory is covered by
+    // that subtree and must not be scanned twice.
+    const uniqueFiles = files.filter((file) => !roots.some((root) => isPathInside(root.fsPath, file.fsPath)));
+    const seen = new Set<string>();
+    const targets: vscode.Uri[] = [];
+    for (const uri of [...roots, ...uniqueFiles]) {
+      const key = uri.toString();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      targets.push(uri);
+    }
+    return targets;
   }
 
   private async createSearchResult(hit: WorkspaceSearchHit, language: KeepseekLanguage): Promise<WorkspaceSearchResult | undefined> {
     if (shouldSkipTextUri(hit.uri)) {
+      return undefined;
+    }
+    if (!vscode.workspace.getWorkspaceFolder(hit.uri)
+      && !await this.isExternalReadFullyAuthorized(hit.uri)) {
       return undefined;
     }
 
@@ -774,7 +1015,7 @@ export class WorkspaceToolService implements WorkspaceToolAdapter {
       const matchLine = shapeSearchLine(hit.sourceLines[line - 1] ?? hit.previewText ?? '');
       return {
         path: this.getLabel(hit.uri),
-        uri: hit.uri.toString(),
+        uri: this.getResultUri(hit.uri),
         line,
         startColumn: hit.range.start.character + 1,
         endColumn: Math.max(hit.range.start.character + 1, hit.range.end.character + 1),
@@ -815,7 +1056,7 @@ export class WorkspaceToolService implements WorkspaceToolAdapter {
 
     return {
       path: this.getLabel(hit.uri),
-      uri: hit.uri.toString(),
+      uri: this.getResultUri(hit.uri),
       line,
       startColumn: hit.range.start.character + 1,
       endColumn: Math.max(hit.range.start.character + 1, hit.range.end.character + 1),
@@ -827,6 +1068,7 @@ export class WorkspaceToolService implements WorkspaceToolAdapter {
   }
 
   private async resolveSearchScope(rawPath: string | undefined, rawInclude: string | undefined): Promise<WorkspaceSearchScope> {
+    const folders = vscode.workspace.workspaceFolders ?? [];
     if (rawPath?.trim() && rawInclude?.trim()) {
       throw new Error('Search path and include cannot be used together. Choose one search scope.');
     }
@@ -834,7 +1076,13 @@ export class WorkspaceToolService implements WorkspaceToolAdapter {
       const uri = await this.resolveWorkspacePathUri(rawPath);
       const stat = await vscode.workspace.fs.stat(uri);
       if (stat.type !== vscode.FileType.File && stat.type !== vscode.FileType.Directory) {
-        throw new Error('Search path must be a workspace file or directory.');
+        throw new Error('Search path must be a readable text file or a directory.');
+      }
+      if (!this.isUriInsideWorkspace(uri)) {
+        if (uri.scheme !== 'file' || !await this.isExternalReadFullyAuthorized(uri)) {
+          throw new Error('Search path must be inside the open workspace or an external path the user referenced in the input.');
+        }
+        return { externalTargets: [uri] };
       }
       return {
         include: this.createIncludePatternForUri(uri, stat.type),
@@ -842,6 +1090,16 @@ export class WorkspaceToolService implements WorkspaceToolAdapter {
       };
     }
 
+    if (!folders.length) {
+      if (rawInclude?.trim()) {
+        throw new Error('Search include must be a workspace-relative glob; open a workspace or pass an authorized external path instead.');
+      }
+      const externalTargets = this.authorizedExternalSearchTargets();
+      if (!externalTargets.length) {
+        throw new Error('Open a workspace before searching project files, or reference an external file first.');
+      }
+      return { externalTargets };
+    }
     const include = normalizeSearchInclude(rawInclude);
     return include ? { include } : {};
   }
@@ -884,17 +1142,17 @@ export class WorkspaceToolService implements WorkspaceToolAdapter {
 
   private async resolveWorkspacePathUri(rawPath: string): Promise<vscode.Uri> {
     const folders = vscode.workspace.workspaceFolders ?? [];
-    if (!folders.length) {
-      throw new Error('Open a workspace before reading project files.');
-    }
-
     const uri = this.resolveWorkspaceFileUriCandidate(rawPath, folders);
     if (this.isUriInsideWorkspace(uri) || this.userReadOnce === uri.toString()) {
       return uri;
     }
     // 外部目标只能由用户显式引用派生（R1/R2）：精确文件与目录子树都由这
     // 一个判定回答，不再按字面前缀放行。
-    if (!await isExternalReadAuthorized(this.getExternalReadGrants(), uri)) {
+    const grants = this.getExternalReadGrants();
+    if (!await isExternalReadAuthorized(grants, uri)) {
+      if (grants.files.has(uri.toString())) {
+        throw new Error('The referenced external file no longer exists or is not a regular file. / 引用的外部文件已不存在或不再是普通文件。');
+      }
       throw new Error(
         'The requested file must be inside the currently open workspace, or an external path the user referenced in the input.'
       );
@@ -968,6 +1226,12 @@ export class WorkspaceToolService implements WorkspaceToolAdapter {
     const normalizedPath = rawPath.replace(/\\/gu, '/').replace(/^\/+/u, '');
     if (!normalizedPath || normalizedPath.includes('\0')) {
       throw new Error('Workspace file path cannot be empty.');
+    }
+    if (!folders.length) {
+      // A workspace-relative path has no root to resolve against. Every other
+      // form (ext- alias, file URI, absolute path) already resolved above and
+      // can still reach a user-authorized external or staged file.
+      throw new Error('Open a workspace before resolving workspace-relative paths.');
     }
 
     if (folders.length > 1) {
@@ -1063,15 +1327,31 @@ export class WorkspaceToolService implements WorkspaceToolAdapter {
       throw new Error(language === 'en' ? 'The requested path is not a regular file.' : '请求的路径不是普通文件。');
     }
 
-    const scan = uri.scheme === 'file'
-      ? await this.readFileRangeFromFileSystem(uri, startLine, endLine, maxBytes, language)
-      : await this.readFileRangeFromWorkspaceFs(uri, startLine, endLine, maxBytes, language, stat.size);
+    const fallbackLimit = Math.min(getConfiguredWorkspaceReadMaxBytes(), Math.max(maxBytes, DEFAULT_RANGE_READ_MAX_BYTES));
+    let scan: Awaited<ReturnType<typeof readBoundedLineRange>>;
+    try {
+      scan = await readBoundedLineRange(uri, {
+        label: this.getLabel(uri),
+        language,
+        startLine,
+        endLine,
+        maxBytes,
+        maxReadBytes: uri.scheme === 'file' ? undefined : fallbackLimit
+      });
+    } catch (error) {
+      if (error instanceof BoundedTextFileError && error.code === 'too_large') {
+        throw new Error(language === 'en'
+          ? `Range reading for ${uri.scheme} resources is limited to files up to ${formatBytes(fallbackLimit)}.`
+          : `${uri.scheme} 资源的范围读取仅支持不超过 ${formatBytes(fallbackLimit)} 的文件。`);
+      }
+      throw error;
+    }
 
     return {
       ...scan,
       path: this.getLabel(uri),
-      uri: uri.toString(),
-      languageId: await this.detectLanguageId(uri),
+      uri: this.getResultUri(uri),
+      languageId: this.detectLanguageId(uri),
       requestedStartLine: startLine,
       requestedEndLine,
       truncated: scan.truncated || lineRangeTruncated,
@@ -1081,117 +1361,6 @@ export class WorkspaceToolService implements WorkspaceToolAdapter {
         : undefined,
       sizeBytes: stat.size
     };
-  }
-
-  private async readFileRangeFromWorkspaceFs(
-    uri: vscode.Uri,
-    startLine: number,
-    endLine: number,
-    maxBytes: number,
-    language: KeepseekLanguage,
-    sizeBytes: number
-  ): Promise<InternalRangeReadData> {
-    const fallbackLimit = Math.min(getConfiguredWorkspaceReadMaxBytes(), Math.max(maxBytes, DEFAULT_RANGE_READ_MAX_BYTES));
-    if (sizeBytes > fallbackLimit) {
-      throw new Error(language === 'en'
-        ? `Range reading for ${uri.scheme} resources is limited to files up to ${formatBytes(fallbackLimit)}.`
-        : `${uri.scheme} 资源的范围读取仅支持不超过 ${formatBytes(fallbackLimit)} 的文件。`);
-    }
-
-    const bytes = await vscode.workspace.fs.readFile(uri);
-    const content = this.decodeWorkspaceText(bytes, uri, language);
-    return this.readFileRangeFromText(content, startLine, endLine, maxBytes);
-  }
-
-  private async readFileRangeFromFileSystem(
-    uri: vscode.Uri,
-    startLine: number,
-    endLine: number,
-    maxBytes: number,
-    language: KeepseekLanguage
-  ): Promise<InternalRangeReadData> {
-    const accumulator = new RangeContentAccumulator(this.encoder, startLine, endLine, maxBytes);
-    const decoder = new TextDecoder('utf-8', { fatal: false });
-    let carry = '';
-    let pendingCarriageReturn = false;
-    let sawContent = false;
-    let prefixBytes: Uint8Array<ArrayBufferLike> = new Uint8Array(0);
-    let readabilitySample = '';
-
-    const processText = (value: string): void => {
-      if (!value) {
-        return;
-      }
-      sawContent = true;
-      let text = value;
-      if (pendingCarriageReturn) {
-        if (text.startsWith('\n')) {
-          text = text.slice(1);
-        }
-        text = `\n${text}`;
-        pendingCarriageReturn = false;
-      }
-      if (text.endsWith('\r')) {
-        pendingCarriageReturn = true;
-        text = text.slice(0, -1);
-      }
-      const normalizedText = text.replace(/\r\n/gu, '\n').replace(/\r/gu, '\n');
-      const parts = `${carry}${normalizedText}`.split('\n');
-      carry = parts.pop() ?? '';
-      for (const line of parts) {
-        accumulator.processLine(line);
-      }
-    };
-
-    for await (const chunk of createReadStream(uri.fsPath, { highWaterMark: STREAM_READ_CHUNK_BYTES })) {
-      const bytes = typeof chunk === 'string' ? this.encoder.encode(chunk) : new Uint8Array(chunk);
-      prefixBytes = appendBytes(prefixBytes, bytes, BINARY_PREFIX_BYTES);
-      if (prefixBytes.includes(0)) {
-        throw new Error(language === 'en'
-          ? `${this.getLabel(uri)} appears to be binary and was not read.`
-          : `${this.getLabel(uri)} 看起来是二进制文件，已跳过读取。`);
-      }
-
-      const decoded = decoder.decode(bytes, { stream: true });
-      if (readabilitySample.length < READABILITY_SAMPLE_CHARS) {
-        readabilitySample = `${readabilitySample}${decoded}`.slice(0, READABILITY_SAMPLE_CHARS);
-      }
-      processText(decoded);
-    }
-
-    const finalText = decoder.decode();
-    if (readabilitySample.length < READABILITY_SAMPLE_CHARS) {
-      readabilitySample = `${readabilitySample}${finalText}`.slice(0, READABILITY_SAMPLE_CHARS);
-    }
-    processText(finalText);
-    if (pendingCarriageReturn) {
-      accumulator.processLine(carry);
-      carry = '';
-      accumulator.finishAfterTrailingLineBreak(true);
-    } else if (carry) {
-      accumulator.processLine(carry);
-    } else {
-      accumulator.finishAfterTrailingLineBreak(sawContent);
-    }
-
-    if (!isReadableTextContent(readabilitySample)) {
-      throw new Error(language === 'en'
-        ? `${this.getLabel(uri)} does not look like readable text.`
-        : `${this.getLabel(uri)} 看起来不是可读文本。`);
-    }
-
-    return accumulator.toResult();
-  }
-
-  private readFileRangeFromText(content: string, startLine: number, endLine: number, maxBytes: number): InternalRangeReadData {
-    const normalizedContent = content.replace(/\r\n?/gu, '\n');
-    const lines = normalizedContent.split('\n');
-    const accumulator = new RangeContentAccumulator(this.encoder, startLine, endLine, maxBytes);
-    for (const line of lines) {
-      accumulator.processLine(line);
-    }
-    accumulator.finishWithKnownTotalLines(lines.length);
-    return accumulator.toResult();
   }
 
   private decodeWorkspaceText(bytes: Uint8Array, uri: vscode.Uri, language: KeepseekLanguage): string {
@@ -1211,13 +1380,8 @@ export class WorkspaceToolService implements WorkspaceToolAdapter {
     return content;
   }
 
-  private async detectLanguageId(uri: vscode.Uri): Promise<string> {
-    try {
-      const document = await vscode.workspace.openTextDocument(uri);
-      return document.languageId;
-    } catch {
-      return 'plaintext';
-    }
+  private detectLanguageId(uri: vscode.Uri): string {
+    return getReferenceLanguageId(uri);
   }
 }
 
@@ -1333,107 +1497,4 @@ function createSearchMatcher(query: string, isRegex: boolean, matchCase: boolean
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-}
-
-function appendBytes(
-  left: Uint8Array<ArrayBufferLike>,
-  right: Uint8Array<ArrayBufferLike>,
-  limit: number
-): Uint8Array<ArrayBufferLike> {
-  if (left.length >= limit) {
-    return left;
-  }
-  const remaining = limit - left.length;
-  const next = right.subarray(0, Math.min(remaining, right.length));
-  const combined = new Uint8Array(left.length + next.length);
-  combined.set(left, 0);
-  combined.set(next, left.length);
-  return combined;
-}
-
-class RangeContentAccumulator {
-  private content = '';
-  private bytesUsed = 0;
-  private nextLine = 1;
-  private totalLines = 1;
-  private lastIncludedLine = 0;
-  private truncated = false;
-
-  public constructor(
-    private readonly encoder: TextEncoderLike,
-    private readonly startLine: number,
-    private readonly endLine: number,
-    private readonly maxBytes: number
-  ) {}
-
-  public processLine(line: string): void {
-    const lineNumber = this.nextLine;
-    this.nextLine += 1;
-    this.totalLines = lineNumber;
-
-    if (lineNumber < this.startLine || lineNumber > this.endLine || this.truncated) {
-      return;
-    }
-
-    const nextText = `${this.content ? '\n' : ''}${line}`;
-    const nextBytes = this.encoder.encode(nextText).byteLength;
-    if (this.bytesUsed + nextBytes <= this.maxBytes) {
-      this.content += nextText;
-      this.bytesUsed += nextBytes;
-      this.lastIncludedLine = lineNumber;
-      return;
-    }
-
-    const remainingBytes = this.maxBytes - this.bytesUsed;
-    if (remainingBytes > 0) {
-      const partial = truncateToUtf8Bytes(nextText, remainingBytes, this.encoder);
-      this.content += partial;
-      this.bytesUsed += this.encoder.encode(partial).byteLength;
-      this.lastIncludedLine = lineNumber;
-    }
-    this.truncated = true;
-  }
-
-  public finishAfterTrailingLineBreak(sawContent: boolean): void {
-    if (sawContent && this.nextLine > 1) {
-      this.totalLines = this.nextLine;
-      return;
-    }
-    this.totalLines = Math.max(1, this.nextLine - 1);
-  }
-
-  public finishWithKnownTotalLines(totalLines: number): void {
-    this.totalLines = Math.max(1, totalLines);
-  }
-
-  public toResult(): InternalRangeReadData {
-    return {
-      content: this.content,
-      startLine: this.startLine,
-      endLine: this.lastIncludedLine || Math.min(this.endLine, Math.max(this.startLine, this.totalLines)),
-      totalLines: this.totalLines,
-      truncated: this.truncated
-    };
-  }
-}
-
-function truncateToUtf8Bytes(value: string, maxBytes: number, encoder: TextEncoderLike): string {
-  if (maxBytes <= 0) {
-    return '';
-  }
-  if (encoder.encode(value).byteLength <= maxBytes) {
-    return value;
-  }
-
-  let low = 0;
-  let high = value.length;
-  while (low < high) {
-    const middle = Math.ceil((low + high) / 2);
-    if (encoder.encode(value.slice(0, middle)).byteLength <= maxBytes) {
-      low = middle;
-    } else {
-      high = middle - 1;
-    }
-  }
-  return value.slice(0, low);
 }

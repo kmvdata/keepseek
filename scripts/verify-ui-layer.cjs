@@ -21,7 +21,7 @@ const ROOT = path.resolve(__dirname, '..');
 // further drift still fails this check until it is reviewed and the snapshot is
 // updated.
 const FROZEN_INPUT_HASHES = {
-  getInputScript: '649522db77b0b500ee0b1fbdb167974e9ea5960196f59894b0b11e82ce108fe2',
+  getInputScript: '0ce80b4714f3209d0556fac5619cac9cafbd981b7f89e54503dc39538f2ed582',
   getInputStyles: '92f3dcd1001f4745c03e4c115e8adc6a841f80753622bdc0325696b9050291a8',
   getInputTemplate: 'a0183cb35c3eec78b167cb87e108b71f74158a0f84710b6770654d7a6c17a97b'
 };

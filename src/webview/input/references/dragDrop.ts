@@ -117,75 +117,210 @@ export const dragDropExtractionFragment: WebviewFragment = {
         return files;
       }
 
-      function importDroppedFilesWithoutPath(files) {
-        setComposerStatus(t('importingDroppedFiles'));
-        readDroppedFilePayloads(files).then(function(result) {
-          if (result.files.length) {
-            vscode.postMessage({ type: 'insertDroppedFileReferences', files: result.files, sessionId: state.activeSessionId });
-            return;
+      var DROPPED_FILE_UPLOAD_CHUNK_BYTES = 262144;
+      var DROPPED_FILE_UPLOAD_BASE64_SEGMENT_BYTES = 32768;
+      var droppedFileUploadRequestSeq = 0;
+      var droppedFileUploadPending = Object.create(null);
+      var droppedFileUploadActiveSessionId = '';
+
+      function droppedFileUploadWait(kind, key) {
+        return new Promise(function(resolve) {
+          var table = droppedFileUploadPending[kind];
+          if (!table) {
+            table = droppedFileUploadPending[kind] = Object.create(null);
           }
-          setComposerStatus(result.skipped > 0
-            ? t('droppedFilesTooLarge')
-            : t('noReferencePath'));
-        }).catch(function() {
-          setComposerStatus(t('droppedFilesUnreadable'));
+          table[key] = resolve;
         });
       }
 
-      function readDroppedFilePayloads(files) {
-        var skipped = 0;
-        var tasks = [];
-        var maxBytes = getMaxDroppedFileBytes();
-        for (var i = 0; i < files.length; i++) {
-          var file = files[i];
-          if (!file || !file.name || file.size > maxBytes || !file.arrayBuffer) {
-            skipped += 1;
-            continue;
+      function droppedFileUploadResolve(kind, key, value) {
+        var table = droppedFileUploadPending[kind];
+        var resolve = table && table[key];
+        if (!resolve) { return false; }
+        delete table[key];
+        resolve(value);
+        return true;
+      }
+
+      function droppedFileUploadFailAll(reason) {
+        var failure = { ok: false, reason: reason };
+        var kinds = Object.keys(droppedFileUploadPending);
+        for (var k = 0; k < kinds.length; k++) {
+          var table = droppedFileUploadPending[kinds[k]];
+          var keys = Object.keys(table);
+          for (var j = 0; j < keys.length; j++) {
+            droppedFileUploadResolve(kinds[k], keys[j], failure);
           }
-          tasks.push(readDroppedFilePayload(file).catch(function() {
-            skipped += 1;
-            return null;
-          }));
         }
-
-        return Promise.all(tasks).then(function(payloads) {
-          return {
-            files: payloads.filter(function(payload) { return Boolean(payload); }),
-            skipped: skipped
-          };
-        });
       }
 
-      function getMaxDroppedFileBytes() {
-        var configured = Number(state.maxFileBytes);
-        if (!Number.isFinite(configured) || configured <= 0) {
-          return 200000;
-        }
-        return configured;
-      }
-
-      function readDroppedFilePayload(file) {
-        return file.arrayBuffer().then(function(buffer) {
-          var bytes = new Uint8Array(buffer);
-          return {
-            name: file.name || 'dropped-file',
-            type: file.type || '',
-            size: bytes.byteLength,
-            lastModified: Number(file.lastModified) || 0,
-            dataBase64: bytesToBase64(bytes)
-          };
-        });
-      }
-
-      function bytesToBase64(bytes) {
-        var chunkSize = 32768;
+      function droppedFileBytesToBase64(bytes) {
         var binary = '';
-        for (var i = 0; i < bytes.length; i += chunkSize) {
-          var chunk = bytes.subarray(i, i + chunkSize);
+        for (var i = 0; i < bytes.length; i += DROPPED_FILE_UPLOAD_BASE64_SEGMENT_BYTES) {
+          var chunk = bytes.subarray(i, Math.min(bytes.length, i + DROPPED_FILE_UPLOAD_BASE64_SEGMENT_BYTES));
           binary += String.fromCharCode.apply(null, Array.from(chunk));
         }
         return btoa(binary);
       }
+
+      function uploadDroppedFileToHost(file, sessionId) {
+        if (!file || !file.name || typeof file.size !== 'number'
+          || !Number.isFinite(file.size) || file.size < 0) {
+          return Promise.resolve({ ok: false, reason: 'invalid_metadata' });
+        }
+        if (typeof file.slice !== 'function') {
+          return Promise.resolve({ ok: false, reason: 'transfer_unavailable' });
+        }
+        if (state.activeSessionId !== sessionId) {
+          return Promise.resolve({ ok: false, reason: 'invalid_session' });
+        }
+        droppedFileUploadRequestSeq += 1;
+        var requestId = 'drop-' + droppedFileUploadRequestSeq + '-' + Date.now();
+        var started = droppedFileUploadWait('started', requestId);
+        vscode.postMessage({
+          type: 'beginDroppedFileUpload',
+          requestId: requestId,
+          sessionId: sessionId,
+          name: String(file.name),
+          size: file.size,
+          mimeType: String(file.type || ''),
+          lastModified: Number(file.lastModified) || 0
+        });
+        return started.then(function(begin) {
+          if (!begin || !begin.ok) {
+            return begin || { ok: false, reason: 'write_failed' };
+          }
+          var uploadId = begin.uploadId;
+          var offset = 0;
+          var total = file.size;
+          function abort(reason) {
+            vscode.postMessage({ type: 'abortDroppedFileUpload', uploadId: uploadId });
+            return { ok: false, reason: reason };
+          }
+          function finish() {
+            if (state.activeSessionId !== sessionId) {
+              return Promise.resolve(abort('invalid_session'));
+            }
+            var finished = droppedFileUploadWait('finished', uploadId);
+            vscode.postMessage({ type: 'finishDroppedFileUpload', uploadId: uploadId });
+            return finished;
+          }
+          function sendNext() {
+            if (state.activeSessionId !== sessionId) {
+              return Promise.resolve(abort('invalid_session'));
+            }
+            if (offset >= total) {
+              return finish();
+            }
+            var end = Math.min(total, offset + DROPPED_FILE_UPLOAD_CHUNK_BYTES);
+            var slice = file.slice(offset, end);
+            if (!slice || typeof slice.arrayBuffer !== 'function') {
+              return Promise.resolve(abort('transfer_unavailable'));
+            }
+            return slice.arrayBuffer().then(function(buffer) {
+              if (state.activeSessionId !== sessionId) {
+                return abort('invalid_session');
+              }
+              var bytes = new Uint8Array(buffer);
+              if (!bytes.length) {
+                return abort('read_failed');
+              }
+              var dataBase64 = droppedFileBytesToBase64(bytes);
+              var ack = droppedFileUploadWait('ack', uploadId);
+              vscode.postMessage({
+                type: 'appendDroppedFileUpload',
+                uploadId: uploadId,
+                offset: offset,
+                dataBase64: dataBase64
+              });
+              return ack.then(function(result) {
+                if (!result || !result.ok) {
+                  return result || { ok: false, reason: 'write_failed' };
+                }
+                if (result.nextOffset !== end) {
+                  return abort('invalid_offset');
+                }
+                offset = end;
+                return sendNext();
+              });
+            }).catch(function() {
+              return abort('read_failed');
+            });
+          }
+          return sendNext();
+        });
+      }
+
+      function importDroppedFilesWithoutPath(files) {
+        var sessionId = state.activeSessionId || '';
+        droppedFileUploadActiveSessionId = sessionId;
+        setComposerStatus(t('importingDroppedFiles'));
+        var failures = [];
+        var chain = Promise.resolve();
+        for (var i = 0; i < files.length; i++) {
+          (function(file) {
+            chain = chain.then(function() {
+              if (state.activeSessionId !== sessionId) { return; }
+              return uploadDroppedFileToHost(file, sessionId).then(function(result) {
+                if (!result || result.ok) { return; }
+                if (result.reason === 'invalid_session') { return; }
+                failures.push(result.reason || 'write_failed');
+              });
+            });
+          })(files[i]);
+        }
+        chain.then(function() {
+          droppedFileUploadActiveSessionId = '';
+          if (!failures.length || state.activeSessionId !== sessionId) { return; }
+          var reason = failures.indexOf('too_large') >= 0 ? 'too_large' : failures[0];
+          setComposerStatus(reason === 'too_large'
+            ? t('droppedFileTooLarge')
+            : reason === 'storage_unavailable'
+              ? t('droppedFileStagingUnavailable')
+              : t('droppedFileUploadFailed'));
+          vscode.postMessage({
+            type: 'requestDroppedFileFallback',
+            sessionId: sessionId,
+            reason: reason,
+            count: failures.length
+          });
+        }).catch(function() {
+          droppedFileUploadActiveSessionId = '';
+          setComposerStatus(t('droppedFileUploadFailed'));
+        });
+      }
+
+      window.addEventListener('message', function(event) {
+        var msg = event.data;
+        if (!msg || !msg.type) { return; }
+        if (msg.type === 'sessionChanged') {
+          if (droppedFileUploadActiveSessionId && msg.sessionId
+            && msg.sessionId !== droppedFileUploadActiveSessionId) {
+            droppedFileUploadFailAll('invalid_session');
+          }
+          return;
+        }
+        if (msg.type === 'droppedFileUploadStarted') {
+          droppedFileUploadResolve('started', msg.requestId, { ok: true, uploadId: msg.uploadId });
+          return;
+        }
+        if (msg.type === 'droppedFileUploadRejected') {
+          droppedFileUploadResolve('started', msg.requestId, { ok: false, reason: msg.reason });
+          return;
+        }
+        if (msg.type === 'droppedFileUploadChunkAck') {
+          droppedFileUploadResolve('ack', msg.uploadId, { ok: true, nextOffset: msg.nextOffset });
+          return;
+        }
+        if (msg.type === 'droppedFileUploadFinished') {
+          droppedFileUploadResolve('finished', msg.uploadId, { ok: true });
+          return;
+        }
+        if (msg.type === 'droppedFileUploadFailed') {
+          droppedFileUploadResolve('ack', msg.uploadId, { ok: false, reason: msg.reason });
+          droppedFileUploadResolve('finished', msg.uploadId, { ok: false, reason: msg.reason });
+        }
+      });
 
       function addReferenceList(references, seen, value, excludedNames) {
         var entries = splitDragLines(value);
@@ -323,4 +458,3 @@ export const dragDropBindingsFragment: WebviewFragment = {
 
 `.slice(1)
 };
-

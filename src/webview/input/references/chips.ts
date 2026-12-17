@@ -194,6 +194,7 @@ export const referenceHostMessageFragment: WebviewFragment = {
           return;
         }
         if (msg.type !== 'insertFileReference' && msg.type !== 'insertDirectoryReference') return;
+        if (msg.sessionId && msg.sessionId !== state.activeSessionId) return;
         if (
           window.keepseekInlineEditorControls &&
           window.keepseekInlineEditorControls.insertFileReference &&

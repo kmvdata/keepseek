@@ -11,14 +11,6 @@ export interface PromptReferenceInput {
   endColumn?: number;
 }
 
-export interface DroppedFileReferenceInput {
-  name: string;
-  type?: string;
-  size?: number;
-  lastModified?: number;
-  dataBase64: string;
-}
-
 /**
  * One composer image crossing the webview -> host bridge.
  *
@@ -115,7 +107,19 @@ export type WebviewMessage =
   | { type: 'pickExternalDirectoryReference' }
   | { type: 'requestMessageImagePreviews'; sessionId: string; sha256s: string[] }
   | { type: 'openMessageImage'; sessionId: string; sha256: string }
-  | { type: 'insertDroppedFileReferences'; files: DroppedFileReferenceInput[]; sessionId?: string }
+  | {
+      type: 'beginDroppedFileUpload';
+      requestId: string;
+      sessionId: string;
+      name: string;
+      size: number;
+      mimeType?: string;
+      lastModified?: number;
+    }
+  | { type: 'appendDroppedFileUpload'; uploadId: string; offset: number; dataBase64: string }
+  | { type: 'finishDroppedFileUpload'; uploadId: string }
+  | { type: 'abortDroppedFileUpload'; uploadId: string }
+  | { type: 'requestDroppedFileFallback'; sessionId?: string; reason?: string; count?: number }
   | { type: 'ingestComposerImagePaths'; paths: string[]; sessionId?: string }
   | { type: 'dismissImageDropHint' }
   | { type: 'saveReferenceTargets'; paths: string[] }

@@ -37,6 +37,12 @@ export interface ListWorkspaceDirectoryEntriesOptions {
   maxEntries: number;
   maxDepth?: number;
   includeWorkspaceFolder?: boolean;
+  /** Never follow symbolic links/junctions (used for external authorized scopes). */
+  skipSymbolicLinks?: boolean;
+  /** Re-label an entry path for the caller (for example an ext- alias path). */
+  formatPath?: (uri: vscode.Uri, defaultPath: string) => string;
+  /** Reject a directory before listing or descending into it. */
+  validateDirectory?: (uri: vscode.Uri) => Promise<boolean>;
 }
 
 export async function listWorkspaceDirectoryEntries(
@@ -78,12 +84,18 @@ export async function listWorkspaceDirectoryEntries(
       }
 
       const childUri = vscode.Uri.joinPath(directoryUri, name);
+      if (options.skipSymbolicLinks && isSymbolicLinkFileType(fileType)) {
+        continue;
+      }
       if (isDirectoryFileType(fileType)) {
         if (SKIPPED_WORKSPACE_DIRECTORY_NAMES.has(name)) {
           continue;
         }
+        if (options.validateDirectory && !await options.validateDirectory(childUri)) {
+          continue;
+        }
 
-        entries.push(createDirectoryEntry(childUri, options.includeWorkspaceFolder ?? false));
+        entries.push(createDirectoryEntry(childUri, options.includeWorkspaceFolder ?? false, options.formatPath));
         if (options.recursive && depth < maxDepth) {
           await visit(childUri, depth + 1);
         }
@@ -96,7 +108,7 @@ export async function listWorkspaceDirectoryEntries(
 
       try {
         const stat = await vscode.workspace.fs.stat(childUri);
-        entries.push(createFileEntry(childUri, stat.size, options.includeWorkspaceFolder ?? false));
+        entries.push(createFileEntry(childUri, stat.size, options.includeWorkspaceFolder ?? false, options.formatPath));
       } catch {
         // Skip files that disappear or cannot be statted while listing.
       }
@@ -126,11 +138,19 @@ export function isFileFileType(fileType: vscode.FileType): boolean {
   return (fileType & vscode.FileType.File) === vscode.FileType.File;
 }
 
-function createDirectoryEntry(uri: vscode.Uri, includeWorkspaceFolder: boolean): WorkspaceDirectoryEntry {
+function isSymbolicLinkFileType(fileType: vscode.FileType): boolean {
+  return (fileType & vscode.FileType.SymbolicLink) === vscode.FileType.SymbolicLink;
+}
+
+function createDirectoryEntry(
+  uri: vscode.Uri,
+  includeWorkspaceFolder: boolean,
+  formatPath?: (uri: vscode.Uri, defaultPath: string) => string
+): WorkspaceDirectoryEntry {
   const workspaceFolder = vscode.workspace.getWorkspaceFolder(uri);
   const relativePath = getWorkspaceResourcePath(uri, includeWorkspaceFolder);
   return {
-    path: relativePath,
+    path: formatPath ? formatPath(uri, relativePath) : relativePath,
     label: getWorkspaceDirectoryName(uri),
     uri: uri.toString(),
     kind: 'directory',
@@ -138,11 +158,16 @@ function createDirectoryEntry(uri: vscode.Uri, includeWorkspaceFolder: boolean):
   };
 }
 
-function createFileEntry(uri: vscode.Uri, sizeBytes: number, includeWorkspaceFolder: boolean): WorkspaceDirectoryEntry {
+function createFileEntry(
+  uri: vscode.Uri,
+  sizeBytes: number,
+  includeWorkspaceFolder: boolean,
+  formatPath?: (uri: vscode.Uri, defaultPath: string) => string
+): WorkspaceDirectoryEntry {
   const workspaceFolder = vscode.workspace.getWorkspaceFolder(uri);
   const relativePath = getWorkspaceResourcePath(uri, includeWorkspaceFolder);
   return {
-    path: relativePath,
+    path: formatPath ? formatPath(uri, relativePath) : relativePath,
     label: path.basename(uri.fsPath || uri.path) || relativePath,
     uri: uri.toString(),
     kind: 'file',
