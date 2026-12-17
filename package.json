@@ -1,7 +1,7 @@
 {
   "name": "keepseek",
-  "displayName": "KeepSeek",
-  "description": "AI-powered coding agent for VS Code",
+  "displayName": "KeepSeek — AI Coding Agent",
+  "description": "Open-source AI coding agent for VS Code — supports DeepSeek, Kimi, GLM, Qwen, OpenAI/Anthropic-compatible APIs and Ollama. Chat, edit, run commands with approval boundaries.",
   "publisher": "keepseek",
   "version": "0.5.6",
   "license": "MIT",
@@ -19,7 +19,29 @@
   },
   "categories": [
     "Chat",
-    "Other"
+    "AI",
+    "Machine Learning"
+  ],
+  "keywords": [
+    "deepseek",
+    "deepseek-v3",
+    "deepseek-r1",
+    "agent",
+    "ai agent",
+    "coding agent",
+    "autonomous agent",
+    "vscode agent",
+    "kimi",
+    "glm",
+    "qwen",
+    "ollama",
+    "llm",
+    "ai",
+    "chat",
+    "code assistant",
+    "openai",
+    "anthropic",
+    "mcp"
   ],
   "activationEvents": [
     "onView:keepseek.chat"
