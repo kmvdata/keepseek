@@ -108,7 +108,7 @@ eval/                  行为评估用例与说明（agent-behavior/）
 
 ### 3.4 审批与子代理
 
-- 仅 Webview 用户按会话切换模式，无 reviewer。`ask` 逐项批准，`approve-all` 自动应用文件、执行命令并批准固定验证。命令依赖本轮文件时，先 Apply 并核验落盘。固定验证按平台隔离，只有用户级 `projectExecution=host` 可显式选择宿主权限。
+- 仅 Webview 用户按会话切换模式，无 reviewer。`ask` 逐项批准，`approve-all` 自动应用文件、执行命令并批准固定验证。命令依赖本轮文件时，先 Apply 并核验落盘。项目命令与固定验证固定以扩展宿主账号权限直接执行，不再提供执行后端选择或平台隔离；审批模式仍按既有规则决定是否需要批准。
 - `readonly` 只讨论与调查。拒绝编辑工具、/draft、创建 Skill、Apply、Revert、固定验证、修复和提案子代理；旧文件草稿暂停。主模型可生成 DraftRun，但每条都像 `ask` 一样必须由用户点击批准（不自动派发、无 `readonly_policy`），批准后按 `autoContinue` 交回真实结果继续任务。任何路径（主模型工具、子代理、检查点恢复、宿主响应）都不得产生 DraftEdit/ChangeSet。不按命令语法限写：获准命令仍可能写入，提示词要求模型优先只读调查并告知用户可能写入。gen-prompt 仍禁命令。跨只读边界不恢复旧工具请求，切模式、停止、截断、删除和重启均撤销待批准决定。
 - 审批策略版本以源码常量为准，文档不固定数字。发布使用核实的目的地、引用、实际推送对象与执行计划。高影响业务须有覆盖真实目标的用户授权，之后仍需模型决定。请求绑定 session/rootTask/segment/target/hash/范围/策略/runtime。等待不占模型超时，重启后显式恢复并重新核验。硬阻断与适用拒绝约束所有模式，历史批准不授权新操作，也不存在独立审批模型配置；`approvalReview` 只是历史审计字段，没有 reviewer 或续跑路径。
 - 副作用先过硬检查，再按完整 canonical payload/specHash 计算 actionHash。批准不跨 session/run/target/kind/policy/runtime 复用，重启不复用旧批准。

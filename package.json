@@ -98,14 +98,6 @@
         "title": "KeepSeek: Add Explorer Folder to Chat"
       },
       {
-        "command": "keepseek.useHostProjectExecution",
-        "title": "KeepSeek: Use Host Execution for Project Commands (This Machine)"
-      },
-      {
-        "command": "keepseek.configureExecutionBackend",
-        "title": "KeepSeek: Configure Execution Backend (This Machine)"
-      },
-      {
         "command": "keepseek.collectSessionObjects",
         "title": "Reclaim Unreferenced Session Objects",
         "category": "KeepSeek"
@@ -169,26 +161,6 @@
               }
             }
           }
-        },
-        "kmvdata.keepseek.projectExecution": {
-          "type": "string",
-          "scope": "machine",
-          "enum": [
-            "isolated",
-            "host"
-          ],
-          "default": "isolated",
-          "markdownDescription": "Execution environment for project commands and fixed validation in Approve for me. `isolated` uses the backend selected by `kmvdata.keepseek.executionBackend`. `host` explicitly runs with the VS Code extension host account's permissions, including access outside the project, and takes priority over the backend. User settings only. / 帮我审批的项目命令与固定验证执行环境。`isolated` 使用 `kmvdata.keepseek.executionBackend` 选择的后端；`host` 明确使用 VS Code 扩展宿主账号权限，可以访问工程外资源，并优先于执行后端。仅使用用户设置。"
-        },
-        "kmvdata.keepseek.executionBackend": {
-          "type": "string",
-          "scope": "machine",
-          "enum": [
-            "auto",
-            "acl"
-          ],
-          "default": "auto",
-          "markdownDescription": "Backend for `isolated` project execution. `auto` uses the platform-native isolation: macOS Seatbelt, Linux bubblewrap, and Windows ACL when available. On Windows without the ACL backend, read-only commands run on the host without isolation and write commands ask once before running with host permissions. `acl` selects the Windows ACL backend, which is not ready yet and fails closed. User settings only. / `isolated` 工程执行的隔离后端。`auto` 使用平台原生隔离：macOS Seatbelt、Linux bubblewrap、Windows ACL（可用时）。Windows 无 ACL 后端时，只读命令以宿主权限无隔离执行，写命令先询问一次再以宿主权限执行。`acl` 选择 Windows ACL 后端，当前尚未就绪并会明确失败。仅使用用户设置。"
         },
         "kmvdata.keepseek.python.environment": {
           "type": "string",

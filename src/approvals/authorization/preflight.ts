@@ -113,24 +113,17 @@ function inspectProjectRunEligibility(run: DraftRun, scope: CommandScope, semant
       reason: reason || 'The exact Git transport could not be verified. / 无法核实 Git 实际传输范围。' };
     return undefined;
   }
-  if (!run.spec.restricted && !scope.projectExecution) return { code: 'insufficient_launch_evidence',
-    reason: scope.projectExecutionUnavailable ?? 'The project execution boundary is missing. / 缺少工程执行边界。' };
-  if (scope.projectExecution?.kind === 'host' && git) {
+  if (git) {
     const exactStatusPager = semantics.gitReplan?.code === 'git_status_pager_override';
     if (scope.diagnostics.some(item => ['external_helper', 'unsupported_pathspec'].includes(item.code)
       || item.code === 'git_configuration' && !exactStatusPager)) {
       return { code: 'hard_blocked', reason: reason
-        || 'This Git command needs an isolated execution profile. / 此 Git 命令需要隔离执行环境。' };
+        || 'This Git command uses an external helper or unverified Git configuration. / 此 Git 命令使用外部辅助程序或未核实的 Git 配置。' };
     }
     const readsRepository = semantics.gitLocalQuery || ['show', 'diff', 'log', 'status', 'ls-files', 'stash', 'remote'].includes(git.value);
     const noIndex = git.value === 'diff' && semantics.arguments.some(item => item.role === 'option' && item.value === '--no-index');
     if (readsRepository && !noIndex && !scope.gitCwd) return { code: 'insufficient_launch_evidence', reason: reason
       || 'The exact Git repository could not be verified. / 无法核实 Git 仓库。' };
-  }
-  if (scope.projectExecution && scope.projectExecution.kind !== 'host'
-    && (needsExactNetworkGrant(run, semantics, false) || semantics.effects.includes('package_install') && semantics.networkTargets?.length)) {
-    return { code: 'insufficient_launch_evidence',
-      reason: 'This project command has no network access in its execution profile. Use a verified remote operation for publishing. / 当前执行环境中的工程命令没有网络权限。发布操作请使用可核实的远端操作。' };
   }
   return undefined;
 }

@@ -125,7 +125,7 @@ All three modes keep the hard checks: workspace trust, exact external-scope gran
 
 Approve all never retries inside one pass, and every draft that stays pending has either a scheduled next attempt or a visible, recorded reason. A file draft the host cannot apply waits for manual approval, where the manual button re-runs the same checks; hard gates such as an untrusted workspace or an unresolved identity never offer a forced apply.
 
-Stop the task at any time or switch back to Ask for approval to cancel subsequent automatic actions. Project commands and fixed validation run in platform isolation by default and keep an explicit reason when isolation is unavailable; only the user-level `kmvdata.keepseek.projectExecution=host` setting runs them with the extension host account\u2019s permissions, where there is no OS sandbox.
+Stop the task at any time or switch back to Ask for approval to cancel subsequent automatic actions. Project commands and fixed validation run directly with the VS Code extension host account\u2019s permissions; there is no execution-backend selection or OS sandbox, and approval mode still decides whether a command needs approval.
 ### 5. Keep Long Tasks Moving—and Keep Costs Visible
 
 Sessions are saved by project and can be bookmarked, renamed, filtered, or copied. For complex work, restricted subagents can investigate, review, or prepare edit proposals in parallel. Their intermediate work stays isolated, only distilled results return to the main session, and final changes retain the same review boundaries. See [SUBAGENTS.md](SUBAGENTS.md) for details.

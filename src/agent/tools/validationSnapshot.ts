@@ -8,9 +8,7 @@ import { isPathInside } from '../../approvals/authorization/pathScope';
 import { createBoundedReviewText, hashApprovalText, hashApprovalValue } from '../../approvals/approvalReviewHash';
 import { findSensitiveEvidence, redactSensitiveReviewText } from '../../approvals/sensitiveText';
 import { createControlledEnvironment } from '../../runs/executionEnvironment';
-import { resolveExecutionBackendPlan } from '../../runs/executionBackend';
-import { inspectProjectExecution } from '../../runs/projectExecutionIsolation';
-import type { ApprovalMode, SafeNpmScript } from '../../shared/types';
+import type { SafeNpmScript } from '../../shared/types';
 import { hasValidationBlockingRisk } from './validationRisk';
 
 const MAX_CONFIG_BYTES = 1_000_000;
@@ -22,7 +20,7 @@ export class ValidationUnavailableError extends Error {
   }
 }
 
-export async function inspectValidationSnapshot(folder: vscode.WorkspaceFolder, script: SafeNpmScript, approvalMode?: ApprovalMode) {
+export async function inspectValidationSnapshot(folder: vscode.WorkspaceFolder, script: SafeNpmScript) {
   if (folder.uri.scheme !== 'file') throw new Error('Validation requires a local extension-host folder. / 验证需要扩展宿主上的本地目录。');
   const cwd = await realpath(folder.uri.fsPath);
   const statIfPresent = (name: string) => lstat(path.join(cwd, name)).catch((error: NodeJS.ErrnoException) => {
@@ -67,19 +65,11 @@ export async function inspectValidationSnapshot(folder: vscode.WorkspaceFolder, 
   if (!selected?.trim()) throw new ValidationUnavailableError('script_missing');
   const names = ['pre' + script, script, 'post' + script];
   const entries = names.flatMap(name => typeof scripts?.[name] === 'string' ? [[name, scripts[name] as string] as const] : []);
-  const plan = approvalMode === 'ask' ? resolveExecutionBackendPlan() : undefined;
-  const isolated = plan !== undefined && plan.kind !== 'host';
-  if (entries.some(([, definition]) => findSensitiveEvidence(definition) || (!isolated && hasValidationBlockingRisk(definition)))) {
+  if (entries.some(([, definition]) => findSensitiveEvidence(definition) || hasValidationBlockingRisk(definition))) {
     throw new Error('A validation or lifecycle script has a prohibited effect or contains sensitive material. / 验证或生命周期脚本包含受禁止的操作或敏感内容。');
   }
   const env = createControlledEnvironment([]);
   const { executable, argv, identity } = await resolveHostNpmLaunch(cwd, script, env);
-  const projectExecution = approvalMode === 'ask'
-    ? await inspectProjectExecution(cwd, cwd, executable)
-    : undefined;
-  if (projectExecution && isolated !== (projectExecution.kind !== 'host')) {
-    throw new Error('Validation execution settings changed. / 验证执行设置已变化。');
-  }
   const configNames = (await readdir(cwd)).filter(name => VALIDATION_CONFIG.test(name)).sort();
   const args = selected.trim().split(/\s+/u);
   if (args.length === 2 && args[0] === 'node' && args[1] === 'out-test/test/runTests.js'
@@ -106,10 +96,8 @@ export async function inspectValidationSnapshot(folder: vscode.WorkspaceFolder, 
   if (npmrc?.isSymbolicLink() || (npmrc && !npmrc.isFile())) {
     throw new Error('Cannot verify the project npm configuration target. / 无法核实项目 npm 配置的目标。');
   }
-  // The isolated environment confines script-shell and other npm project settings.
   // Bind the file to the reviewed launch without sharing npm tokens or configuration values.
-  const npmrcIdentity = npmrc && (isolated ? hashApprovalText(await readConfig('.npmrc'))
-    : [npmrc.dev, npmrc.ino, npmrc.size, npmrc.mtimeMs, npmrc.ctimeMs]);
+  const npmrcIdentity = npmrc && hashApprovalText(await readConfig('.npmrc'));
   const cwdUri = folder.uri.toString();
   const scriptEvidence = JSON.stringify(entries);
   const evidence = createBoundedReviewText(redactSensitiveReviewText(scriptEvidence, 12_000));
@@ -117,11 +105,9 @@ export async function inspectValidationSnapshot(folder: vscode.WorkspaceFolder, 
   const configFingerprint = hashApprovalValue({ cwd, entries, configs, npmrcIdentity, manifest: hashApprovalText(manifest) });
   const { cliIdentity, ...runtimeIdentity } = identity;
   const launchFacts = { cwdUri, configFingerprint, ...runtimeIdentity, argv, env, cliIdentity };
-  const fingerprint = hashApprovalValue({ ...launchFacts, projectExecution: projectExecution?.fingerprint });
+  const fingerprint = hashApprovalValue(launchFacts);
   return {
-    cwd, cwdUri, executable, argv, env, fingerprint, projectExecution,
-    historicalFingerprint: projectExecution?.kind === 'host' ? hashApprovalValue(launchFacts) : undefined,
-    evidenceComplete: isolated || !npmrc,
+    cwd, cwdUri, executable, argv, env, fingerprint,
     evidence: { ...evidence, totalChars: scriptEvidence.length, contentHash: hashApprovalText(scriptEvidence), truncated: evidenceTruncated },
     configNames
   };
@@ -149,7 +135,7 @@ async function resolveHostNpmLaunch(cwd: string, script: SafeNpmScript, env: Nod
   if (!windows && await lstat(globalConfig).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== 'ENOENT') throw error;
     return undefined;
-  })) throw new Error('The isolated npm configuration path is unexpectedly occupied. / 隔离 npm 配置路径已被占用。');
+  })) throw new Error('The npm configuration path is unexpectedly occupied. / npm 配置路径已被占用。');
   return {
     executable: windows ? node.path : npm.path,
     argv: [...(windowsCli ? [windowsCli] : []), '--userconfig=' + userConfig, '--globalconfig=' + globalConfig,

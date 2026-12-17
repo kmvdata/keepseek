@@ -652,7 +652,6 @@ export function getScript(): string {
     const settingsMenu = document.getElementById('settingsMenu');
     const settingsApiKeyMenuItem = document.getElementById('settingsApiKeyMenuItem');
     const settingsHistoryMenuItem = document.getElementById('settingsHistoryMenuItem');
-    const settingsExecutionBackendMenuItem = document.getElementById('settingsExecutionBackendMenuItem');
     const settingsRequestTimeoutValue = document.getElementById('settingsRequestTimeoutValue');
     let pendingModelRequestTimeoutSeconds = null;
     let pendingModelRequestTimeoutFocus = false;
@@ -1286,15 +1285,6 @@ ${conversationsStateFragment.source}
         event.stopPropagation();
         closeSettingsMenu();
         vscode.postMessage({ type: 'openHistorySettings' });
-      });
-    }
-
-    if (settingsExecutionBackendMenuItem) {
-      settingsExecutionBackendMenuItem.addEventListener('click', function(event) {
-        event.preventDefault();
-        event.stopPropagation();
-        closeSettingsMenu();
-        vscode.postMessage({ type: 'configureExecutionBackend' });
       });
     }
 
@@ -3871,6 +3861,7 @@ ${conversationsSessionListFragment.source}
         ? 'draftRunBoundary_readonly_no_backend'
         : 'draftRunBoundary_' + record.boundary;
       if (t(boundaryKey) !== boundaryKey) appendDraftRunField(container, t('draftRunExecutionBoundary'), t(boundaryKey), false);
+      if (record.boundarySource === 'project_execution_host') return;
       if (record.enforcement) {
         var enforcementKey = 'draftRunEnforcement_' + record.enforcement;
         if (t(enforcementKey) !== enforcementKey) appendDraftRunField(container, t('draftRunEnforcement'), t(enforcementKey), false);

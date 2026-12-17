@@ -233,7 +233,6 @@ export class SpawnDraftRunExecutor implements DraftRunExecutorAdapter {
       let queryOutputTruncated = false;
       let remoteListingOutput = '';
       let remoteListingTruncated = false;
-      let isolationStderr = '';
       const stdoutDecoder = new StringDecoder('utf8');
       const stderrDecoder = new StringDecoder('utf8');
       const emit = (stream: DraftRunOutputChunk['stream'], text: string) => {
@@ -283,9 +282,6 @@ export class SpawnDraftRunExecutor implements DraftRunExecutorAdapter {
           }
           return;
         }
-        if (stream === 'stderr' && boundary && boundary.kind !== 'host' && isolationStderr.length < 4_096) {
-          isolationStderr = (isolationStderr + text).slice(0, 4_096);
-        }
         if (gitLocalQuery) {
           // Query facts must be interpreted from complete bounded stdout, never
           // from the store's display head/tail or from a model's claim.
@@ -308,10 +304,6 @@ export class SpawnDraftRunExecutor implements DraftRunExecutorAdapter {
         if (exitCloseTimer) clearTimeout(exitCloseTimer);
         if (terminationSettleTimer) clearTimeout(terminationSettleTimer);
         input.signal?.removeEventListener('abort', abortExecution);
-        const possibleStartupFailure = started && isolationMayHaveFailedBeforeDispatch(boundary, outcome, isolationStderr);
-        if (possibleStartupFailure && !outcome.cancelled && !outcome.timedOut) {
-          outcome.error ??= 'The isolation launcher reported an error before command dispatch could be verified. / 隔离启动器报告错误，无法核实命令是否已派发。';
-        }
         if (gitRemote) {
           if (outcome.exitCode === 0 && !outcome.error && gitRemote.kind === 'query') {
             try {
@@ -354,8 +346,8 @@ export class SpawnDraftRunExecutor implements DraftRunExecutorAdapter {
           this.running.delete(input.draftRun.id);
           pty.write(`\r\n[KeepSeek DraftRun ${formatOutcomeLabel(outcome)}]\r\n`);
           pty.finishRun();
-          resolve({ ...outcome, started: started && !possibleStartupFailure ? true : spawnFailed ? false : undefined,
-            phase: cleanupError || possibleStartupFailure ? 'result_unknown' : spawnFailed ? 'spawn_failed' : outcome.exitCode !== undefined || outcome.signal
+          resolve({ ...outcome, started: started ? true : spawnFailed ? false : undefined,
+            phase: cleanupError ? 'result_unknown' : spawnFailed ? 'spawn_failed' : outcome.exitCode !== undefined || outcome.signal
               ? 'exited' : 'result_unknown' });
         };
         if (launch.cleanup) void launch.cleanup().then(() => complete(), complete);
@@ -505,16 +497,6 @@ export class SpawnDraftRunExecutor implements DraftRunExecutorAdapter {
     const created = { terminal, pty };
     this.sessionTerminals.set(sessionId, created);
     return created;
-  }
-}
-
-function isolationMayHaveFailedBeforeDispatch(boundary: ProjectExecutionBoundary | undefined,
-  outcome: DraftRunExecutionOutcome, stderr: string): boolean {
-  if (!boundary || boundary.kind === 'host' || outcome.exitCode === 0) return false;
-  if (outcome.exitCode === undefined) return true;
-  switch (boundary.kind) {
-    case 'seatbelt': return /^sandbox-exec:/mu.test(stderr);
-    case 'bubblewrap': return /^bwrap:/mu.test(stderr);
   }
 }
 

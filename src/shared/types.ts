@@ -652,7 +652,8 @@ export interface DraftRunSpec {
   /** Host-generated Python launch identity. DraftRun tool arguments cannot set it. */
   pythonEnvironment?: DraftRunPythonEnvironment;
   /** Host-resolved backend boundary at preparation time. Not hash-bound and
-   * never tool input; approval records the verified dispatch separately. */
+   * never tool input; approval records the verified dispatch separately. Legacy
+   * persisted decisions may still carry the removed isolation boundaries. */
   executionBoundary?: DraftRunBoundaryDecision;
 }
 
@@ -743,9 +744,9 @@ export interface DraftRunBoundaryDecision {
   boundary: DraftRunBoundaryKind;
   enforcement: DraftRunEnforcement;
   boundarySource: DraftRunBoundarySource;
-  /** Host fallback that is valid only because the command has no write effect. */
+  /** Legacy persisted fact: host fallback valid only for a read-only command. */
   readonlyOnly?: true;
-  /** No backend is available and this write command needs explicit host consent. */
+  /** Legacy persisted fact: write command that needed explicit host consent. */
   requiresConsent?: true;
 }
 
@@ -757,7 +758,7 @@ export interface DraftRunDispatch {
   args?: string[];
   enforcement?: DraftRunEnforcement;
   boundarySource?: DraftRunBoundarySource;
-  /** Only the Windows auto read-only host fallback sets this fact. */
+  /** Legacy persisted fact from the removed Windows read-only host fallback. */
   readonly?: true;
 }
 

@@ -7,7 +7,6 @@ import { getFileReferenceAuthorizationKey } from '../../context/references/fileR
 import { findCanonicalWorkspaceFolder } from './pathScope';
 import { inspectGitCommandReplan, type GitCommandReplan } from './commandSemantics';
 import type { CommandScope } from './commandScope';
-import { HostExecutionConsentRequiredError } from '../../runs/executionBackend';
 
 export class CommandCapabilityError extends Error {
   public constructor(public readonly diagnostic: CommandCapabilityDiagnostic) {
@@ -49,8 +48,7 @@ export function assertValidGitCommitArguments(spec: DraftRunSpec): void {
 
 export function getDraftRunLaunchRefusal(scope: CommandScope): string | undefined {
   const diagnostic = scope.diagnostics.find(item => ['script_entry_unverified', 'launch_scope_unverified',
-    'foreign_path', 'path_resolution'].includes(item.code)
-    || item.code === 'interpreter_identity' && (!scope.projectExecution || scope.projectExecution.kind === 'host'));
+    'foreign_path', 'path_resolution', 'interpreter_identity'].includes(item.code));
   // The extension host never re-reads PATH: a tool installed or added to PATH
   // after VS Code started resolves in an integrated terminal but not here, so
   // the refusal has to name the launcher and the remedy instead of staying opaque.
@@ -60,7 +58,7 @@ export function getDraftRunLaunchRefusal(scope: CommandScope): string | undefine
     + `installing a tool or changing PATH. Nothing executed. / 启动程序 "${program}" 无法从扩展宿主的 PATH 解析，`
     + `无法核实实际可执行文件。扩展宿主沿用启动时的 PATH：安装工具或修改 PATH 后请完全重启 VS Code。尚未执行。`
     : 'The exact launch cannot be verified. / 无法核实实际启动配置。';
-  return diagnostic?.message ?? scope.projectExecutionUnavailable ?? (!scope.boundLauncher ? unresolved : undefined);
+  return diagnostic?.message ?? (!scope.boundLauncher ? unresolved : undefined);
 }
 
 export async function validateDraftRunBeforeApproval(
@@ -79,11 +77,6 @@ export async function validateDraftRunBeforeApproval(
   // Approve all is a straight-through mode: it neither verifies the launch
   // profile nor waits for an external-directory authorization.
   if (mode !== 'approve-all') checkDraftRunApprovalBoundary(draftRun, authorizedExternalReferenceUris);
-  // Windows auto without an isolation backend: a write command never falls
-  // through to host execution; the provider asks for one explicit consent.
-  if (scope?.hostExecutionConsentRequired && !fullAccess) {
-    throw new HostExecutionConsentRequiredError(scope.projectExecutionUnavailable);
-  }
   if (!scope) {
     const cwdUri = vscode.Uri.parse(draftRun.spec.cwdUri);
     const stat = await vscode.workspace.fs.stat(cwdUri);
@@ -99,10 +92,6 @@ export async function validateDraftRunBeforeApproval(
   } else if (!fullAccess) {
     const launchFailure = getDraftRunLaunchRefusal(scope);
     if (launchFailure) throw new Error(launchFailure);
-  }
-  if (mode === 'ask' && !draftRun.spec.restricted && !scope?.semantics?.gitRemote && !scope?.projectExecution && !fullAccess) {
-    throw new Error(scope?.projectExecutionUnavailable
-      ?? 'The project execution boundary is missing. / 缺少工程执行边界。');
   }
   if (mode !== 'approve-all') checkDraftRunApprovalBoundary(draftRun, authorizedExternalReferenceUris);
   const diagnosis = fullAccess ? undefined

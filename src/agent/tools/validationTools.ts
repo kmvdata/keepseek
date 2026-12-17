@@ -2,8 +2,6 @@ import { redactSensitiveReviewText } from '../../approvals/sensitiveText';
 import { acquireWriteLease } from '../../sessions/queue/writeLeaseRegistry';
 import { spawn } from 'node:child_process';
 import { terminateProcessTree } from '../../runs/draftRunExecutor';
-import { prepareProjectExecution, ProjectExecutionBackendUnavailableError, ProjectExecutionUnavailableError } from '../../runs/projectExecutionIsolation';
-import { resolveExecutionBackendPlan } from '../../runs/executionBackend';
 import { inspectValidationSnapshot, ValidationUnavailableError, type ValidationSnapshot } from './validationSnapshot';
 import * as vscode from 'vscode';
 import {
@@ -102,7 +100,6 @@ export class ValidationToolService implements ValidationToolAdapter {
     }
 
     const expectedScope = input.script === 'test' ? 'validation_test' : 'validation_compile_lint';
-    const approvalMode = input.approvalMode;
     const authorizationError = inspectValidationAuthorization(input.authorization, input.script, expectedScope);
     if (authorizationError) {
       return JSON.stringify(createResult({
@@ -131,9 +128,8 @@ export class ValidationToolService implements ValidationToolAdapter {
 
     const taskName = `KeepSeek: npm run ${input.script}`;
     try {
-      const snapshot = await inspectValidationSnapshot(workspaceFolder, input.script, approvalMode);
+      const snapshot = await inspectValidationSnapshot(workspaceFolder, input.script);
       if (!vscode.workspace.isTrusted || input.signal?.aborted || !vscode.workspace.workspaceFolders?.includes(workspaceFolder)
-        || !snapshot.evidenceComplete
         || (input.expectedSnapshot && input.expectedSnapshot !== snapshot.fingerprint)) {
         throw new Error(localizeValidation(input.language, 'snapshotChanged'));
       }
@@ -156,7 +152,7 @@ export class ValidationToolService implements ValidationToolAdapter {
       try {
         outcome = await executeValidation(snapshot, remainingMs, input.signal, async () => {
           if (!vscode.workspace.workspaceFolders?.includes(workspaceFolder)) return false;
-          const current = await inspectValidationSnapshot(workspaceFolder, input.script, approvalMode);
+          const current = await inspectValidationSnapshot(workspaceFolder, input.script);
           return current.fingerprint === snapshot.fingerprint;
         }, input.language);
       } finally {
@@ -219,11 +215,10 @@ export async function getAvailableSafeValidationScripts(approvalMode?: ApprovalM
     return [];
   }
   const scripts = await readNpmScripts(workspaceFolder);
-  const isolated = approvalMode === 'ask' && resolveExecutionBackendPlan().kind !== 'host';
   const definitions = SAFE_NPM_SCRIPT_ORDER.map((script) => ({ script, definition: scripts?.[script] }));
   return definitions
     .filter((entry): entry is { script: SafeNpmScript; definition: string } =>
-      typeof entry.definition === 'string' && (isolated || !hasValidationBlockingRisk(entry.definition))
+      typeof entry.definition === 'string' && !hasValidationBlockingRisk(entry.definition)
     )
     .map(({ script }) => script);
 }
@@ -272,24 +267,14 @@ export async function preflightSafeValidation(input: {
     return { status: 'blocked', error: localizeValidation(input.language, 'workspaceMissing') };
   }
   try {
-    const snapshot = await inspectValidationSnapshot(workspaceFolder, input.script, input.approvalMode);
-    if (!snapshot.evidenceComplete) return { status: 'blocked', failureCode: 'insufficient_launch_evidence',
-      error: input.language === 'en' ? 'The fixed validation launch is missing required evidence. Nothing executed.'
-        : '固定验证的启动证据不足，尚未执行。' };
+    const snapshot = await inspectValidationSnapshot(workspaceFolder, input.script);
     const index = (vscode.workspace.workspaceFolders ?? []).findIndex(folder => folder.uri.toString() === workspaceFolder.uri.toString());
     return { status: 'ready', script: input.script, workspaceRootId: `root-${index + 1}:${workspaceFolder.name}`, snapshot };
   } catch (error) {
     if (error instanceof ValidationUnavailableError) {
       return { status: 'unavailable', script: input.script, error: unavailableValidationMessage(input.language, input.script, error) };
     }
-    const hostConsentHint = error instanceof ProjectExecutionBackendUnavailableError
-      && error.reason === 'host_consent_required'
-      ? (input.language === 'en'
-        ? ' Fixed validation writes to the workspace, so it needs an explicit host choice: run "KeepSeek: Use Host Execution for Project Commands (This Machine)" and retry.'
-        : ' 固定验证会写入工作区，需要显式选择宿主权限：请运行 “KeepSeek: Use Host Execution for Project Commands (This Machine)” 后重试。')
-      : '';
-    return { status: 'blocked', failureCode: error instanceof ProjectExecutionUnavailableError ? 'insufficient_launch_evidence' : undefined,
-      error: (error instanceof Error ? error.message : String(error)) + hostConsentHint };
+    return { status: 'blocked', error: error instanceof Error ? error.message : String(error) };
   }
 }
 
@@ -438,50 +423,43 @@ async function executeValidation(snapshot: ValidationSnapshot, timeoutMs: number
 Promise<{ exitCode?: number; timedOut: boolean; aborted: boolean; output?: string }> {
   if (signal?.aborted) return { timedOut: false, aborted: true };
   const deadline = Date.now() + timeoutMs;
-  const prepared = snapshot.projectExecution
-    ? await prepareProjectExecution(snapshot.projectExecution, snapshot.executable, snapshot.argv, snapshot.env, signal)
-    : undefined;
-  try {
-    if (signal?.aborted) return { timedOut: false, aborted: true };
-    if ((prepared && !await verifySnapshot()) || !vscode.workspace.isTrusted) {
-      throw new Error(localizeValidation(language, 'snapshotChanged'));
-    }
-    if (signal?.aborted) return { timedOut: false, aborted: true };
-    const remainingMs = deadline - Date.now();
-    if (remainingMs <= 0) return { timedOut: true, aborted: false };
-    return await new Promise((resolve, reject) => {
-      const child = spawn(prepared?.executable ?? snapshot.executable, prepared?.args ?? snapshot.argv, {
-        cwd: prepared?.cwd ?? snapshot.cwd, env: prepared?.env ?? snapshot.env,
-        shell: false, stdio: ['ignore', 'pipe', 'pipe', ...(prepared?.extraFds ?? [])], detached: process.platform !== 'win32'
-      });
-      let output = '';
-      const capture = (text: string) => { output = (output + text).slice(-8_000); };
-      child.stdout?.setEncoding('utf8').on('data', capture);
-      child.stderr?.setEncoding('utf8').on('data', capture);
-      const cleanUp = () => {
-        clearTimeout(timer);
-        signal?.removeEventListener('abort', stop);
-      };
-      const stop = () => {
-        terminateProcessTree(child);
-        cleanUp();
-        resolve({ timedOut: false, aborted: true });
-      };
-      const timer = setTimeout(() => {
-        terminateProcessTree(child);
-        cleanUp();
-        resolve({ timedOut: true, aborted: false });
-      }, remainingMs);
-      signal?.addEventListener('abort', stop, { once: true });
-      child.once('error', error => { cleanUp(); reject(error); });
-      child.once('close', code => {
-        cleanUp();
-        resolve({ exitCode: code ?? undefined, timedOut: false, aborted: false, output: redactSensitiveReviewText(output, 8_000) });
-      });
-    });
-  } finally {
-    await prepared?.cleanup?.();
+  if (signal?.aborted) return { timedOut: false, aborted: true };
+  if (!await verifySnapshot() || !vscode.workspace.isTrusted) {
+    throw new Error(localizeValidation(language, 'snapshotChanged'));
   }
+  if (signal?.aborted) return { timedOut: false, aborted: true };
+  const remainingMs = deadline - Date.now();
+  if (remainingMs <= 0) return { timedOut: true, aborted: false };
+  return await new Promise((resolve, reject) => {
+    const child = spawn(snapshot.executable, snapshot.argv, {
+      cwd: snapshot.cwd, env: snapshot.env,
+      shell: false, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32'
+    });
+    let output = '';
+    const capture = (text: string) => { output = (output + text).slice(-8_000); };
+    child.stdout?.setEncoding('utf8').on('data', capture);
+    child.stderr?.setEncoding('utf8').on('data', capture);
+    const cleanUp = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', stop);
+    };
+    const stop = () => {
+      terminateProcessTree(child);
+      cleanUp();
+      resolve({ timedOut: false, aborted: true });
+    };
+    const timer = setTimeout(() => {
+      terminateProcessTree(child);
+      cleanUp();
+      resolve({ timedOut: true, aborted: false });
+    }, remainingMs);
+    signal?.addEventListener('abort', stop, { once: true });
+    child.once('error', error => { cleanUp(); reject(error); });
+    child.once('close', code => {
+      cleanUp();
+      resolve({ exitCode: code ?? undefined, timedOut: false, aborted: false, output: redactSensitiveReviewText(output, 8_000) });
+    });
+  });
 }
 
 function localizeValidation(

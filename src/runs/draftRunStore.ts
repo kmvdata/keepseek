@@ -1030,13 +1030,9 @@ export class DraftRunStore {
         const approvedScope = await verifyScope();
         assertAuthorized();
         const transport = approvedScope.verifiedRemoteLaunch;
-        const profile = approvedScope.scope?.projectExecution;
-        const boundary = transport ? 'git_transport'
-          : approvedScope.restrictedLaunch ? 'restricted_python' : profile?.kind ?? 'host';
-        const boundaryFacts = describeExecutionBoundaryFacts(boundary, {
-          readonlyFallback: profile?.kind === 'host' && profile.readonlyFallback === true,
-          readonly: approvedScope.scope?.readonlyCommand === true
-        });
+        const boundary = transport ? 'git_transport' as const
+          : approvedScope.restrictedLaunch ? 'restricted_python' as const : 'host' as const;
+        const boundaryFacts = describeExecutionBoundaryFacts(boundary);
         draftRun.dispatch = normalizeDraftRunDispatch(transport ? {
           boundary: 'git_transport', executable: transport.executable, args: transport.args,
           enforcement: boundaryFacts.enforcement, boundarySource: boundaryFacts.boundarySource
@@ -1044,8 +1040,7 @@ export class DraftRunStore {
           boundary,
           executable: approvedScope.restrictedLaunch?.executable ?? approvedScope.scope?.boundLauncher,
           enforcement: boundaryFacts.enforcement,
-          boundarySource: boundaryFacts.boundarySource,
-          readonly: boundaryFacts.readonly
+          boundarySource: boundaryFacts.boundarySource
         });
         draftRun.status = 'approved';
         draftRun.authorizationSource = 'user_click';
