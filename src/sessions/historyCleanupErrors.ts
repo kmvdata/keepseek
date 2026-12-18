@@ -79,7 +79,7 @@ const messages: Record<HistoryCleanupIssueCode, [string, string]> = {
   invalid_options: ['清理参数无效。', 'Invalid cleanup options.'],
   cleanup_busy: ['已有清理操作正在进行。', 'A cleanup operation is already pending.'],
   unavailable: ['清理服务当前不可用。', 'History cleanup is currently unavailable.'],
-  nothing_to_clean: ['没有符合条件的历史会话。', 'No eligible session history. Nothing to clear.']
+  nothing_to_clean: ['没有符合条件的监控记录。', 'No eligible monitor records. Nothing to clear.']
 };
 export function localizeHistoryCleanupIssue(issue: HistoryCleanupIssue, language: string): HistoryCleanupIssue {
   return { ...issue, message: messages[issue.code][language === 'en' ? 1 : 0] };

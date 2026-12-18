@@ -4,14 +4,14 @@ export const historySettingsTemplateFragment: WebviewFragment = {
   id: 'template.dialogs.history-settings',
   source: `
     <div id="historySettingsDialogOverlay" class="settings-overlay hidden">
-      <div class="settings-dialog" role="dialog" aria-modal="true" aria-label="历史会话设置" data-i18n-aria-label="historySettingsDialogLabel">
+      <div class="settings-dialog" role="dialog" aria-modal="true" aria-label="任务监控设置" data-i18n-aria-label="historySettingsDialogLabel">
         <div class="settings-dialog-header">
-          <span class="settings-dialog-title" data-i18n="historySettingsDialogTitle">历史会话</span>
+          <span class="settings-dialog-title" data-i18n="historySettingsDialogTitle">任务监控</span>
         </div>
         <div class="settings-dialog-body">
-          <p class="settings-dialog-desc" data-i18n="historySettingsDialogDesc">历史菜单的时间范围在面板里直接选择并按项目记住；会话按最后更新时间全局最多保留 60 天。</p>
+          <p class="settings-dialog-desc" data-i18n="historySettingsDialogDesc">监控列表的时间范围在面板里直接选择并按项目记住；会话按最后更新时间全局最多保留 60 天。</p>
           <section class="history-cleanup-section" aria-labelledby="historyCleanupHeading">
-            <h3 id="historyCleanupHeading" class="settings-section-title" data-i18n="historyCleanupTitle">清理历史会话</h3>
+            <h3 id="historyCleanupHeading" class="settings-section-title" data-i18n="historyCleanupTitle">清理监控记录</h3>
             <p class="settings-dialog-desc" data-i18n="historyCleanupDescription">手动清理包含收藏会话；使用中的会话会保留。清理前还需确认。</p>
             <div id="historyCleanupForm">
               <label class="settings-field" for="historyCleanupScope">

@@ -4,6 +4,6 @@ import type { WebviewTemplateFragment } from './composition';
 export const sessionMenuFragment: WebviewTemplateFragment = {
   id: 'template.session-menu',
   source: `
-    <div id="sessionMenu" class="session-menu hidden" role="menu" aria-label="Session history" data-i18n-aria-label="sessionHistory"></div>
+    <div id="sessionMenu" class="session-menu hidden" role="menu" aria-label="Monitor" data-i18n-aria-label="sessionHistory"></div>
 `
 };
