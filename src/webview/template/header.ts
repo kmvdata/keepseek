@@ -15,11 +15,22 @@ export const shellOpenFragment: WebviewTemplateFragment = {
           </svg>
         </button>
         <button type="button" class="header-tab" id="historyTab" title="Monitor" aria-label="Monitor" aria-haspopup="menu" aria-expanded="false" data-i18n-title="sessionHistory" data-i18n-aria-label="sessionHistory">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="12" cy="12" r="10"/>
-            <polyline points="12 6 12 12 16 14"/>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="3.5" cy="6" r="1.6" fill="currentColor" stroke="none"/>
+            <line x1="8" y1="6" x2="13.5" y2="6"/>
+            <rect x="16.5" y="5" width="5" height="2" rx="1"/>
+            <rect x="16.5" y="5" width="3.6" height="2" rx="1" fill="currentColor" stroke="none"/>
+            <circle cx="3.5" cy="12" r="1.6" fill="currentColor" fill-opacity="0.45" stroke="none"/>
+            <line x1="8" y1="12" x2="13.5" y2="12"/>
+            <rect x="16.5" y="11" width="5" height="2" rx="1"/>
+            <rect x="16.5" y="11" width="2" height="2" rx="1" fill="currentColor" fill-opacity="0.45" stroke="none"/>
+            <circle cx="3.5" cy="18" r="1.6" fill="currentColor" stroke="none"/>
+            <line x1="8" y1="18" x2="13.5" y2="18"/>
+            <rect x="16.5" y="17" width="5" height="2" rx="1"/>
+            <rect x="16.5" y="17" width="5" height="2" rx="1" fill="currentColor" stroke="none"/>
           </svg>
         </button>
+          </svg>
         <button type="button" class="header-tab" id="newChatTab" title="New session" aria-label="New session" data-i18n-title="newSession" data-i18n-aria-label="newSession">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>

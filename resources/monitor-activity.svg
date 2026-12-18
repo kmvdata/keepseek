@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="任务执行状态">
+  <title>任务执行状态</title>
+  <!-- 行 1：运行中（实心状态点 + 部分负载条） -->
+  <circle cx="3.5" cy="6" r="1.6" fill="currentColor" stroke="none"/>
+  <line x1="8" y1="6" x2="13.5" y2="6"/>
+  <rect x="16.5" y="5" width="5" height="2" rx="1"/>
+  <rect x="16.5" y="5" width="3.6" height="2" rx="1" fill="currentColor" stroke="none"/>
+
+  <!-- 行 2：等待/阻塞（半透明状态点 + 短负载条） -->
+  <circle cx="3.5" cy="12" r="1.6" fill="currentColor" fill-opacity="0.45" stroke="none"/>
+  <line x1="8" y1="12" x2="13.5" y2="12"/>
+  <rect x="16.5" y="11" width="5" height="2" rx="1"/>
+  <rect x="16.5" y="11" width="2" height="2" rx="1" fill="currentColor" fill-opacity="0.45" stroke="none"/>
+
+  <!-- 行 3：已完成（实心状态点 + 满负载条） -->
+  <circle cx="3.5" cy="18" r="1.6" fill="currentColor" stroke="none"/>
+  <line x1="8" y1="18" x2="13.5" y2="18"/>
+  <rect x="16.5" y="17" width="5" height="2" rx="1"/>
+  <rect x="16.5" y="17" width="5" height="2" rx="1" fill="currentColor" stroke="none"/>
+</svg>

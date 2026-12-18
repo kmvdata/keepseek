@@ -241,10 +241,7 @@ export const accountSettingsRenderFragment: WebviewFragment = {
             var contextCapability = document.createElement('span');
             contextCapability.className = 'settings-model-capability settings-model-context-capability';
             var contextLabel = document.createElement('span');
-            var isEstimated = model.contextWindowSource === 'guessed' || model.contextWindowSource === 'fallback';
-            contextLabel.textContent = t('contextWindowTokens')
-              + (isEstimated ? ' (' + t('estimatedValue') + ')' : '')
-              + ': ';
+            contextLabel.textContent = t('contextWindowTokens') + ': ';
             var contextValue = document.createElement('button');
             contextValue.type = 'button';
             contextValue.className = 'settings-model-context-value';
@@ -265,10 +262,7 @@ export const accountSettingsRenderFragment: WebviewFragment = {
             var outputCapability = document.createElement('span');
             outputCapability.className = 'settings-model-capability settings-model-output-capability';
             var outputLabel = document.createElement('span');
-            var isOutputEstimated = model.maxOutputSource === 'guessed' || model.maxOutputSource === 'fallback';
-            outputLabel.textContent = t('maxOutputTokens')
-              + (isOutputEstimated ? ' (' + t('estimatedValue') + ')' : '')
-              + ': ';
+            outputLabel.textContent = t('maxOutputTokens') + ': ';
             var outputValue = document.createElement('button');
             outputValue.type = 'button';
             outputValue.className = 'settings-model-context-value settings-model-output-value';
@@ -322,8 +316,10 @@ export const accountSettingsRenderFragment: WebviewFragment = {
             defaultSlot.append(defaultButton);
           }
           actions.append(defaultSlot);
+          var options = document.createElement('div');
+          options.className = 'settings-model-options';
           var enableLabel = document.createElement('label');
-          enableLabel.className = 'settings-model-enable';
+          enableLabel.className = 'settings-model-option settings-model-enable';
           enableLabel.title = model.agentCompatible === false
             ? t('resourceUnavailableToTextAgent')
             : t('enableModel', { modelId: model.id });
@@ -332,6 +328,10 @@ export const accountSettingsRenderFragment: WebviewFragment = {
           enableCheckbox.checked = model.enabled !== false;
           enableCheckbox.disabled = controlsDisabled || model.agentCompatible === false;
           enableCheckbox.setAttribute('aria-label', enableLabel.title);
+          var enableText = document.createElement('span');
+          enableText.className = 'settings-model-option-label';
+          enableText.textContent = t('modelEnableLabel');
+          enableLabel.append(enableText);
           enableCheckbox.addEventListener('change', function() {
             var nextEnabled = enableCheckbox.checked;
             function restoreCheckedState() {
@@ -369,12 +369,12 @@ export const accountSettingsRenderFragment: WebviewFragment = {
             beginSettingsDialogAction('set-model-enabled', t('updatingModelAvailability'));
           });
           enableLabel.append(enableCheckbox);
-          actions.append(enableLabel);
+          options.append(enableLabel);
           var visionTemplate = document.getElementById('settingsModelVisionLabelTemplate');
           var visionLabel = visionTemplate && visionTemplate.content && visionTemplate.content.firstElementChild
             ? visionTemplate.content.firstElementChild.cloneNode(true)
             : document.createElement('label');
-          visionLabel.className = 'settings-model-vision';
+          visionLabel.className = 'settings-model-option settings-model-vision';
           visionLabel.title = model.agentCompatible === false
             ? t('resourceUnavailableToTextAgent')
             : t('enableVision', { modelId: model.id });
@@ -421,7 +421,8 @@ export const accountSettingsRenderFragment: WebviewFragment = {
             });
             beginSettingsDialogAction('set-model-vision', t('updatingModelVision'));
           });
-          actions.append(visionLabel);
+          options.append(visionLabel);
+          actions.append(options);
           if (manualModelIds.indexOf(model.id) >= 0) {
             var removeBtn = document.createElement('button');
             removeBtn.type = 'button';

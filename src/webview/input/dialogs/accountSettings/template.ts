@@ -71,7 +71,7 @@ export const accountSettingsTemplateFragment: WebviewFragment = {
                   <div class="settings-account-section-header settings-model-header">
                     <div>
                       <span id="settingsModelsTitle" class="settings-section-heading" data-i18n="modelListTitle">模型</span>
-                      <span id="settingsModelsHint" class="settings-field-hint" data-i18n="modelListHint">仅勾选的文本模型会出现在“切换模型”列表中；上下文窗口与最大输出用 K/M tokens 表示，点击数值可修改。图像生成、语音合成资源会保留在清单中，但不适用于文本 Agent。</span>
+                      <span id="settingsModelsHint" class="settings-field-hint" data-i18n="modelListHint">仅勾选的文本模型会出现在“切换模型”列表中；上下文窗口与最大输出用 K/M tokens 表示，点击数值可修改。勾选“启用”才会在“切换模型”中出现；勾选“VL”表示该模型支持图片输入。图像生成、语音合成资源会保留在清单中，但不适用于文本 Agent。</span>
                     </div>
                     <button id="settingsRefreshModelsBtn" type="button" class="secondary" data-i18n="refreshModels">刷新模型</button>
                     <button id="settingsAddModelBtn" type="button" class="secondary" data-i18n="addModel">添加模型</button>
@@ -79,9 +79,9 @@ export const accountSettingsTemplateFragment: WebviewFragment = {
                   <div id="settingsModelList" class="settings-model-list"></div>
                   <div id="settingsModelEmpty" class="settings-empty-state hidden" data-i18n="modelsEmpty">没有可用模型；非官网来源请手动添加模型 ID。</div>
                   <template id="settingsModelVisionLabelTemplate">
-                    <label class="settings-model-vision">
+                    <label class="settings-model-option settings-model-vision">
                       <input class="settings-model-vision-checkbox" type="checkbox" />
-                      <span class="settings-model-vision-label"></span>
+                      <span class="settings-model-option-label settings-model-vision-label"></span>
                     </label>
                   </template>
                   <div class="settings-manual-model hidden">

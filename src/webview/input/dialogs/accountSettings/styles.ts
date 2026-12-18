@@ -350,53 +350,44 @@ export const accountSettingsStylesFragment: WebviewFragment = {
       gap: 6px;
     }
 
-    .settings-model-enable {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      width: 20px;
-      height: 20px;
-      cursor: pointer;
-    }
-
-    .settings-model-enable input {
-      width: 14px;
-      height: 14px;
-      margin: 0;
-      accent-color: var(--vscode-focusBorder);
-      cursor: pointer;
-    }
-
-    .settings-model-enable input:disabled {
-      cursor: default;
-    }
-
-    .settings-model-vision {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      gap: 3px;
-      height: 20px;
-      padding: 0 2px;
-      cursor: pointer;
-      font-size: 10px;
+    .settings-model-options {
+      display: flex;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 2px;
+      min-width: 0;
       color: var(--vscode-descriptionForeground);
     }
 
-    .settings-model-vision input {
+    .settings-model-option {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      min-height: 18px;
+      cursor: pointer;
+      color: var(--vscode-descriptionForeground);
+      font-size: 11px;
+      line-height: 1;
+    }
+
+    .settings-model-option input {
+      flex: none;
       width: 14px;
       height: 14px;
       margin: 0;
-      accent-color: var(--vscode-focusBorder);
+      accent-color: var(--vscode-descriptionForeground);
       cursor: pointer;
     }
 
-    .settings-model-vision input:disabled {
+    .settings-model-option input:disabled {
       cursor: default;
     }
 
-    .settings-model-vision-label {
+    .settings-model-option-label {
       line-height: 1;
+      font-size: 11px;
+      color: var(--vscode-descriptionForeground);
+      white-space: nowrap;
       user-select: none;
     }
 
