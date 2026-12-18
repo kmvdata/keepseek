@@ -93,6 +93,7 @@ export type WebviewMessage =
   | { type: 'setDefaultModel'; sourceId: string; modelId: string }
   | { type: 'setModelContextWindow'; sourceId: string; modelId: string; contextWindowTokens: number }
   | { type: 'setModelMaxOutput'; sourceId: string; modelId: string; maxOutputTokens: number }
+  | { type: 'setModelVision'; sourceId: string; modelId: string; vision: boolean }
   | { type: 'saveModelSource'; sourceId: string; name?: string; apiKey: string; baseUrl: string }
   | { type: 'deleteModelSource'; sourceId: string }
   | { type: 'refreshSourceModels'; sourceId: string }

@@ -197,7 +197,8 @@ export class ModelSourceService {
       ...(normalizedContextWindowTokens
         ? { contextWindowTokens: normalizedContextWindowTokens }
         : {}),
-      ...(current?.maxOutputTokens ? { maxOutputTokens: current.maxOutputTokens } : {})
+      ...(current?.maxOutputTokens ? { maxOutputTokens: current.maxOutputTokens } : {}),
+      ...(current?.vision === true ? { vision: true } : {})
     };
     if (index >= 0) {
       models[index] = next;
@@ -241,7 +242,48 @@ export class ModelSourceService {
     const next: ModelSourceModel = {
       id: trimmedModelId,
       ...(current?.contextWindowTokens ? { contextWindowTokens: current.contextWindowTokens } : {}),
-      ...(normalizedMaxOutputTokens ? { maxOutputTokens: normalizedMaxOutputTokens } : {})
+      ...(normalizedMaxOutputTokens ? { maxOutputTokens: normalizedMaxOutputTokens } : {}),
+      ...(current?.vision === true ? { vision: true } : {})
+    };
+    if (index >= 0) {
+      models[index] = next;
+    } else {
+      models.push(next);
+    }
+    const updated = await this.sourceStore.updateSource(source.id, { models });
+    if (!updated) {
+      throw new Error('Model source not found.');
+    }
+    return updated;
+  }
+
+  public async setModelVision(
+    sourceId: string,
+    modelId: string,
+    vision: boolean
+  ): Promise<ModelSource> {
+    const trimmedModelId = modelId.trim();
+    const source = await this.sourceStore.getSource(sourceId);
+    if (!source) {
+      throw new Error('Model source not found.');
+    }
+    const knownModel = createModelCatalog([source], { includeDisabledModels: true })
+      .find((model) => model.id === trimmedModelId);
+    if (!knownModel) {
+      throw new Error('Model not found in this source.');
+    }
+    if (knownModel.agentCompatible === false) {
+      throw new Error('Visual capability does not apply to this resource.');
+    }
+
+    const models: ModelSourceModel[] = source.models.map((model) => ({ ...model }));
+    const index = models.findIndex((model) => model.id === trimmedModelId);
+    const current = index >= 0 ? models[index] : undefined;
+    const next: ModelSourceModel = {
+      id: trimmedModelId,
+      ...(current?.contextWindowTokens ? { contextWindowTokens: current.contextWindowTokens } : {}),
+      ...(current?.maxOutputTokens ? { maxOutputTokens: current.maxOutputTokens } : {}),
+      ...(vision === true ? { vision: true } : {})
     };
     if (index >= 0) {
       models[index] = next;
@@ -326,7 +368,8 @@ export class ModelSourceService {
     const next: ModelSourceModel = {
       id: modelId,
       contextWindowTokens: capabilities.contextWindowTokens ?? current?.contextWindowTokens,
-      maxOutputTokens: capabilities.maxOutputTokens ?? current?.maxOutputTokens
+      maxOutputTokens: capabilities.maxOutputTokens ?? current?.maxOutputTokens,
+      ...(current?.vision === true ? { vision: true } : {})
     };
     if (index >= 0) {
       models[index] = next;

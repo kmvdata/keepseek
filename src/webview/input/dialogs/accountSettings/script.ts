@@ -260,6 +260,9 @@ export const accountSettingsHelpersFragment: WebviewFragment = {
             || source.nonTextModelKind === 'speech-synthesis') {
             model.nonTextModelKind = source.nonTextModelKind;
           }
+          if (typeof source.vision === 'boolean') {
+            model.vision = source.vision;
+          }
         }
         var cachedModels = account.modelCache && Array.isArray(account.modelCache.models)
           ? account.modelCache.models

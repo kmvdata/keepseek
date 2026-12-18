@@ -358,7 +358,8 @@ export function normalizeSourceModels(value: unknown): ModelSourceModel[] {
     models.push({
       id,
       ...(contextWindowTokens ? { contextWindowTokens } : {}),
-      ...(maxOutputTokens ? { maxOutputTokens } : {})
+      ...(maxOutputTokens ? { maxOutputTokens } : {}),
+      ...(item.vision === true ? { vision: true } : {})
     });
   }
   return models;

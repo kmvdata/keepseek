@@ -78,6 +78,12 @@ export const accountSettingsTemplateFragment: WebviewFragment = {
                   </div>
                   <div id="settingsModelList" class="settings-model-list"></div>
                   <div id="settingsModelEmpty" class="settings-empty-state hidden" data-i18n="modelsEmpty">没有可用模型；非官网来源请手动添加模型 ID。</div>
+                  <template id="settingsModelVisionLabelTemplate">
+                    <label class="settings-model-vision">
+                      <input class="settings-model-vision-checkbox" type="checkbox" />
+                      <span class="settings-model-vision-label"></span>
+                    </label>
+                  </template>
                   <div class="settings-manual-model hidden">
                     <label class="settings-field settings-manual-model-id">
                       <span id="settingsManualModelIdLabel" class="settings-field-label" data-i18n="manualModelId">模型 ID</span>

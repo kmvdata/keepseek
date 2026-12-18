@@ -14,6 +14,8 @@ export interface KeepseekModel {
   maxOutputSource?: ModelCapabilitySource;
   /** False for known image-generation or speech-synthesis resources that the text Agent cannot call. */
   agentCompatible?: boolean;
+  /** User-declared vision lane for this source + model. */
+  vision?: boolean;
   nonTextModelKind?: NonTextModelKind;
   anthropicCapabilities?: AnthropicModelCapabilities;
   /** Display name returned by the selected provider's /models endpoint. */

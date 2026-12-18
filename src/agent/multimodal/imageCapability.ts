@@ -19,16 +19,19 @@
  * model (Qwen-VL elsewhere, DeepSeek's public API, Anthropic Messages) was never
  * measured and stays unverified.
  *
- * Policy: only a measured lane is `supported`. Every other lane is `unverified`
- * and refuses to *send* this turn's new images; images already in history
- * degrade to placeholder text so a text-only turn still works. `unsupported`
- * marks a lane that cannot carry images at all in v1. v1 adds no configuration
- * switch for this policy.
+ * Policy: a lane is `supported` when the protocol can carry image parts and
+ * either the user declared this source+model as a vision lane or the lane was
+ * live-measured. The protocol hard block wins over any declaration: an
+ * `openai-responses` lane has no image projection, so it stays `unsupported`
+ * even when declared. Every other lane is `unverified` and refuses to *send*
+ * this turn's new images; images already in history degrade to placeholder
+ * text so a text-only turn still works.
  */
 export type ImageLaneCapability = 'supported' | 'unverified' | 'unsupported';
 
 export type ImageLaneReasonCode =
   | 'image_lane_measured'
+  | 'image_lane_user_declared'
   | 'image_lane_unverified'
   | 'image_lane_unsupported';
 
@@ -52,6 +55,11 @@ const MEASURED_REASON = {
   en: 'This source and endpoint is a lane measured with images.'
 };
 
+const USER_DECLARED_REASON = {
+  zh: '该模型已被声明为视觉通道。',
+  en: 'This model is declared by the user as a vision lane.'
+};
+
 const UNVERIFIED_REASON = {
   zh: '该模型通道未实测图片支持，本轮新增图片未发送。请切换到已实测通道，或移除图片后重发。',
   en: 'This lane has not been measured with images, so this turn\'s new images were not sent. Switch to the measured lane or resend without images.'
@@ -69,11 +77,19 @@ export function resolveImageLaneCapability(input: {
   protocol?: string | null;
   baseUrl?: string | null;
   modelId?: string | null;
+  /** User-declared VL switch for this source + model. */
+  declaredVision?: boolean;
 }): ImageLaneDecision {
   const provider = (input.provider ?? '').trim().toLowerCase();
   const protocol = (input.protocol ?? '').trim().toLowerCase();
   if (protocol === 'openai-responses' || provider === 'openai-responses') {
     return { capability: 'unsupported', reasonCode: 'image_lane_unsupported', reason: UNSUPPORTED_REASON };
+  }
+  // Priority: protocol hard block -> user declaration -> measured whitelist ->
+  // unverified. A declaration can only lift a lane that already projects image
+  // parts, which is every lane that survived the hard block above.
+  if (input.declaredVision === true) {
+    return { capability: 'supported', reasonCode: 'image_lane_user_declared', reason: USER_DECLARED_REASON };
   }
   if (protocol === 'anthropic-messages' || provider === 'anthropic-compatible') {
     return { capability: 'unverified', reasonCode: 'image_lane_unverified', reason: UNVERIFIED_REASON };

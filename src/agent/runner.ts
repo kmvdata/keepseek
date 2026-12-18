@@ -1040,7 +1040,8 @@ export class AgentLoop {
       provider: runtimeConfig.provider,
       protocol: runtimeConfig.provider,
       baseUrl: runtimeConfig.baseUrl,
-      modelId: request.model.id
+      modelId: request.model.id,
+      declaredVision: request.model.vision === true
     });
     const attachmentRoot = this.globalStorageUri;
     const imageDataUrlByHash = new Map<string, string>();

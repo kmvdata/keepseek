@@ -55,6 +55,8 @@ export interface ModelSourceModel {
   /** Explicit capability overrides for manually attached models. */
   contextWindowTokens?: number;
   maxOutputTokens?: number;
+  /** User-declared vision lane; only `true` counts as a declaration. */
+  vision?: boolean;
 }
 
 /** Persisted model-source schema stored below the extension's globalStorageUri. */

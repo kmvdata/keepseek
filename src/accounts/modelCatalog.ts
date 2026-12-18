@@ -129,6 +129,7 @@ export function createModelCatalog(
         contextWindowSource,
         maxOutputTokens,
         maxOutputSource,
+        ...(manual?.vision === true ? { vision: true } : {}),
         agentCompatible: true,
         anthropicCapabilities: fetched?.anthropicCapabilities
           ? {

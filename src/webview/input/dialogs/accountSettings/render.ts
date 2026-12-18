@@ -370,6 +370,58 @@ export const accountSettingsRenderFragment: WebviewFragment = {
           });
           enableLabel.append(enableCheckbox);
           actions.append(enableLabel);
+          var visionTemplate = document.getElementById('settingsModelVisionLabelTemplate');
+          var visionLabel = visionTemplate && visionTemplate.content && visionTemplate.content.firstElementChild
+            ? visionTemplate.content.firstElementChild.cloneNode(true)
+            : document.createElement('label');
+          visionLabel.className = 'settings-model-vision';
+          visionLabel.title = model.agentCompatible === false
+            ? t('resourceUnavailableToTextAgent')
+            : t('enableVision', { modelId: model.id });
+          var visionCheckbox = visionLabel.querySelector('.settings-model-vision-checkbox');
+          if (!visionCheckbox) {
+            visionCheckbox = document.createElement('input');
+            visionCheckbox.type = 'checkbox';
+            visionCheckbox.className = 'settings-model-vision-checkbox';
+            visionLabel.append(visionCheckbox);
+          }
+          visionCheckbox.checked = model.vision === true;
+          visionCheckbox.disabled = controlsDisabled || model.agentCompatible === false;
+          visionCheckbox.setAttribute('aria-label', visionLabel.title);
+          var visionText = visionLabel.querySelector('.settings-model-vision-label');
+          if (!visionText) {
+            visionText = document.createElement('span');
+            visionText.className = 'settings-model-vision-label';
+            visionLabel.append(visionText);
+          }
+          visionText.textContent = t('modelVisionLabel');
+          visionCheckbox.addEventListener('change', function() {
+            var nextVision = visionCheckbox.checked;
+            function restoreVisionCheckedState() {
+              visionCheckbox.checked = !nextVision;
+            }
+            if (blockAccountSettingsWhileRunBusy()) {
+              restoreVisionCheckedState();
+              return;
+            }
+            var source = getSettingsActiveAccount();
+            if (!source || settingsDialogBusyAction) {
+              restoreVisionCheckedState();
+              return;
+            }
+            if (blockSettingsActionForUnsavedChanges()) {
+              restoreVisionCheckedState();
+              return;
+            }
+            vscode.postMessage({
+              type: 'setModelVision',
+              sourceId: source.id,
+              modelId: model.id,
+              vision: nextVision
+            });
+            beginSettingsDialogAction('set-model-vision', t('updatingModelVision'));
+          });
+          actions.append(visionLabel);
           if (manualModelIds.indexOf(model.id) >= 0) {
             var removeBtn = document.createElement('button');
             removeBtn.type = 'button';

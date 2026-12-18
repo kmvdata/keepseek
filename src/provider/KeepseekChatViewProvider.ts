@@ -3211,6 +3211,10 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         await this.setModelMaxOutput(message);
         return;
       }
+      case 'setModelVision': {
+        await this.setModelVision(message);
+        return;
+      }
       case 'deleteModelSource': {
         await this.deleteModelSource(message.sourceId);
         return;
@@ -5911,6 +5915,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
           contextWindowSource: model.contextWindowSource,
           maxOutputTokens: model.maxOutputTokens,
           maxOutputSource: model.maxOutputSource,
+          vision: model.vision === true,
           agentCompatible: model.agentCompatible !== false,
           nonTextModelKind: model.nonTextModelKind,
           supportsBilling: model.supportsBilling === true
@@ -6162,6 +6167,30 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         input.sourceId,
         input.modelId,
         input.maxOutputTokens
+      );
+      await this.refreshModelSourceState();
+      this.postState();
+      this.postModelSettingsDialog();
+    } catch (error) {
+      vscode.window.showErrorMessage(this.t('modelOperationFailed', { message: getErrorMessage(error) }));
+      this.postModelSettingsDialog();
+    }
+  }
+
+  private async setModelVision(input: {
+    sourceId: string;
+    modelId: string;
+    vision: boolean;
+  }): Promise<void> {
+    if (this.rejectModelSourceMutationWhileBusy()) {
+      return;
+    }
+    try {
+      await this.waitForBalanceRefresh();
+      await this.modelSourceService.setModelVision(
+        input.sourceId,
+        input.modelId,
+        input.vision === true
       );
       await this.refreshModelSourceState();
       this.postState();
@@ -11656,7 +11685,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       provider: source?.provider,
       protocol: source?.provider,
       baseUrl: source?.baseUrl,
-      modelId: model.id
+      modelId: model.id,
+      declaredVision: model.vision === true
     });
     return {
       capability: decision.capability,

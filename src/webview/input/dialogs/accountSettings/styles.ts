@@ -371,6 +371,35 @@ export const accountSettingsStylesFragment: WebviewFragment = {
       cursor: default;
     }
 
+    .settings-model-vision {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 3px;
+      height: 20px;
+      padding: 0 2px;
+      cursor: pointer;
+      font-size: 10px;
+      color: var(--vscode-descriptionForeground);
+    }
+
+    .settings-model-vision input {
+      width: 14px;
+      height: 14px;
+      margin: 0;
+      accent-color: var(--vscode-focusBorder);
+      cursor: pointer;
+    }
+
+    .settings-model-vision input:disabled {
+      cursor: default;
+    }
+
+    .settings-model-vision-label {
+      line-height: 1;
+      user-select: none;
+    }
+
     .settings-model-delete {
       flex: none;
       display: inline-flex;
