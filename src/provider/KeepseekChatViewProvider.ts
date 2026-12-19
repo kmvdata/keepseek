@@ -3199,6 +3199,10 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         await this.setModelEnabled(message);
         return;
       }
+      case 'setAllModelsEnabled': {
+        await this.setAllModelsEnabled(message);
+        return;
+      }
       case 'setDefaultModel': {
         await this.setDefaultModel(message);
         return;
@@ -6120,6 +6124,28 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       );
       // A disabled model that a conversation still names simply resolves to the
       // system default until it is enabled again; the stored choice is untouched.
+      await this.refreshModelSourceState();
+      this.postState();
+      this.postModelSettingsDialog();
+    } catch (error) {
+      vscode.window.showErrorMessage(this.t('modelOperationFailed', { message: getErrorMessage(error) }));
+      this.postModelSettingsDialog();
+    }
+  }
+
+  private async setAllModelsEnabled(input: {
+    sourceId: string;
+    enabled: boolean;
+  }): Promise<void> {
+    if (this.rejectModelSourceMutationWhileBusy()) {
+      return;
+    }
+    try {
+      await this.waitForBalanceRefresh();
+      await this.modelSourceService.setAllModelsEnabled(
+        input.sourceId,
+        input.enabled === true
+      );
       await this.refreshModelSourceState();
       this.postState();
       this.postModelSettingsDialog();

@@ -76,6 +76,12 @@ export const accountSettingsTemplateFragment: WebviewFragment = {
                     <button id="settingsRefreshModelsBtn" type="button" class="secondary" data-i18n="refreshModels">刷新模型</button>
                     <button id="settingsAddModelBtn" type="button" class="secondary" data-i18n="addModel">添加模型</button>
                   </div>
+                  <div class="settings-model-bulk-row">
+                    <label class="settings-model-bulk-toggle" for="settingsToggleAllModels">
+                      <input id="settingsToggleAllModels" class="settings-model-bulk-checkbox" type="checkbox" />
+                      <span id="settingsToggleAllModelsLabel" class="settings-model-bulk-label" data-i18n="selectAllModelsLabel">全选/取消全选</span>
+                    </label>
+                  </div>
                   <div id="settingsModelList" class="settings-model-list"></div>
                   <div id="settingsModelEmpty" class="settings-empty-state hidden" data-i18n="modelsEmpty">没有可用模型；非官网来源请手动添加模型 ID。</div>
                   <template id="settingsModelVisionLabelTemplate">

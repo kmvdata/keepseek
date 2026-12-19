@@ -165,6 +165,37 @@ export class ModelSourceService {
     return updated;
   }
 
+  public async setAllModelsEnabled(
+    sourceId: string,
+    enabled: boolean
+  ): Promise<ModelSource> {
+    const source = await this.sourceStore.getSource(sourceId);
+    if (!source) {
+      throw new Error('Model source not found.');
+    }
+    // Only text-compatible models can be toggled; non-text resources keep their
+    // existing state and are never enabled through a bulk action.
+    const catalog = createModelCatalog([source], { includeDisabledModels: true });
+    const disabledModelIds = new Set(source.disabledModelIds ?? []);
+    for (const model of catalog) {
+      if (model.agentCompatible === false) {
+        continue;
+      }
+      if (enabled) {
+        disabledModelIds.delete(model.id);
+      } else {
+        disabledModelIds.add(model.id);
+      }
+    }
+    const updated = await this.sourceStore.updateSource(sourceId, {
+      disabledModelIds: [...disabledModelIds]
+    });
+    if (!updated) {
+      throw new Error('Model source not found.');
+    }
+    return updated;
+  }
+
   public async setModelContextWindowTokens(
     sourceId: string,
     modelId: string,

@@ -209,8 +209,8 @@ export const accountSettingsRenderFragment: WebviewFragment = {
       function renderSettingsModelList(account, controlsDisabled) {
         if (!settingsModelList) { return; }
         var models = getSettingsAccountModels(account);
+        syncToggleAllModels(account, models, controlsDisabled);
         settingsModelList.innerHTML = '';
-        var manualModelIds = account && Array.isArray(account.manualModelIds) ? account.manualModelIds : [];
         models.forEach(function(model) {
           var row = document.createElement('div');
           row.className = 'settings-model-row';
@@ -331,11 +331,11 @@ export const accountSettingsRenderFragment: WebviewFragment = {
           var enableText = document.createElement('span');
           enableText.className = 'settings-model-option-label';
           enableText.textContent = t('modelEnableLabel');
-          enableLabel.append(enableText);
           enableCheckbox.addEventListener('change', function() {
             var nextEnabled = enableCheckbox.checked;
             function restoreCheckedState() {
               enableCheckbox.checked = !nextEnabled;
+              syncVisionAvailability(enableCheckbox.checked);
             }
             if (blockAccountSettingsWhileRunBusy()) {
               restoreCheckedState();
@@ -367,9 +367,8 @@ export const accountSettingsRenderFragment: WebviewFragment = {
               enabled: nextEnabled
             });
             beginSettingsDialogAction('set-model-enabled', t('updatingModelAvailability'));
+            syncVisionAvailability(nextEnabled);
           });
-          enableLabel.append(enableCheckbox);
-          options.append(enableLabel);
           var visionTemplate = document.getElementById('settingsModelVisionLabelTemplate');
           var visionLabel = visionTemplate && visionTemplate.content && visionTemplate.content.firstElementChild
             ? visionTemplate.content.firstElementChild.cloneNode(true)
@@ -386,7 +385,7 @@ export const accountSettingsRenderFragment: WebviewFragment = {
             visionLabel.append(visionCheckbox);
           }
           visionCheckbox.checked = model.vision === true;
-          visionCheckbox.disabled = controlsDisabled || model.agentCompatible === false;
+          visionCheckbox.disabled = controlsDisabled || model.agentCompatible === false || !enableCheckbox.checked;
           visionCheckbox.setAttribute('aria-label', visionLabel.title);
           var visionText = visionLabel.querySelector('.settings-model-vision-label');
           if (!visionText) {
@@ -421,35 +420,65 @@ export const accountSettingsRenderFragment: WebviewFragment = {
             });
             beginSettingsDialogAction('set-model-vision', t('updatingModelVision'));
           });
-          options.append(visionLabel);
-          actions.append(options);
-          if (manualModelIds.indexOf(model.id) >= 0) {
-            var removeBtn = document.createElement('button');
-            removeBtn.type = 'button';
-            removeBtn.className = 'settings-model-delete';
-            removeBtn.disabled = controlsDisabled;
-            removeBtn.setAttribute('aria-label', t('deleteModel') + ' ' + model.id);
-            removeBtn.title = t('deleteModel');
-            removeBtn.textContent = '×';
-            removeBtn.addEventListener('click', function() {
-              if (blockAccountSettingsWhileRunBusy()) { return; }
-              var source = getSettingsActiveAccount();
-              if (!source || settingsDialogBusyAction) { return; }
-              if (blockSettingsActionForUnsavedChanges()) { return; }
-              vscode.postMessage({
-                type: 'deleteModel',
-                sourceId: source.id,
-                modelId: model.id
-              });
-              beginSettingsDialogAction('delete-model', t('deletingModel'));
-            });
-            actions.append(removeBtn);
+          var enableRow = document.createElement('div');
+          enableRow.className = 'settings-model-row-inner';
+          var enableBox = document.createElement('span');
+          enableBox.className = 'settings-model-check';
+          enableBox.append(enableCheckbox);
+          var enableTextWrap = document.createElement('span');
+          enableTextWrap.className = 'settings-model-option-text';
+          enableTextWrap.append(enableText);
+          enableRow.append(enableBox, enableTextWrap);
+          enableRow.title = enableLabel.title;
+          enableRow.addEventListener('click', function(event) {
+            if (event.target === enableCheckbox || enableCheckbox.disabled) { return; }
+            enableCheckbox.click();
+          });
+          var visionRow = document.createElement('div');
+          visionRow.className = 'settings-model-row-inner';
+          var visionBox = document.createElement('span');
+          visionBox.className = 'settings-model-check';
+          visionBox.append(visionCheckbox);
+          var visionTextWrap = document.createElement('span');
+          visionTextWrap.className = 'settings-model-option-text';
+          visionTextWrap.append(visionText);
+          visionRow.append(visionBox, visionTextWrap);
+          visionRow.title = visionLabel.title;
+          visionRow.addEventListener('click', function(event) {
+            if (event.target === visionCheckbox || visionCheckbox.disabled) { return; }
+            visionCheckbox.click();
+          });
+          function syncVisionAvailability(enabled) {
+            visionCheckbox.disabled = controlsDisabled || model.agentCompatible === false || !enabled;
+            visionRow.classList.toggle('is-disabled', visionCheckbox.disabled);
           }
+          syncVisionAvailability(enableCheckbox.checked);
+          options.replaceChildren(enableRow, visionRow);
+          actions.append(options);
           row.append(actions);
           settingsModelList.append(row);
         });
         if (settingsModelEmpty) {
           settingsModelEmpty.classList.toggle('hidden', models.length > 0);
+        }
+      }
+
+      function syncToggleAllModels(account, models, controlsDisabled) {
+        if (!settingsToggleAllModels) { return; }
+        var toggleable = models.filter(function(model) {
+          return model.agentCompatible !== false;
+        });
+        var enabledCount = toggleable.filter(function(model) {
+          return model.enabled !== false;
+        }).length;
+        settingsToggleAllModels.disabled = !account || controlsDisabled || toggleable.length === 0;
+        settingsToggleAllModels.checked = toggleable.length > 0 && enabledCount === toggleable.length;
+        settingsToggleAllModels.indeterminate = enabledCount > 0 && enabledCount < toggleable.length;
+        var label = settingsToggleAllModels.checked ? t('deselectAllModelsLabel') : t('selectAllModelsLabel');
+        settingsToggleAllModels.setAttribute('aria-label', label);
+        settingsToggleAllModels.title = label;
+        if (settingsToggleAllModelsLabel) {
+          settingsToggleAllModelsLabel.textContent = label;
         }
       }
 

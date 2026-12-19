@@ -90,6 +90,7 @@ export type WebviewMessage =
     }
   | { type: 'deleteModel'; sourceId: string; modelId: string }
   | { type: 'setModelEnabled'; sourceId: string; modelId: string; enabled: boolean }
+  | { type: 'setAllModelsEnabled'; sourceId: string; enabled: boolean }
   | { type: 'setDefaultModel'; sourceId: string; modelId: string }
   | { type: 'setModelContextWindow'; sourceId: string; modelId: string; contextWindowTokens: number }
   | { type: 'setModelMaxOutput'; sourceId: string; modelId: string; maxOutputTokens: number }

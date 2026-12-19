@@ -207,6 +207,46 @@ export const accountSettingsStylesFragment: WebviewFragment = {
       align-items: flex-start;
     }
 
+    .settings-model-bulk-row {
+      display: flex;
+      justify-content: flex-end;
+      margin-bottom: 6px;
+    }
+
+    .settings-model-bulk-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .settings-model-bulk-checkbox {
+      width: 14px;
+      height: 14px;
+      min-height: 0;
+      margin: 0;
+      padding: 0;
+      accent-color: var(--vscode-descriptionForeground);
+      cursor: pointer;
+    }
+
+    .settings-model-bulk-checkbox:disabled {
+      cursor: default;
+    }
+
+    .settings-model-bulk-label {
+      color: var(--vscode-descriptionForeground);
+      font-size: 11px;
+      line-height: 1;
+      white-space: nowrap;
+    }
+
+    .settings-model-bulk-toggle:has(.settings-model-bulk-checkbox:disabled) {
+      opacity: 0.55;
+      cursor: default;
+    }
+
     .settings-model-list {
       display: flex;
       flex-direction: column;
@@ -353,24 +393,38 @@ export const accountSettingsStylesFragment: WebviewFragment = {
     .settings-model-options {
       display: flex;
       flex-direction: column;
-      align-items: stretch;
+      align-items: flex-start;
       gap: 2px;
       min-width: 0;
       color: var(--vscode-descriptionForeground);
     }
 
-    .settings-model-option {
+    .settings-model-row-inner {
       display: flex;
       align-items: center;
       gap: 4px;
       min-height: 18px;
-      cursor: pointer;
-      color: var(--vscode-descriptionForeground);
-      font-size: 11px;
-      line-height: 1;
     }
 
-    .settings-model-option input {
+    .settings-model-row-inner.is-disabled {
+      opacity: 0.55;
+    }
+
+    .settings-model-row-inner.is-disabled .settings-model-check,
+    .settings-model-row-inner.is-disabled .settings-model-option-text {
+      cursor: default;
+    }
+
+    .settings-model-check {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 14px;
+      height: 18px;
+      cursor: pointer;
+    }
+
+    .settings-model-check input {
       flex: none;
       width: 14px;
       height: 14px;
@@ -379,8 +433,16 @@ export const accountSettingsStylesFragment: WebviewFragment = {
       cursor: pointer;
     }
 
-    .settings-model-option input:disabled {
+    .settings-model-check input:disabled {
       cursor: default;
+    }
+
+    .settings-model-option-text {
+      display: flex;
+      align-items: center;
+      min-height: 18px;
+      cursor: pointer;
+      user-select: none;
     }
 
     .settings-model-option-label {
@@ -389,33 +451,6 @@ export const accountSettingsStylesFragment: WebviewFragment = {
       color: var(--vscode-descriptionForeground);
       white-space: nowrap;
       user-select: none;
-    }
-
-    .settings-model-delete {
-      flex: none;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      width: 20px;
-      height: 20px;
-      padding: 0;
-      border: none;
-      border-radius: 4px;
-      background: transparent;
-      color: var(--vscode-descriptionForeground);
-      font-size: 14px;
-      line-height: 1;
-      cursor: pointer;
-    }
-
-    .settings-model-delete:hover {
-      background: var(--vscode-toolbar-hoverBackground, rgba(128, 128, 128, 0.2));
-      color: var(--vscode-errorForeground, var(--vscode-foreground));
-    }
-
-    .settings-model-delete:disabled {
-      opacity: 0.5;
-      cursor: default;
     }
 
     .settings-manual-model {

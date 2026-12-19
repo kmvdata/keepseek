@@ -28,6 +28,8 @@ export const accountSettingsDeclarationFragment: WebviewFragment = {
       var settingsModelsHint = document.getElementById('settingsModelsHint');
       var settingsRefreshModelsBtn = document.getElementById('settingsRefreshModelsBtn');
       var settingsModelList = document.getElementById('settingsModelList');
+      var settingsToggleAllModels = document.getElementById('settingsToggleAllModels');
+      var settingsToggleAllModelsLabel = document.getElementById('settingsToggleAllModelsLabel');
       var settingsModelEmpty = document.getElementById('settingsModelEmpty');
       var settingsManualModelIdLabel = document.getElementById('settingsManualModelIdLabel');
       var settingsManualModelId = document.getElementById('settingsManualModelId');
@@ -504,6 +506,34 @@ export const accountSettingsBindingsFragment: WebviewFragment = {
             });
             beginSettingsDialogAction('add-model', t('savingModelSource'));
           }
+        });
+      }
+
+      if (settingsToggleAllModels) {
+        settingsToggleAllModels.addEventListener('change', function() {
+          var nextEnabled = settingsToggleAllModels.checked;
+          function restoreToggleState() {
+            settingsToggleAllModels.checked = !nextEnabled;
+          }
+          if (blockAccountSettingsWhileRunBusy()) {
+            restoreToggleState();
+            return;
+          }
+          var source = getSettingsActiveAccount();
+          if (!source || settingsDialogBusyAction) {
+            restoreToggleState();
+            return;
+          }
+          if (blockSettingsActionForUnsavedChanges()) {
+            restoreToggleState();
+            return;
+          }
+          vscode.postMessage({
+            type: 'setAllModelsEnabled',
+            sourceId: source.id,
+            enabled: nextEnabled
+          });
+          beginSettingsDialogAction('set-all-models-enabled', t('updatingModelAvailability'));
         });
       }
 
