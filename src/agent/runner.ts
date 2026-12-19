@@ -2101,6 +2101,7 @@ export class AgentLoop {
       let rolloverAfterBatchReason: ContextEpochRolloverReason | undefined;
       let strategyWarningAfterBatch = false;
       let noProgressStopAfterBatch = false;
+      let noProgressRecoverAfterBatch = false;
       const performToolCall = async (toolCall: DeepSeekToolCall): Promise<string> => {
         const toolStarted = performance.now();
         this.throwIfAborted(request.signal, request.language);
@@ -2728,6 +2729,7 @@ export class AgentLoop {
         epoch.noProgress = progress.state;
         trace.record({ type: 'progress_observation', epochIndex: epoch.index, status: progress.action });
         strategyWarningAfterBatch = progress.action === 'warn';
+        noProgressRecoverAfterBatch = progress.action === 'recover';
         noProgressStopAfterBatch = progress.action === 'stop';
       }
 
@@ -2746,8 +2748,20 @@ export class AgentLoop {
       await saveStep();
       if (noProgressStopAfterBatch) {
         throw new AgentInterruptedError('no_progress_loop', request.language === 'en'
-          ? 'The task stopped because the same tool work and unchanged result repeated after a strategy-change warning.'
-          : '任务在策略调整提醒后仍重复相同工具操作和未变化结果，已按无进展循环停止。');
+          ? 'The task stopped because the same tool work and unchanged result repeated after an automatic strategy change.'
+          : '自动换策略一次后仍重复相同工具操作和未变化结果，已按无进展循环停止。');
+      }
+      if (noProgressRecoverAfterBatch) {
+        // One automatic strategy change per epoch: only a user message is
+        // appended. Loop state, idempotency, budget and approvals are untouched.
+        const recovery = request.language === 'en'
+          ? 'No-progress recovery: the previous strategy repeated the same tool operation and evidence. Propose a new verifiable strategy inside the current task: use a different tool, a different parameter scope, advance from existing evidence, or finish now; do not repeat the same operation.'
+          : '无进展恢复：上一策略重复了相同的工具操作和证据。请在当前任务内明确提出一个新的、可验证的策略：换用不同的工具或参数范围、依据已有证据推进，或直接收尾；不要重复相同操作。';
+        messages.push({ role: 'user', content: recovery });
+        this.appendProviderUserText(providerRunState, recovery);
+        committedMessages = structuredClone(messages);
+        committedProvider = structuredClone(providerRunState);
+        await saveStep();
       }
       if (strategyWarningAfterBatch) {
         const warning = request.language === 'en'

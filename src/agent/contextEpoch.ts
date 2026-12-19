@@ -84,7 +84,9 @@ export interface ContextEpochState {
   failures: Array<{ toolName: string; toolCallId: string; contentHash: string; errorType?: string }>;
   idempotency: ToolWorkFingerprint[];
   commandRecoveryDsmlResultHashes?: string[];
-  noProgress?: { fingerprint: string; repeats: number; strategyWarningIssued: boolean; recent?: string[] };
+  noProgress?: { fingerprint: string; repeats: number; strategyWarningIssued: boolean; recent?: string[];
+    /** Automatic in-run strategy recoveries already spent for this epoch. */
+    strategyRecoveries?: number };
   /**
    * Boundary of the original request history retained after a capacity-trimmed
    * rollover. Persisted so a resumed run cannot resurrect dropped recent turns.
@@ -389,10 +391,14 @@ export function createTaskPlanProgressHash(plan: TaskPlan): string {
   }), 'utf8').digest('hex');
 }
 
+export const DEFAULT_MAX_STRATEGY_RECOVERIES = 1;
+export const MAX_STRATEGY_RECOVERIES = 2;
+
 export function observeNoProgress(
   previous: ContextEpochState['noProgress'],
-  observation: string | readonly string[]
-): { state: NonNullable<ContextEpochState['noProgress']>; action: 'none' | 'warn' | 'stop' } {
+  observation: string | readonly string[],
+  maxStrategyRecoveries: number = DEFAULT_MAX_STRATEGY_RECOVERIES
+): { state: NonNullable<ContextEpochState['noProgress']>; action: 'none' | 'warn' | 'recover' | 'stop' } {
   const facts = [...new Set(typeof observation === 'string' ? [observation] : observation)].filter(x => x !== 'no_body_delivery');
   const recent = [...(previous?.recent ?? (previous ? [previous.fingerprint] : []))];
   const repeated = !facts.length || facts.every(fact => recent.includes(fact));
@@ -400,8 +406,15 @@ export function observeNoProgress(
   for (const fact of facts) { const index = recent.indexOf(fact); if (index >= 0) recent.splice(index, 1); recent.push(fact); }
   const repeats = repeated ? (previous?.repeats ?? 0) + 1 : 0;
   const warned = repeated && (previous?.strategyWarningIssued ?? false);
-  const action = !repeated ? 'none' : warned && repeats >= 2 ? 'stop' : 'warn';
-  return { state: { fingerprint, repeats, recent: recent.slice(-64), strategyWarningIssued: action !== 'none' }, action };
+  const recoveries = previous?.strategyRecoveries ?? 0;
+  // Repeats stay monotonic: an automatic strategy change never resets the
+  // window or grants budget, so the next identical batch still counts as one.
+  const recoveryBudget = Number.isSafeInteger(maxStrategyRecoveries) && maxStrategyRecoveries > 0
+    ? Math.min(maxStrategyRecoveries, MAX_STRATEGY_RECOVERIES) : DEFAULT_MAX_STRATEGY_RECOVERIES;
+  const action = !repeated ? 'none' : warned && repeats >= 2
+    ? (recoveries < recoveryBudget ? 'recover' : 'stop') : 'warn';
+  return { state: { fingerprint, repeats, recent: recent.slice(-64), strategyWarningIssued: action !== 'none',
+    strategyRecoveries: action === 'recover' ? recoveries + 1 : recoveries }, action };
 }
 
 /** Version 1 extension fields are optional for old checkpoints; malformed new
@@ -409,7 +422,11 @@ export function observeNoProgress(
 export function validEpochProgressState(epoch: ContextEpochState): boolean {
   const progress = epoch.noProgress, compression = epoch.compression;
   return (!progress || (typeof progress.fingerprint === 'string' && Number.isSafeInteger(progress.repeats) && progress.repeats >= 0
-    && typeof progress.strategyWarningIssued === 'boolean' && (!progress.recent || (Array.isArray(progress.recent)
+    && typeof progress.strategyWarningIssued === 'boolean'
+    && (progress.strategyRecoveries === undefined
+      || (Number.isSafeInteger(progress.strategyRecoveries) && progress.strategyRecoveries >= 0
+        && progress.strategyRecoveries <= MAX_STRATEGY_RECOVERIES))
+    && (!progress.recent || (Array.isArray(progress.recent)
       && progress.recent.length <= 64 && progress.recent.every(x => typeof x === 'string' && x.length <= 128)))))
     && (!compression || (/^[a-f0-9]{64}$/u.test(compression.fingerprint)
       && [compression.beforeTokens, compression.afterTokens, compression.durationMs, compression.summaryInputTokens, compression.summaryOutputTokens].every(x => Number.isFinite(x) && x >= 0)
