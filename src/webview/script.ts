@@ -1539,13 +1539,13 @@ ${conversationsMenuBindingsFragment.source}
         pendingDraftRunActions.clear();
         pendingDraftRunBatchSnapshot = '';
         rememberTerminalAgentActivity(state.agentActivity);
-        render();
+        scheduleRender();
       } else if (message.type === 'agentRunDelta' || message.type === 'agentRunAttemptReset') {
         var streamPatch = applyAgentRunStreamPatch(message);
         if (!streamPatch) return;
         if (message.executionTime && state.usageMetrics) state.usageMetrics.executionTime = message.executionTime;
         if (streamPatch.reset) {
-          render();
+          scheduleRender();
           return;
         }
         var targetMessage = streamPatch.targetMessage;
@@ -1596,7 +1596,7 @@ ${conversationsMenuBindingsFragment.source}
         if (stick) transcript.scrollTop = transcript.scrollHeight;
       } else if (message.type === 'draftRunStateChanged'  || message.type === 'draftRunOutput') {
         upsertDraftRun(message.draftRun);
-        render();
+        scheduleRender();
       } else if (message.type === 'draftRunDecisionNotice') {
         // A remembered decision was dropped rather than spent. The state patch that
         // follows repaints the card; the reason belongs on the status line.
@@ -1608,7 +1608,7 @@ ${conversationsMenuBindingsFragment.source}
         }
       } else if (message.type === 'draftRunBatchFeedback') {
         pendingDraftRunBatchSnapshot = '';
-        render();
+        scheduleRender();
       } else if (message.type === 'draftRunCloneFeedback') {
         handleDraftRunCloneFeedback(message);
       } else if (message.type === 'changeActionFeedback') {
@@ -1730,6 +1730,18 @@ PLACEHOLDER_NOT_USED
       handleKeepseekHostMessage({ data: message });
     });
     window.keepseekBootstrapQueue = [];
+
+    // One repaint per animation frame: a streaming turn pushes many state
+    // snapshots, and rebuilding the whole transcript for each of them is what
+    // made the change cards flicker. Explicit user actions still render at once.
+    var renderFrameHandle = 0;
+    function scheduleRender() {
+      if (renderFrameHandle) return;
+      renderFrameHandle = requestAnimationFrame(function() {
+        renderFrameHandle = 0;
+        render();
+      });
+    }
 
     function render() {
       var focusedAction = document.activeElement instanceof HTMLElement
@@ -4124,7 +4136,12 @@ ${conversationsSessionListFragment.source}
       var approveAllBlocked = getApproveAllBlockedEntry(changeSet.id);
       if (!historical) {
         if (applicableFiles.length >= 2 && state.approvalMode === 'ask') {
-          if (!applicableFiles.some(function(file) { return isApprovalSafetyDenied(file.approvalReview) || isHeldDraftRunApproval(getApprovalTarget(file.id)); })) {
+          if (applicableFiles.some(function(file) { return file.readiness === 'generating'; })) {
+            var generatingAll = createChangeSetActionButton(t('draftGenerating'), 'applyChangeSet', changeSet.id, false);
+            generatingAll.disabled = true;
+            generatingAll.title = t('draftGeneratingHint');
+            setActions.append(generatingAll);
+          } else if (!applicableFiles.some(function(file) { return isApprovalSafetyDenied(file.approvalReview) || isHeldDraftRunApproval(getApprovalTarget(file.id)); })) {
             setActions.append(createChangeSetActionButton(t('changeSetApplyAll', { count: applicableFiles.length }), 'applyChangeSet', changeSet.id, false));
           }
           setActions.append(createChangeSetActionButton(t('changeSetDiscardAll'), 'discardChangeSet', changeSet.id, true));
@@ -4204,8 +4221,14 @@ ${conversationsSessionListFragment.source}
         actions.append(createEditActionButton(t('previewDiff'), 'openDraftDiff', edit.id, true));
       }
       if (allowActions && (edit.status === 'pending' || edit.status === 'apply_failed' || edit.status === 'interrupted')) {
-        // A held or historically denied edit is never actionable.
-        if (state.approvalMode === 'ask' && !isApprovalSafetyDenied(edit.approvalReview)
+        // A draft whose message is still generating is visible but not approvable:
+        // the host refuses it too, so the card never invites a click that cannot run.
+        if (edit.readiness === 'generating') {
+          var generatingButton = createEditActionButton(t('draftGenerating'), 'applyDraftEdit', edit.id, false);
+          generatingButton.disabled = true;
+          generatingButton.title = t('draftGeneratingHint');
+          actions.append(generatingButton);
+        } else if (state.approvalMode === 'ask' && !isApprovalSafetyDenied(edit.approvalReview)
           && !isHeldDraftRunApproval(getApprovalTarget(edit.id))) {
           actions.append(createEditActionButton(t('apply'), 'applyDraftEdit', edit.id, false));
         } else if (isApproveAllManualBlocked(changeSetId)) {

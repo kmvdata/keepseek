@@ -33,6 +33,7 @@ import type { DraftEditPreflight } from './safeFileEditor';
 import { createChangeSet } from './changeSet';
 import { ChangeArtifactStore } from './changeArtifactStore';
 import { getDraftEditBase, getDraftEditKind, getDraftEditResult } from './draftEdit';
+import { draftReadinessForMessage, type ChangeSetReadiness } from './draftReadiness';
 import { getConfiguredPatchSettings } from '../shared/config';
 import { isTransientStorageError } from '../shared/storageErrors';
 
@@ -84,6 +85,8 @@ export interface WebviewChangeSetFile {
   kind?: string;
   reason: string;
   status: ChangeSetFile['status'];
+  /** Runtime-only completeness, derived from the producing message. */
+  readiness?: ChangeSetReadiness;
 
   error?: string;
   checkpointId?: string;
@@ -356,11 +359,43 @@ export class ChangeSetStore {
       merged.set(changeSet.id, cloneWebviewChangeSet(changeSet));
     }
     for (const changeSet of this.changeSets.values()) {
-      merged.set(changeSet.id, toWebviewChangeSet(changeSet));
+      merged.set(changeSet.id, this.withDraftReadiness(changeSet));
     }
     return Array.from(merged.values())
       .filter((changeSet) => changeSet.sessionId === sessionId && hasActiveHistory(changeSet))
       .sort((left, right) => left.createdAt.localeCompare(right.createdAt));
+  }
+
+  /**
+   * A draft is complete only once the message that produced it stopped
+   * streaming and its checkpoint is no longer running. Reading that from the
+   * live session record keeps one definition for the write guard, the approve-all
+   * drain and the rendered card, so none of them can drift apart.
+   */
+  private draftReadinessOf(changeSet: ChangeSet): ChangeSetReadiness {
+    if (!changeSet.messageId) return 'ready';
+    const session = this.sessionStore.getSessionById(changeSet.sessionId);
+    const message = session?.messages.find((item) => item.id === changeSet.messageId);
+    return draftReadinessForMessage(message);
+  }
+
+  private withDraftReadiness(changeSet: ChangeSet): WebviewChangeSet {
+    const view = toWebviewChangeSet(changeSet);
+    if (this.draftReadinessOf(changeSet) !== 'generating') return view;
+    view.files = view.files.map((file) => ({ ...file, readiness: 'generating' as const }));
+    return view;
+  }
+
+  /** True while the producing message is still generating this draft. */
+  public isChangeSetGenerating(changeSetId: string): boolean {
+    const changeSet = this.changeSets.get(changeSetId);
+    return !!changeSet && this.draftReadinessOf(changeSet) === 'generating';
+  }
+
+  /** Runtime-only `generating` state of one file, before any write is prepared. */
+  public isEditGenerating(editId: string): boolean {
+    const found = this.findEdit(editId);
+    return !!found && this.draftReadinessOf(found.changeSet) === 'generating';
   }
 
   public hasPendingForSession(sessionId: string): boolean {
@@ -732,7 +767,9 @@ export class ChangeSetStore {
     options: ChangeSetOperationOptions = {}
   ): Promise<ChangeSetApplyResult | undefined> {
     const found = this.findEdit(editId);
-    if (!found || !isApplicable(found.edit)) {
+    // A draft whose producing message is still generating is refused before any
+    // write and keeps its state: the generation boundary, not a race, decides.
+    if (!found || !isApplicable(found.edit) || this.draftReadinessOf(found.changeSet) === 'generating') {
       return undefined;
     }
     // The lease is a batch claim: acquired before the first file write and
@@ -757,6 +794,10 @@ export class ChangeSetStore {
   ): Promise<ChangeSetApplyResult | undefined> {
     const changeSet = this.changeSets.get(changeSetId);
     if (!changeSet || !hasActiveHistory(changeSet)) {
+      return undefined;
+    }
+    // A generating batch is refused whole: nothing is written and no file moves.
+    if (this.draftReadinessOf(changeSet) === 'generating') {
       return undefined;
     }
     const files = changeSet.files.filter(isApplicable);

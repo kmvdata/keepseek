@@ -3870,6 +3870,12 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     let reason: string | undefined;
     let conflictFailure = false;
     try {
+      if (this.changeSets.isEditGenerating(message.id)) {
+        // The producing message is still generating this draft: refuse the click
+        // without touching its state, and say why instead of "not found".
+        this.finishChangeAction(message, key, 'busy', this.t('draftGeneratingHint'));
+        return { started: true, applied: false, reason: this.t('draftGeneratingHint') };
+      }
       const targetUris = this.changeSets.getEditUris([message.id]);
       const deleteTargets = this.changeSets.getPendingDeleteTargetsForEdit(message.id);
       const session = ownerSession;
@@ -3944,6 +3950,10 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     let reason: string | undefined;
     let conflictFailure = false;
     try {
+      if (this.changeSets.isChangeSetGenerating(message.id)) {
+        this.finishChangeAction(message, key, 'busy', this.t('draftGeneratingHint'));
+        return { started: true, applied: false, reason: this.t('draftGeneratingHint') };
+      }
       const targetUris = this.changeSets.getChangeSetEditUris(message.id);
       const deleteTargets = this.changeSets.getPendingDeleteTargetsForChangeSet(message.id);
       const session = ownerSession;
@@ -7938,7 +7948,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     }
     const pending = this.sessionApprovesAll(session) && this.changeSets.hasPendingForSession(session.id)
       ? this.changeSets.toWebviewState(session.id)
-        .filter(item => item.files.some(file => APPROVE_ALL_APPLICABLE.has(file.status))
+        .filter(item => item.files.some(file => APPROVE_ALL_APPLICABLE.has(file.status) && file.readiness !== 'generating')
           && !this.approveAllDraftWaitsForUser(item.id))
       : [];
     const set = pending.find(item => !this.approveAllAttempted.has(item.id));
@@ -8213,7 +8223,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
 
     if (!this.canDrainSession(session)) return 'none';
     const set = this.sessionApprovesAll(session) && this.changeSets.toWebviewState(session.id)
-      .find(item => item.files.some(file => APPROVE_ALL_APPLICABLE.has(file.status))
+      .find(item => item.files.some(file => APPROVE_ALL_APPLICABLE.has(file.status) && file.readiness !== 'generating')
         && !this.approveAllAttempted.has(item.id)
         && !this.approveAllDraftWaitsForUser(item.id));
     if (set) {
