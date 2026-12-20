@@ -170,7 +170,11 @@ export class SafeFileEditor {
       checkpoint.applyingAt = new Date().toISOString();
       await journal?.persist(checkpoint);
       if (await this.classifyCheckpoint(checkpoint) !== 'base') {
-        throw new Error(this.t('cannotApplyChangedDraftTarget', { label: edit.label }));
+        // This is a journal/disk inconsistency detected before any mutation, not
+        // a stale base: the baseline check above already cleared the file. Keep
+        // it a plain refusal (no WriteConflictError identity) so it is not
+        // mistaken for a retryable conflict, and say what actually happened.
+        throw new Error(this.t('cannotApplyDraftStateInconsistent', { label: edit.label }));
       }
       await this.assertCommonPreconditions(uri, edit, approval);
       await approval?.verifyScope?.();
@@ -266,10 +270,14 @@ export class SafeFileEditor {
     if (current.exists) {
       const currentHash = current.identity?.sha256;
       const currentSize = current.identity?.sizeBytes;
-      if (checkpoint.appliedExists && currentHash === checkpoint.appliedTextHash
-        && checkpoint.appliedSizeBytes === currentSize) return 'result';
+      // Base first: a no-op draft has identical base and result identities, and
+      // testing the result first would report a file that was never written as
+      // 'result'. That both failed the apply and let restart reconciliation
+      // forge an applied draft.
       if (checkpoint.originalExists && currentHash === checkpoint.originalTextHash
         && checkpoint.originalSizeBytes === currentSize) return 'base';
+      if (checkpoint.appliedExists && currentHash === checkpoint.appliedTextHash
+        && checkpoint.appliedSizeBytes === currentSize) return 'result';
     }
     return 'unknown';
   }

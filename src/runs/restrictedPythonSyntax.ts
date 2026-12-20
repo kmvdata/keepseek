@@ -8,7 +8,7 @@ import { resolveExecutable } from '../approvals/authorization/commandScope';
 import { findCanonicalWorkspaceFolder, isPathInside } from '../approvals/authorization/pathScope';
 import { assertOperationPath } from '../approvals/authorization/protectedTargets';
 import type { DraftRun, DraftRunProposal, DraftRunSpec } from '../shared/types';
-import { hashDraftRunSpec } from './draftRunProposal';
+import { hashDraftRunSpec } from '../draft/draftRunProposal';
 import { createControlledEnvironment } from './executionEnvironment';
 import { argvPartsOf } from '../shared/shellResolve';
 

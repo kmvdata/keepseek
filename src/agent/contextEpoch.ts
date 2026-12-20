@@ -3,7 +3,7 @@ import { CURRENT_AGENT_PROTOCOL_VERSION } from './protocol';
 import type { DraftEdit, DraftRunProposal, RepairLoopState, TaskPlan, HistoryWorkFact } from '../shared/types';
 import type { ContextWindowCalibrationState } from './toolResultAdmission';
 import { stableStringify } from './evidence/shaping';
-import { getDraftEditBase, getDraftEditKind, getDraftEditResult } from '../edits/draftEdit';
+import { getDraftEditBase, getDraftEditKind, getDraftEditResult } from '../draft/draftEdit';
 import { estimateTokenCount } from './tokenEstimate';
 import { truncateTextToTokenBudget } from './tokenBudgetText';
 

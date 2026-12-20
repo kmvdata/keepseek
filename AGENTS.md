@@ -55,8 +55,8 @@ src/agent/             请求投影、模型/工具循环、压缩、evidence/ep
   deepseek/ kimi/      来源特有逻辑：余额、DSML 工具解析
 src/approvals/         审批策略、action hash、记录与熔断
   authorization/       副作用的静态判定层：命令语义/范围、本地 Git 与远端范围、受保护目标、preflight、启动身份
-src/edits/             DraftEdit、canonical Patch IR、ChangeSet、SafeFileEditor、diff、artifact
-src/runs/              DraftRun、风险、一次性 permit、store、batch、依赖、spawn；gitRelease* 发布链路
+src/draft/             待确认提案层：DraftEdit/ChangeSet/SafeFileEditor/textPatch/diff/artifact + DraftRun 提案/store/batch/依赖/permit；readiness 时机判定
+src/runs/              DraftRun 执行、commandRecovery、本地 Git 与 gitRelease* 发布链路
 src/sessions/          会话、replay 归一化、分片持久化、清理/隔离/GC；queue/ 为项目写租约
 src/shared/            跨层 types/config/i18n/文本守卫/原子存储、dataLayout/storageRoot、配置注册诊断
 test/                  按需临时用例（runTests.ts 自动发现）+ scripts/ 共用的 VS Code stub
@@ -67,7 +67,7 @@ eval/                  行为评估用例与说明（agent-behavior/）
 
 `src/approvals/authorization/` 是副作用的静态判定层（命令语义、命令范围、本地 Git 与远端范围、受保护目标、preflight、启动身份与参数），`approvals/` 根下只放策略、hash、记录与熔断。改审批行为先判定归属：语义判断不能塞回 Provider 或 Webview。`src/agent/logging/` 只做派生视图（活动节点、Run Details、交互与性能 trace），不持有业务状态。
 
-以下文件超过 60 KB，整读会挤占上下文，先按符号或行段定位：`provider/KeepseekChatViewProvider.ts`（≈493 KB）、`webview/script.ts`（≈328 KB）、`agent/runner.ts`（≈267 KB）、`shared/i18n.ts`（≈184 KB）、`sessions/chatSessionStore.ts`（≈110 KB）、`edits/changeSetStore.ts`（≈92 KB）、`runs/draftRunStore.ts`（≈81 KB）、`agent/subagents/runtime.ts`（≈81 KB）、`sessions/globalSessionStorage.ts`（≈62 KB）、`shared/types.ts`（≈60 KB）。
+以下文件超过 60 KB，整读会挤占上下文，先按符号或行段定位：`provider/KeepseekChatViewProvider.ts`（≈493 KB）、`webview/script.ts`（≈328 KB）、`agent/runner.ts`（≈267 KB）、`shared/i18n.ts`（≈184 KB）、`sessions/chatSessionStore.ts`（≈110 KB）、`draft/changeSetStore.ts`（≈92 KB）、`draft/draftRunStore.ts`（≈81 KB）、`agent/subagents/runtime.ts`（≈81 KB）、`sessions/globalSessionStorage.ts`（≈62 KB）、`shared/types.ts`（≈60 KB）。
 
 ## 3. 不可违反的不变式
 
@@ -148,7 +148,7 @@ eval/                  行为评估用例与说明（agent-behavior/）
 - **引用/输入**：context/references + Webview references/composer codec + opener/授权；手测拖拽、@、编辑重发。
 - **Webview 消息**：webviewMessages 联合类型 + Provider `handleMessage()` + 发送/接收 fragment + i18n。
 - **DraftEdit**：draftEdit/textPatch/artifact + ChangeSet/SafeFileEditor/Diff + approval hash/surface + checkpoint/subagent/UI。
-- **审批/DraftRun**：approvalProcessing 批次规则 + store/reviewer + runs/* + Provider/Runner/authorization + user-tail/usage/UI。
+- **审批/DraftRun**：approvalProcessing 批次规则 + draft/draftRun* + runs/* 执行端 + Provider/Runner/authorization + user-tail/usage/UI。
 - **项目写租约/并行会话**：`sessions/queue/writeLease*`（记录/镜像/协调器）+ `modeGate`/`writeGate` + ChangeSet/DraftRun/validation 的批次边界。判定必须同步、授予必须异步，两者不可互换。
 - **子代理**：subagents runtime/scheduler/store/profile/pathScope + model resolver + protocol/admission/checkpoint/usage。
 - **会话结构**：`shared/types.ts` + chatSessionStore normalize + GlobalSessionStorage + UI；原生 replay 归一化由 `sessions/providerReplayNormalization.ts` 负责。
@@ -166,7 +166,7 @@ eval/                  行为评估用例与说明（agent-behavior/）
 - 仅文档改动可用链接/格式检查替代，并说明未跑代码测试。
 - 改缓存/投影：验证字节稳定、三协议 payload/replay、无摘要/摘要失败 fallback、protected/recent、usage 一致。
 - 改 evidence/epoch：验证分页与跨 scope 拒绝、envelope 恢复、context-too-long、无伪 user、工具不重跑、未知副作用不重试。
-- 改 edits/runs/approvals：验证三模式、只读零文件草稿与批次续跑、非法审计拒绝、人工请求生命周期、hash 冲突、恢复、取消/超时/重复点击、删除/外部路径、依赖与跨平台 shell 派发（含 shell 身份变化）。
+- 改 draft/runs/approvals：验证三模式、只读零文件草稿与批次续跑、非法审计拒绝、人工请求生命周期、hash 冲突、恢复、取消/超时/重复点击、删除/外部路径、依赖与跨平台 shell 派发（含 shell 身份变化）。
 - 改 approve-all 调度/边界：验证 pass 期间触发排队不丢、每个边界只尝试一次、槽位释放后同一草稿被应用、失败原因在 ledger 与视图模型中精确可读、blocked 草稿跨重启可见且人工入口可用、未信任/待截断仍是硬阻断。
 - 改写租约/串行化：验证两窗口同工程只出一个写者、TTL 过期但 pid 存活不被抢占、pid 死亡后可回收、epoch 过期操作失效、嵌套批次释放不提前放锁、空闲租约不被闸门拒绝、冲突只重生一次后转 blocked，且草稿生成全程不持锁。
 - 改存储门锁/分片：验证同 key 重入 < 50 ms 失败、门等待（含超时）都有 `storage_gate_wait`、持锁 < 1 s、次要持久化繁忙不中止轮次、失败 flush 真正重放 dirty、`draft-runs` 单次变更只写 1 个分片且跨会话零干扰、evidence/usage/subagent/trace 写删不占 session 门。

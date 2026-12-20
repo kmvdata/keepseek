@@ -78,7 +78,7 @@ import {
   type ImageLaneReasonCode
 } from '../agent/multimodal/imageCapability';
 import { WEBVIEW_TRANSLATIONS } from '../shared/i18n';
-import { SafeFileEditor, type DelegatedEditApproval } from '../edits/safeFileEditor';
+import { SafeFileEditor, type DelegatedEditApproval } from '../draft/safeFileEditor';
 import {
   AgentActivityInput,
   AgentActivityState,
@@ -131,25 +131,25 @@ import {
   toSessionContextUsageEstimate,
   type ContextCompressionBudgetView
 } from '../agent/contextUsage';
-import { ChangeSetStore, type PendingDeleteTarget } from '../edits/changeSetStore';
-import { DraftRunStore, type DraftRunAutoContinuationClaim, type DraftRunStoreEvent, type WebviewDraftRun } from '../runs/draftRunStore';
+import { ChangeSetStore, type PendingDeleteTarget } from '../draft/changeSetStore';
+import { DraftRunStore, type DraftRunAutoContinuationClaim, type DraftRunStoreEvent, type WebviewDraftRun } from '../draft/draftRunStore';
 import { gitReleaseIntent } from '../runs/gitTaskIntent';
 import { snapshotProjectGitPushDestination } from '../runs/gitReleaseAuthorization';
 import { dominantPromptRequested, dominantPromptSkill, isPromptInspectionTool, lastUserSelectedPrompt } from '../agent/promptGeneration';
 import { BUILTIN_GEN_PROMPT_ID, isBuiltinGenPrompt } from '../skills/skillTypes';
 import { usedExternalHandoffContext } from '../agent/handoffPrompt';
 import { getApprovalModeUserTail, normalizeApprovalMode } from '../agent/approvalMode';
-import { DraftRunAuthorizationService } from '../runs/draftRunAuthorization';
-import { DraftRunBatchCoordinator } from '../runs/draftRunBatchCoordinator';
-import { draftRunEditDependencyTargets } from '../runs/draftRunDependencies';
+import { DraftRunAuthorizationService } from '../draft/draftRunAuthorization';
+import { DraftRunBatchCoordinator } from '../draft/draftRunBatchCoordinator';
+import { draftRunEditDependencyTargets } from '../draft/draftRunDependencies';
 import { commandCapabilityReplan, findCommandRecoveryObservation,
   mergeCommandRecoveryObservations, MAX_COMMAND_RECOVERY_KEYS } from '../runs/commandRecovery';
 import type { DraftRunBatchSnapshot, DraftRunBatchState } from '../shared/types';
 
 import { hashDraftEditAction } from '../approvals/approvalReviewHash';
-import { createFullTextDraftEdit, getDraftEditBase } from '../edits/draftEdit';
-import { hashBytes } from '../edits/textPatch';
-import { DraftDiffService } from '../edits/draftDiffService';
+import { createFullTextDraftEdit, getDraftEditBase } from '../draft/draftEdit';
+import { hashBytes } from '../draft/textPatch';
+import { DraftDiffService } from '../draft/draftDiffService';
 import {
   openDirectoryReferenceUri,
   openFileReference,
@@ -314,7 +314,7 @@ type ApproveAllTrigger = 'mode_switch' | 'run_end' | 'checkpoint' | 'change_acti
 type QueuedDraftRunDecision = 'approve' | 'reject';
 /** Why a remembered decision will never be spent; the card must stop promising it. */
 type QueuedDraftRunDecisionDropReason = 'expired' | 'draft_changed' | 'draft_gone'
-  | 'mode_changed' | 'replaced' | 'session_changed';
+  | 'draft_generating' | 'mode_changed' | 'replaced' | 'session_changed';
 /** Gates that no manual action may override: the precondition must be fixed first. */
 const APPROVE_ALL_HARD_GATES: ReadonlySet<ApproveAllGate> = new Set<ApproveAllGate>([
   'non_approve_all', 'pending_truncation', 'untrusted', 'identity_mismatch', 'untrusted_target', 'not_queue_head'
@@ -1570,7 +1570,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       this.globalStorageUri,
       undefined,
       new DraftRunAuthorizationService(),
-      (event) => this.handleDraftRunStoreEvent(event)
+      (event) => this.handleDraftRunStoreEvent(event),
+      this.sessionStore
     );
     this.draftRunBatches = new DraftRunBatchCoordinator(this.draftRuns, () => this.postState());
     this.sessionCleanupTimer = setInterval(() => {
@@ -3391,6 +3392,13 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         {
           const session = this.sessionStore.getActiveSession();
           const draftRun = this.draftRuns.get(message.id);
+          if (this.draftRuns.isDraftRunGenerating(message.id)) {
+            // The producing message is still generating this command: refuse the
+            // click without touching its state, and say why.
+            this.postDraftRunDecisionNotice(this.sessionStore.activeSessionId, message.id, 'approve', 'draft_generating');
+            this.postState({ immediate: true });
+            return;
+          }
           if (!draftRun || draftRun.historyInvalidationId || draftRun.historyOriginUnverified
             || this.isHeldApprovalTarget(session, draftRun.id, draftRun)
             || draftRun.specHash !== message.specHash || draftRun.status !== 'pending'
@@ -3425,6 +3433,13 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         {
           const rejectingSession = this.sessionStore.getActiveSession();
           const rejectingRun = this.draftRuns.get(message.id);
+          if (this.draftRuns.isDraftRunGenerating(message.id)) {
+            // A rejection of a still-generating draft is refused the same way and
+            // leaves its state untouched.
+            this.postDraftRunDecisionNotice(this.sessionStore.activeSessionId, message.id, 'reject', 'draft_generating');
+            this.postState({ immediate: true });
+            return;
+          }
           if (!rejectingRun || rejectingRun.sessionId !== this.sessionStore.activeSessionId
             || rejectingRun.status !== 'pending' || rejectingRun.historyInvalidationId
             || rejectingRun.historyOriginUnverified
@@ -8014,15 +8029,17 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   private automaticCommands(sessionId: string): WebviewDraftRun[] {
     const mode = this.sessionApprovalMode(sessionId);
     if (mode !== 'approve-all' || this.modeTransitions.has(sessionId)) return [];
+    // A still-generating command is not approvable yet: the generation boundary,
+    // not a drain pass, decides when it becomes actionable.
     return this.draftRuns.toWebviewState(sessionId).filter(run => run.status === 'pending'
-      && run.sessionId === sessionId);
+      && run.readiness !== 'generating' && run.sessionId === sessionId);
   }
 
   private pendingApproveAllDrafts(sessionId: string): Array<{ id: string }> {
     const mode = this.sessionApprovalMode(sessionId);
     if (mode !== 'approve-all' || this.modeTransitions.has(sessionId)) return [];
     const sets = this.changeSets.toWebviewState(sessionId)
-      .filter(set => set.files.some(file => APPROVE_ALL_APPLICABLE.has(file.status)));
+      .filter(set => set.files.some(file => APPROVE_ALL_APPLICABLE.has(file.status) && file.readiness !== 'generating'));
     return [...sets, ...this.automaticCommands(sessionId)];
   }
 
@@ -8276,6 +8293,12 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
 
   /** Both viewed and detached sessions use their own mode, slot and trigger. */
   private async drainAutomaticCommand(session: ChatSession, trigger: ApproveAllTrigger): Promise<ApproveAllUnitResult> {
+    // A command whose message is still generating is a wait, not a refusal: its
+    // own run end is the boundary that makes it actionable.
+    for (const generating of this.draftRuns.toWebviewState(session.id)
+      .filter(run => run.status === 'pending' && run.readiness === 'generating')) {
+      this.noteApproveAllDraftOnce(generating.id, 'deferred_to_boundary', trigger, 'draft_generating');
+    }
     const run = this.automaticCommands(session.id).find(item => !this.approveAllAttempted.has(item.id)
       && !this.approveAllDraftWaitsForUser(item.id));
     if (!run) return 'none';
@@ -8854,7 +8877,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     }
     const pendingSets = this.changeSets.toWebviewState(sessionId)
       .filter(item => item.files.some(file => APPROVE_ALL_APPLICABLE.has(file.status)));
-    const pendingRuns = this.draftRuns.toWebviewState(sessionId).filter(run => run.status === 'pending');
+    const pendingRuns = this.draftRuns.toWebviewState(sessionId)
+      .filter(run => run.status === 'pending' && run.readiness !== 'generating');
     const latestGateById = new Map<string, ApproveAllLedgerEntry>();
     for (const entry of this.approveAllLedger) {
       if (entry.draftId) latestGateById.set(entry.draftId, entry);

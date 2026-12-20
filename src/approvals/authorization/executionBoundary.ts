@@ -2,7 +2,7 @@ import { analyzeCommandCapability, type CommandCapabilityDiagnostic } from './co
 import { realpath } from 'node:fs/promises';
 import * as vscode from 'vscode';
 import type { ApprovalMode, DraftRun, DraftRunSpec } from '../../shared/types';
-import { hashDraftRunSpec } from '../../runs/draftRunProposal';
+import { hashDraftRunSpec } from '../../draft/draftRunProposal';
 import { getFileReferenceAuthorizationKey } from '../../context/references/fileReference';
 import { findCanonicalWorkspaceFolder } from './pathScope';
 import { inspectGitCommandReplan, type GitCommandReplan } from './commandSemantics';

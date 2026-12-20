@@ -675,7 +675,7 @@ export interface DraftRunProposal {
   specHash: string;
   effectAssessment: DraftRunEffectAssessment;
   /** Host-internal: a never-started replacement this proposal swaps in. Not a tool argument. */
-  pendingReplacement?: import('../runs/draftRunPendingReplacement').DraftRunPendingReplacement;
+  pendingReplacement?: import('../draft/draftRunPendingReplacement').DraftRunPendingReplacement;
 }
 
 export interface ExecutionPermit {
@@ -786,7 +786,7 @@ export interface DraftRun extends DraftRunProposal {
   reproposedFromDraftRunId?: string;
   replacementDraftRunId?: string;
   /** A never-started replacement already swapped in for this pending proposal. */
-  pendingReplacement?: import('../runs/draftRunPendingReplacement').DraftRunPendingReplacement;
+  pendingReplacement?: import('../draft/draftRunPendingReplacement').DraftRunPendingReplacement;
   /** Host-verified explanation for a terminal, never-dispatched command. */
   commandRecoveryOutcome?: { kind: 'repeated'; priorDraftRunId: string } | { kind: 'git_tag_verified'; ref: string; commit: string };
   replan?: import('../approvals/approvalProcessing').DraftRunReplanResult;
@@ -1444,7 +1444,7 @@ export interface ChangeSetApplyFailure {
    * bounded regeneration instead of asking the user to redo the work.
    */
   conflict?: {
-    code: import('../edits/safeFileEditor').WriteConflictCode;
+    code: import('../draft/safeFileEditor').WriteConflictCode;
     uri: string;
     expectedSha256?: string;
     actualSha256?: string;

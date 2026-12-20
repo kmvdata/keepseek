@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import type { DraftEdit, DraftRun } from '../shared/types';
 import type { ApprovalReviewExactAction, BoundedReviewText } from './approvalReviewTypes';
-import { canonicalPatchPayload } from '../edits/textPatch';
-import { getDraftEditBase, getDraftEditResult } from '../edits/draftEdit';
+import { canonicalPatchPayload } from '../draft/textPatch';
+import { getDraftEditBase, getDraftEditResult } from '../draft/draftEdit';
 
 export const MAX_REVIEW_CHANGE_CHARS = 48_000;
 

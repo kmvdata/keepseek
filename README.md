@@ -200,7 +200,7 @@ bun run lint
 
 需要验证当下版本某个具体行为时，临时写 `test/<name>.test.ts`，用 `bun run build:test && bun run test` 跑完即删：`test/` 不保存长期回归套件。```
 
-核心代码按职责拆分：`src/agent/` 负责任务编排与模型协议，`src/context/` 负责引用展开，`src/edits/` 与 `src/runs/` 负责待确认修改和命令，`src/sessions/` 负责会话持久化，`src/webview/` 负责侧边栏界面。维护前请先阅读 [AGENTS.md](AGENTS.md)，其中记录了缓存、安全和改动影响面的项目约定。
+核心代码按职责拆分：`src/agent/` 负责任务编排与模型协议，`src/context/` 负责引用展开，`src/draft/` 负责待确认的修改与命令提案，`src/runs/` 负责命令执行，`src/sessions/` 负责会话持久化，`src/webview/` 负责侧边栏界面。维护前请先阅读 [AGENTS.md](AGENTS.md)，其中记录了缓存、安全和改动影响面的项目约定。
 
 ### 打包与本机验证
 

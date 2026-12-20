@@ -1602,7 +1602,7 @@ ${conversationsMenuBindingsFragment.source}
         // follows repaints the card; the reason belongs on the status line.
         if (message.sessionId && message.sessionId !== state.activeSessionId) return;
         var decisionReason = String(message.reason || '');
-        if (['expired', 'draft_changed', 'draft_gone', 'mode_changed', 'replaced', 'session_changed']
+        if (['expired', 'draft_changed', 'draft_generating', 'draft_gone', 'mode_changed', 'replaced', 'session_changed']
           .indexOf(decisionReason) >= 0) {
           setTransientStatus(t('draftRunDecisionDropped_' + decisionReason));
         }
@@ -3646,8 +3646,11 @@ ${conversationsSessionListFragment.source}
         var unauthorized = item.runs.filter(function(run) {
           return run?.spec?.externalCwd && !(state.authorizedExternalExecutionUris || []).includes(run.spec.cwdUri);
         });
+        var batchGenerating = item.runs.some(function(run) { return run?.readiness === 'generating'; });
         approve.disabled = approve.disabled || Boolean(pendingDraftRunBatchSnapshot) || unauthorized.length > 0
+          || batchGenerating
           || item.runs.some(function(run) { return isApprovalSafetyDenied(run?.approvalReview); });
+        if (batchGenerating) approve.title = t('draftGeneratingHint');
         var hint = document.createElement('div');
         hint.className = 'draft-run-batch-hint';
         hint.textContent = t('draftRunBatchHint') + (unauthorized.length
@@ -3804,6 +3807,9 @@ ${conversationsSessionListFragment.source}
           : draftRun.status === 'needs_replan' ? 'draftRunCloneForCorrectionHint' : 'draftRunCloneHint');
       }
       var allowWhileBusy = action === 'cancelDraftRun' || action === 'cancelDraftRunBatch' || action === 'openDraftRunTerminal';
+      // A draft whose producing message is still generating is visible but not
+      // approvable; stopping it and inspecting its terminal stay allowed.
+      var generatingBlocked = draftRun.readiness === 'generating' && !allowWhileBusy;
       // An approval decision is the user's answer to the card that is on screen.
       // Hiding or disabling it while a run is in flight is what left a session
       // showing "awaiting approval" with nothing to press after a session switch;
@@ -3812,7 +3818,9 @@ ${conversationsSessionListFragment.source}
       button.disabled = Boolean(forceDisabled)
         || (!state.startup?.sideEffectsReady && !approvalDecision && action !== 'openDraftRunTerminal')
         || (Boolean(state.isBusy) && !allowWhileBusy && !approvalDecision)
+        || generatingBlocked
         || actionPending;
+      if (generatingBlocked) button.title = t('draftGeneratingHint');
       return button;
     }
 

@@ -19,6 +19,7 @@ export type TextPatchErrorCode =
   | 'base_mismatch'
   | 'hunk_mismatch'
   | 'result_mismatch'
+  | 'no_change'
   | 'patch_limit';
 
 export class TextPatchError extends Error {
@@ -181,6 +182,14 @@ export function prepareTextPatch(input: {
   void text;
   const baseIdentity = identity(base);
   const resultIdentity = calculatePatchedIdentity(base, hunks);
+  // A patch whose result is byte-identical to its base is a no-op. Accepting it
+  // produced a draft that could not be applied: the apply-time baseline check
+  // classified the unchanged file as the result state, so the card failed with
+  // a stale-base message for a file that never changed. Refuse it here so the
+  // caller gets an accurate reason instead of an apply failure.
+  if (baseIdentity.sha256 === resultIdentity.sha256 && baseIdentity.sizeBytes === resultIdentity.sizeBytes) {
+    throw new TextPatchError('no_change', 'Patch would not change the file: the replacement is identical to the current base bytes. No draft is needed.');
+  }
   const withoutHash = {
     version: 'text_patch_v1' as const,
     targetUri: input.targetUri,

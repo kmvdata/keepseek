@@ -157,16 +157,17 @@ import {
   createFullTextDraftEdit,
   getDraftEditBase,
   getDraftEditResult
-} from '../edits/draftEdit';
+} from '../draft/draftEdit';
 import {
   hashBytes,
   inspectTextEncoding,
   parseKeepseekPatch,
   prepareTextPatch,
+  TextPatchError,
   type KeepseekPatchOperation,
   type TextPatchEditInput
-} from '../edits/textPatch';
-import { ChangeArtifactStore } from '../edits/changeArtifactStore';
+} from '../draft/textPatch';
+import { ChangeArtifactStore } from '../draft/changeArtifactStore';
 import { DsmlToolParser } from './deepseek/dsmlToolParser';
 import { createProviderClient } from './providers/factory';
 import type { ProviderClientConfig } from './providers/types';
@@ -216,14 +217,14 @@ import { createProviderCacheObservation } from './cacheObservation';
 import { TaskPlanTracker } from './taskPlan';
 import { taskGoal } from '../sessions/userTask';
 import { DelegationTracker } from './delegation';
-import { createChangeSet } from '../edits/changeSet';
+import { createChangeSet } from '../draft/changeSet';
 import { RepairLoopTracker, RunValidationStateTracker, type RunPendingDraftEdit } from './repairLoop';
 import { RunDetailsBuilder } from './logging/runDetails';
 import { commandCapabilityReplan, commandRecoveryKey, findCommandRecoveryObservation, MAX_COMMAND_RECOVERY_KEYS, mergeCommandRecoveryObservations,
   observeCommandRecovery, recordCommandRecoveryDelivery, type CommandRecoveryResponse } from '../runs/commandRecovery';
 import { analyzeCommandCapability } from '../approvals/authorization/commandCapability';
-import { normalizeDraftRunPlan } from '../runs/draftRunProposal';
-import { createDraftRunProposal } from '../runs/draftRunProposal';
+import { normalizeDraftRunPlan } from '../draft/draftRunProposal';
+import { createDraftRunProposal } from '../draft/draftRunProposal';
 import { isDraftRunShellId } from '../shared/shellResolve';
 import { normalizeApprovalMode } from './approvalMode';
 import { ToolEvidencePersistenceError, ToolEvidenceStore } from './evidence/store';
@@ -4209,6 +4210,13 @@ export class AgentLoop {
       }
     } catch (error) {
       if (error instanceof AgentInterruptedError && error.reason === 'resource_limit') throw error;
+      if (error instanceof TextPatchError && error.code === 'no_change') {
+        return JSON.stringify({
+          ok: false,
+          errorType: 'draft_no_change',
+          error: error.message
+        });
+      }
       return JSON.stringify({
         ok: false,
         error: error instanceof Error ? error.message : String(error)
@@ -4444,6 +4452,9 @@ export class AgentLoop {
         id: randomUUID(), uri: uri.toString(), label: this.workspaceTools.getLabel(uri),
         action, content: input.content, reason: input.reason
       });
+      if (action === 'modify' && await this.isUnchangedFullTextDraft(uri, draftEdit)) {
+        return this.createDraftNoChangeResult(draftEdit.label, language);
+      }
     }
 
     draftEdits.push(draftEdit);
@@ -4455,6 +4466,33 @@ export class AgentLoop {
         replaceRange: input.replaceRange
       },
       message: 'DraftEdit added to this run. KeepSeek groups all DraftEdits from the same Agent run into one pending ChangeSet, where the user can review files separately or use Accept all after the run finishes.'
+    });
+  }
+
+  /** True when a whole-file draft would write exactly the bytes already on disk. */
+  private async isUnchangedFullTextDraft(uri: vscode.Uri, edit: DraftEdit): Promise<boolean> {
+    const result = getDraftEditResult(edit);
+    if (!result) return false;
+    const limit = getConfiguredPatchSettings().maxBackupBytes;
+    try {
+      const stat = await vscode.workspace.fs.stat(uri);
+      if (stat.type !== vscode.FileType.File || stat.size > limit) return false;
+      const bytes = await vscode.workspace.fs.readFile(uri);
+      if (bytes.byteLength > limit) return false;
+      return bytes.byteLength === result.sizeBytes && hashBytes(bytes) === result.sha256;
+    } catch {
+      return false;
+    }
+  }
+
+  private createDraftNoChangeResult(label: string, language: KeepseekLanguage): string {
+    return JSON.stringify({
+      ok: false,
+      errorType: 'draft_no_change',
+      path: label,
+      error: language === 'en'
+        ? `The proposed content for ${label} is identical to the file on disk, so nothing was drafted. Do not resubmit the same content.`
+        : `${label} 的草案内容与磁盘上的文件完全相同，因此没有生成草案；请不要重复提交相同内容。`
     });
   }
 

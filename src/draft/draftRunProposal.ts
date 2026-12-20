@@ -17,7 +17,7 @@ import { analyzeCommandCapability, proposalBlockingDiagnostic } from '../approva
 import { analyzeDraftRunEffects } from '../approvals/authorization/commandEffects';
 import { findCanonicalWorkspaceFolder } from '../approvals/authorization/pathScope';
 import { resolvePythonEnvironment } from '../approvals/authorization/pythonEnvironment';
-import { pendingBoundaryDecision } from './executionBackend';
+import { pendingBoundaryDecision } from '../runs/executionBackend';
 
 export interface DraftRunProposalInput {
   /** Command string handed to the platform shell exactly as reviewed. */

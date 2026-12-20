@@ -167,7 +167,7 @@ bun run lint
 
 To verify one specific behavior of the current build, add a throwaway `test/<name>.test.ts`, run `bun run build:test && bun run test`, then delete it: `test/` does not keep long-term regression suites.```
 
-The main source directories are organized by responsibility: `src/agent/` handles task orchestration and model protocols, `src/context/` expands references, `src/edits/` and `src/runs/` manage pending edits and commands, `src/sessions/` persists conversations, and `src/webview/` implements the sidebar interface. Before maintaining the project, read [AGENTS.md](AGENTS.md) for its caching, safety, and change-impact rules; [SUBAGENTS.md](SUBAGENTS.md) covers the subagent subsystem.
+The main source directories are organized by responsibility: `src/agent/` handles task orchestration and model protocols, `src/context/` expands references, `src/draft/` manages pending edit and command proposals, and `src/runs/` runs commands, `src/sessions/` persists conversations, and `src/webview/` implements the sidebar interface. Before maintaining the project, read [AGENTS.md](AGENTS.md) for its caching, safety, and change-impact rules; [SUBAGENTS.md](SUBAGENTS.md) covers the subagent subsystem.
 
 ### Packaging and Local Verification
 

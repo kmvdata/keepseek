@@ -7,7 +7,7 @@ import * as vscode from 'vscode';
  * Bytes live only here. A `ChatMessage.attachments[]` entry carries the sha256,
  * geometry and provenance, so no session JSON, evidence record, trace or
  * webview snapshot ever holds base64. The layout and the atomic write mirror
- * `edits/changeArtifactStore.ts`: temporary file, read-back hash verification,
+ * `draft/changeArtifactStore.ts`: temporary file, read-back hash verification,
  * rename, then best-effort cleanup of the temporary file.
  */
 export const ATTACHMENT_STORE_QUOTA_BYTES = 512 * 1024 * 1024;

@@ -1,10 +1,10 @@
 import { analyzeCommandCapability, normalizeCommandCapabilityDiagnostic, proposalBlockingDiagnostic } from '../approvals/authorization/commandCapability';
 import { CommandCapabilityError, hasCommandAuthority } from '../approvals/authorization/executionBoundary';
 import { hashDraftRunSpec, normalizeDraftRunPlan, normalizeDraftRunSpecForLoad, normalizePythonEnvironment } from './draftRunProposal';
-import { describeExecutionBoundaryFacts, pendingBoundaryDecision } from './executionBackend';
-import { normalizeCommandRecoveryResponse } from './commandRecovery';
+import { describeExecutionBoundaryFacts, pendingBoundaryDecision } from '../runs/executionBackend';
+import { normalizeCommandRecoveryResponse } from '../runs/commandRecovery';
 import { inspectDraftRunDependencies, inspectDraftRunDependencyFacts, inspectGitAncestorPrerequisite } from './draftRunDependencies';
-import { isSuccessfulDraftRunOutcome, normalizeGitQueryResult } from './gitQueryResult';
+import { isSuccessfulDraftRunOutcome, normalizeGitQueryResult } from '../runs/gitQueryResult';
 import { writeJsonAtomic } from '../shared/atomicStorage';
 import { isTransientStorageError } from '../shared/storageErrors';
 import { diag } from '../shared/diagLog';
@@ -37,17 +37,18 @@ import { DraftRunAuthorizationService } from './draftRunAuthorization';
 import { redactSensitiveReviewText } from '../approvals/sensitiveText';
 import { getErrorMessage } from '../shared/errors';
 import { normalizeApprovalDependency, normalizeDraftRunReplan, type ApprovalDependency, type DraftRunReplanResult } from '../approvals/approvalProcessing';
-import { normalizeGitPushAttempt, normalizeGitReleaseEvidence, type GitPushAttempt, type GitReleaseEvidence } from './gitReleaseEvidence';
-import type { VerifiedDraftRunLaunch } from './draftRunExecutor';
-import { normalizeLocalGitCommitEvidence, normalizeLocalGitCommitPlan, normalizeLocalGitStageEvidence, reconcileLocalGitCommit, type LocalGitCommitPlan, type LocalGitCommitEvidence, type LocalGitStageEvidence } from './localGitCommit';
+import { normalizeGitPushAttempt, normalizeGitReleaseEvidence, type GitPushAttempt, type GitReleaseEvidence } from '../runs/gitReleaseEvidence';
+import type { VerifiedDraftRunLaunch } from '../runs/draftRunExecutor';
+import { normalizeLocalGitCommitEvidence, normalizeLocalGitCommitPlan, normalizeLocalGitStageEvidence, reconcileLocalGitCommit, type LocalGitCommitPlan, type LocalGitCommitEvidence, type LocalGitStageEvidence } from '../runs/localGitCommit';
 import {
   SpawnDraftRunExecutor,
   type DraftRunExecutorAdapter,
   type DraftRunOutputChunk
-} from './draftRunExecutor';
+} from '../runs/draftRunExecutor';
 
-import { prepareRestrictedPythonSyntax, verifyRestrictedPythonSyntax } from './restrictedPythonSyntax';
+import { prepareRestrictedPythonSyntax, verifyRestrictedPythonSyntax } from '../runs/restrictedPythonSyntax';
 import { isHistoryOriginRemoved, type HistoryTruncationScope } from '../sessions/historyTruncation';
+import { draftApplyAllowed, liveDraftReadiness, type DraftReadiness, type DraftReadinessSource } from './readiness';
 
 const MAX_DRAFT_RUN_HISTORY = 500;
 /** One session's shard is rewritten whole inside its gate; a 1 MiB cap keeps a
@@ -86,6 +87,8 @@ const UNSAFE_CONTROL_CHARACTER_PATTERN = new RegExp('[\\x00-\\x08\\x0B\\x0C\\x0E
 
 export type WebviewDraftRun = Omit<DraftRun, 'outputHead' | 'outputTail' | 'gitCommitPlan' | 'gitPushAttempt' | 'commandRecoveryResponse'> & {
   output: string;
+  /** Runtime-only completeness, derived from the producing message. */
+  readiness?: DraftReadiness;
 };
 
 export interface DraftRunStoreEvent {
@@ -130,7 +133,9 @@ export class DraftRunStore {
     private readonly globalStorageUri: vscode.Uri,
     private readonly executor: DraftRunExecutorAdapter = new SpawnDraftRunExecutor(),
     private readonly authorization = new DraftRunAuthorizationService(),
-    private readonly onEvent?: (event: DraftRunStoreEvent) => void
+    private readonly onEvent?: (event: DraftRunStoreEvent) => void,
+    /** Live session lookup for readiness; absent means every draft is complete. */
+    private readonly readinessSource?: DraftReadinessSource
   ) {
     this.shardDirectoryUri = vscode.Uri.joinPath(globalStorageUri, ...DRAFT_RUN_STORAGE_DIRS);
     this.legacyStorageUri = vscode.Uri.joinPath(globalStorageUri, DRAFT_RUN_LEGACY_FILE);
@@ -502,7 +507,28 @@ export class DraftRunStore {
     return Array.from(this.draftRuns.values())
       .filter((draftRun) => draftRun.sessionId === sessionId && !isHistoryInactive(draftRun))
       .sort((left, right) => left.createdAt.localeCompare(right.createdAt))
-      .map(run => toWebviewDraftRun(run));
+      .map(run => this.withDraftReadiness(run));
+  }
+
+  /**
+   * A command draft is complete only once the message that produced it stopped
+   * streaming and its checkpoint is no longer running. Reading that live keeps
+   * one definition for the write guard, the approve-all drain and the card.
+   */
+  private draftReadinessOf(draftRun: DraftRun): DraftReadiness {
+    return liveDraftReadiness(this.readinessSource, draftRun.sessionId, draftRun.messageId);
+  }
+
+  /** Written only while generating, so steady-state view bytes stay unchanged. */
+  private withDraftReadiness(draftRun: DraftRun): WebviewDraftRun {
+    const view = toWebviewDraftRun(draftRun);
+    return this.draftReadinessOf(draftRun) === 'generating' ? { ...view, readiness: 'generating' } : view;
+  }
+
+  /** True while the producing message is still generating this command draft. */
+  public isDraftRunGenerating(draftRunId: string): boolean {
+    const draftRun = this.draftRuns.get(draftRunId);
+    return !!draftRun && this.draftReadinessOf(draftRun) === 'generating';
   }
 
   /** Presentation metadata only; it is never consulted by approval or execution. */
@@ -934,6 +960,11 @@ export class DraftRunStore {
       || (draftRun.dependency && !userDecided) || this.approving.has(id)) {
       return undefined;
     }
+    // A command whose producing message is still generating is refused before
+    // any lease or state change: the generation boundary decides, not a race.
+    if (!draftApplyAllowed({ readiness: this.draftReadinessOf(draftRun), satisfied: draftRun.status === 'pending' })) {
+      return undefined;
+    }
     this.approving.add(id);
     // The click authority is bound to this proposal only; a stale binding is
     // dropped here rather than widening anything.
@@ -1300,6 +1331,7 @@ export class DraftRunStore {
   public validateApprovalBoundary(id: string, authorizedUris: ReadonlySet<string>, expectedSpecHash: string): DraftRun {
     const run = this.draftRuns.get(id);
     if (!run || isHistoryInactive(run) || run.status !== 'pending' || !hasNeverDispatched(run)
+      || !draftApplyAllowed({ readiness: this.draftReadinessOf(run), satisfied: true })
       || run.dependency || run.approvalHold || this.approving.has(id)) throw new Error('Pending executable DraftRun was not found.');
     checkDraftRunApprovalBoundary(run, authorizedUris, expectedSpecHash);
     return cloneDraftRun(run);
@@ -1460,7 +1492,8 @@ export class DraftRunStore {
   /** True when this session holds a command the user still has to approve. */
   public hasPendingForSession(sessionId: string): boolean {
     for (const draftRun of this.draftRuns.values()) {
-      if (draftRun.sessionId === sessionId && !isHistoryInactive(draftRun) && draftRun.status === 'pending') {
+      if (draftRun.sessionId === sessionId && !isHistoryInactive(draftRun)
+        && draftApplyAllowed({ readiness: this.draftReadinessOf(draftRun), satisfied: draftRun.status === 'pending' })) {
         return true;
       }
     }
@@ -1542,7 +1575,7 @@ export class DraftRunStore {
     draftRun.updatedAt = new Date().toISOString();
     this.onEvent?.({
       type: 'output',
-      draftRun: toWebviewDraftRun(draftRun),
+      draftRun: this.withDraftReadiness(draftRun),
       delta: text,
       stream: chunk.stream
     });
@@ -1551,7 +1584,7 @@ export class DraftRunStore {
 
   private emitState(draftRun: DraftRun): void {
     if (isHistoryInactive(draftRun)) return;
-    this.onEvent?.({ type: 'state', draftRun: toWebviewDraftRun(draftRun) });
+    this.onEvent?.({ type: 'state', draftRun: this.withDraftReadiness(draftRun) });
   }
 
   /** Mark the shard this change belongs to. Without a session the conservative
