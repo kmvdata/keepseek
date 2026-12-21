@@ -1,8 +1,14 @@
 import * as path from 'node:path';
+import { SKILL_NAME_PATTERN_SOURCE } from '../../shared/skillName';
 
-/** Host targets that cannot be authorized through a draft or reference grant. */
+/** Host targets that cannot be authorized through a draft or reference grant.
+ * The directory segment uses the shared Skill name rule, so `_`, `-` and any
+ * mixture are accepted exactly like the creator and the frontmatter name. */
+const WORKSPACE_SKILL_SCAFFOLD_PATH = new RegExp(
+  `(?:^|/)\\.agents/skills/${SKILL_NAME_PATTERN_SOURCE}/(?:SKILL\\.md|agents/openai\\.yaml)$`, 'u');
+
 export function isWorkspaceSkillScaffoldPath(value: string): boolean {
-  return /(?:^|\/)\.agents\/skills\/[a-z0-9-]+\/(?:SKILL\.md|agents\/openai\.yaml)$/u.test(value.replace(/\\/gu, '/'));
+  return WORKSPACE_SKILL_SCAFFOLD_PATH.test(value.replace(/\\/gu, '/'));
 }
 
 /** Git may version project skills as repository content. Direct edits and

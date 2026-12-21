@@ -193,6 +193,7 @@ export const composerPublicApiFragment: WebviewFragment = {
         onHistoryCleanupMessage: onHistoryCleanupMessage,
         showAboutDialog: showAboutDialog,
         onSkillDraftCreated: onSkillDraftCreated,
+        onSkillDraftGenerated: onSkillDraftGenerated,
         showStatus: setComposerStatus,
         isPromptSubmittableEmpty: isPromptSubmittableEmpty,
         clearPrompt: clearPrompt

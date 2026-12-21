@@ -1,4 +1,5 @@
 import type { WebviewFragment } from '../../composition';
+import { SKILL_NAME_MAX_LENGTH, SKILL_NAME_PATTERN_SOURCE } from '../../../shared/skillName';
 
 export const createSkillDeclarationFragment: WebviewFragment = {
   id: 'dialogs.create-skill.declaration',
@@ -7,7 +8,15 @@ export const createSkillDeclarationFragment: WebviewFragment = {
       var createSkillDialogStatus = document.getElementById('createSkillDialogStatus');
       var createSkillNameInput = document.getElementById('createSkillNameInput');
       var createSkillDescriptionInput = document.getElementById('createSkillDescriptionInput');
-      var createSkillAllowImplicitInput = document.getElementById('createSkillAllowImplicitInput');
+      var createSkillAutoFillInput = document.getElementById('createSkillAutoFillInput');
+      var createSkillModelSelect = document.getElementById('createSkillModelSelect');
+      var createSkillAutoFillActions = document.getElementById('createSkillAutoFillActions');
+      var createSkillAutoFillBtn = document.getElementById('createSkillAutoFillBtn');
+      var createSkillAutoFillConfirm = document.getElementById('createSkillAutoFillConfirm');
+      var createSkillAutoFillConfirmOverwrite = document.getElementById('createSkillAutoFillConfirmOverwrite');
+      var createSkillAutoFillConfirmKeep = document.getElementById('createSkillAutoFillConfirmKeep');
+      var createSkillMarkdownPreview = document.getElementById('createSkillMarkdownPreview');
+      var createSkillOpenAiYamlPreview = document.getElementById('createSkillOpenAiYamlPreview');
 `.slice(1)
 };
 
@@ -16,6 +25,9 @@ export const createSkillButtonsFragment: WebviewFragment = {
   source: `
       var createSkillCreateBtn = document.getElementById('createSkillCreateBtn');
       var createSkillCancelBtn = document.getElementById('createSkillCancelBtn');
+      var createSkillAutoFillRequestSequence = 0;
+      var createSkillAutoFillPendingRequestId = '';
+      var createSkillAutoFillRunning = false;
 `.slice(1)
 };
 
@@ -35,9 +47,19 @@ export const createSkillOpenFragment: WebviewFragment = {
         if (createSkillDescriptionInput) {
           createSkillDescriptionInput.value = '';
         }
-        if (createSkillAllowImplicitInput) {
-          createSkillAllowImplicitInput.checked = false;
+        if (createSkillMarkdownPreview) {
+          createSkillMarkdownPreview.value = '';
         }
+        if (createSkillOpenAiYamlPreview) {
+          createSkillOpenAiYamlPreview.value = '';
+        }
+        if (createSkillAutoFillInput) {
+          createSkillAutoFillInput.checked = false;
+        }
+        createSkillAutoFillPendingRequestId = '';
+        setCreateSkillAutoFillRunning(false);
+        renderCreateSkillModelOptions();
+        renderCreateSkillAutoFillState();
         setCreateSkillDialogStatus(t('createSkillDialogDesc'));
         createSkillOverlay.classList.remove('hidden');
         if (createSkillNameInput) {
@@ -59,10 +81,140 @@ export const createSkillImplementationFragment: WebviewFragment = {
   source: `
       function hideCreateSkillDialog(shouldFocusPrompt) {
         if (!createSkillOverlay) { return; }
+        createSkillAutoFillPendingRequestId = '';
+        setCreateSkillAutoFillRunning(false);
         createSkillOverlay.classList.add('hidden');
         if (shouldFocusPrompt !== false) {
           promptInput.focus();
         }
+      }
+
+      function getCreateSkillModels() {
+        var models = Array.isArray(state.models) ? state.models : [];
+        return models.filter(function(model) {
+          return model && typeof model === 'object' && model.sourceId && model.id && model.agentCompatible !== false;
+        });
+      }
+
+      function renderCreateSkillModelOptions() {
+        if (!createSkillModelSelect) { return; }
+        var models = getCreateSkillModels();
+        var previous = createSkillModelSelect.value;
+        createSkillModelSelect.innerHTML = '';
+        var placeholder = document.createElement('option');
+        placeholder.value = '';
+        placeholder.textContent = models.length ? t('createSkillAutoFillModelPlaceholder') : t('createSkillAutoFillNoModel');
+        createSkillModelSelect.append(placeholder);
+        models.forEach(function(model) {
+          var option = document.createElement('option');
+          option.value = JSON.stringify([model.sourceId, model.id]);
+          option.textContent = String(model.fetchedName || model.label || model.id);
+          createSkillModelSelect.append(option);
+        });
+        var keep = models.some(function(model) {
+          return JSON.stringify([model.sourceId, model.id]) === previous;
+        });
+        createSkillModelSelect.value = keep ? previous : '';
+        createSkillModelSelect.disabled = !models.length;
+      }
+
+      function renderCreateSkillAutoFillState() {
+        var enabled = Boolean(createSkillAutoFillInput && createSkillAutoFillInput.checked);
+        if (createSkillModelSelect) {
+          createSkillModelSelect.disabled = !enabled || !getCreateSkillModels().length;
+        }
+        if (createSkillAutoFillActions) {
+          createSkillAutoFillActions.classList.toggle('hidden', !enabled);
+        }
+        if (createSkillAutoFillBtn) {
+          createSkillAutoFillBtn.disabled = createSkillAutoFillRunning
+            || !enabled || !getCreateSkillModels().length;
+        }
+        if (!enabled && createSkillAutoFillConfirm) {
+          createSkillAutoFillConfirm.classList.add('hidden');
+        }
+      }
+
+      function setCreateSkillAutoFillRunning(running) {
+        createSkillAutoFillRunning = Boolean(running);
+        renderCreateSkillAutoFillState();
+      }
+
+      function getCreateSkillSelection() {
+        if (!createSkillModelSelect || !createSkillModelSelect.value) { return null; }
+        try {
+          var parsed = JSON.parse(createSkillModelSelect.value);
+          return Array.isArray(parsed) && parsed.length === 2 ? parsed : null;
+        } catch (error) {
+          return null;
+        }
+      }
+
+      function hasCreateSkillDraftContent() {
+        return Boolean((createSkillMarkdownPreview && createSkillMarkdownPreview.value.trim())
+          || (createSkillOpenAiYamlPreview && createSkillOpenAiYamlPreview.value.trim()));
+      }
+
+      function requestCreateSkillAutoFill() {
+        if (!createSkillDescriptionInput) { return; }
+        var description = createSkillDescriptionInput.value.trim();
+        if (!description) {
+          setCreateSkillDialogStatus(t('createSkillDescriptionRequired'));
+          createSkillDescriptionInput.focus();
+          return;
+        }
+        var selection = getCreateSkillSelection();
+        if (!selection) {
+          setCreateSkillDialogStatus(t('createSkillAutoFillNoModel'));
+          return;
+        }
+        createSkillAutoFillRequestSequence += 1;
+        createSkillAutoFillPendingRequestId = 'skill-draft-' + String(createSkillAutoFillRequestSequence);
+        setCreateSkillAutoFillRunning(true);
+        if (createSkillAutoFillConfirm) {
+          createSkillAutoFillConfirm.classList.add('hidden');
+        }
+        setCreateSkillDialogStatus(t('createSkillAutoFillRunning'));
+        vscode.postMessage({
+          type: 'generateSkillDraft',
+          requestId: createSkillAutoFillPendingRequestId,
+          name: createSkillNameInput ? createSkillNameInput.value.trim() : '',
+          description: description,
+          sourceId: selection[0],
+          modelId: selection[1],
+        });
+      }
+
+      function onSkillDraftGenerated(message) {
+        if (!message || message.requestId !== createSkillAutoFillPendingRequestId) { return; }
+        createSkillAutoFillPendingRequestId = '';
+        setCreateSkillAutoFillRunning(false);
+        if (message.error) {
+          setCreateSkillDialogStatus(t('createSkillAutoFillFailed', { message: String(message.error) }));
+          return;
+        }
+        if (createSkillNameInput && !createSkillNameInput.value.trim() && message.name) {
+          createSkillNameInput.value = String(message.name);
+        }
+        if (createSkillMarkdownPreview) {
+          createSkillMarkdownPreview.value = String(message.skillMarkdown || '');
+        }
+        if (createSkillOpenAiYamlPreview) {
+          createSkillOpenAiYamlPreview.value = String(message.openaiYaml || '');
+        }
+        setCreateSkillDialogStatus(t('createSkillAutoFillDone'));
+      }
+
+      function validateCreateSkillName(name) {
+        if (!name) { return 'createSkillNameRequired'; }
+        if (/[\\\\u0000-\\\\u001f\\\\u007f]/u.test(name)) { return 'createSkillNameInvalidCharacters'; }
+        if (name.indexOf('..') >= 0 || name.indexOf('/') >= 0 || name.indexOf('\\\\') >= 0) { return 'createSkillNameInvalidPath'; }
+        var normalized = name.replace(/\\\\s+/gu, '-').replace(/-+/gu, '-').toLowerCase();
+        if (normalized.length > ${SKILL_NAME_MAX_LENGTH}) { return 'createSkillNameTooLong'; }
+        if (!/^${SKILL_NAME_PATTERN_SOURCE}$/u.test(normalized) || !/[a-z0-9]/u.test(normalized)) {
+          return 'createSkillNameInvalidCharacters';
+        }
+        return '';
       }
 
       function submitCreateSkillDraft() {
@@ -76,21 +228,15 @@ export const createSkillImplementationFragment: WebviewFragment = {
           setComposerStatus(disabledReason);
           return;
         }
+        if (createSkillAutoFillRunning) {
+          setCreateSkillDialogStatus(t('createSkillAutoFillRunning'));
+          return;
+        }
         var name = createSkillNameInput ? createSkillNameInput.value.trim() : '';
         var description = createSkillDescriptionInput ? createSkillDescriptionInput.value.trim() : '';
-        if (!name) {
-          setCreateSkillDialogStatus(t('createSkillNameRequired'));
-          if (createSkillNameInput) { createSkillNameInput.focus(); }
-          return;
-        }
-        if (/[\\\\x00-\\\\x1f\\\\x7f]/u.test(name) || name.indexOf('..') >= 0 || name.indexOf('/') >= 0 || name.indexOf('\\\\\\\\') >= 0) {
-          setCreateSkillDialogStatus(t('createSkillNameInvalid'));
-          if (createSkillNameInput) { createSkillNameInput.focus(); }
-          return;
-        }
-        var normalizedName = name.replace(/\\\\s+/gu, '-').replace(/-+/gu, '-').toLowerCase();
-        if (!/^[a-z0-9_-]+$/u.test(normalizedName) || !/[a-z0-9]/u.test(normalizedName)) {
-          setCreateSkillDialogStatus(t('createSkillNameInvalid'));
+        var nameError = validateCreateSkillName(name);
+        if (nameError) {
+          setCreateSkillDialogStatus(t(nameError));
           if (createSkillNameInput) { createSkillNameInput.focus(); }
           return;
         }
@@ -103,7 +249,8 @@ export const createSkillImplementationFragment: WebviewFragment = {
           type: 'createSkillDraft',
           name: name,
           description: description,
-          allowImplicit: createSkillAllowImplicitInput ? createSkillAllowImplicitInput.checked : false,
+          skillMarkdown: createSkillMarkdownPreview ? createSkillMarkdownPreview.value : '',
+          openaiYaml: createSkillOpenAiYamlPreview ? createSkillOpenAiYamlPreview.value : '',
         });
         setCreateSkillDialogStatus(t('createSkillDraftRequested'));
         setComposerStatus(t('createSkillDraftRequested'));
@@ -126,6 +273,33 @@ export const createSkillSubmitBindingFragment: WebviewFragment = {
         });
       }
 
+      if (createSkillAutoFillBtn) {
+        createSkillAutoFillBtn.addEventListener('click', function() {
+          if (createSkillAutoFillRunning) { return; }
+          if (hasCreateSkillDraftContent() && createSkillAutoFillConfirm) {
+            createSkillAutoFillConfirm.classList.remove('hidden');
+            setCreateSkillDialogStatus(t('createSkillAutoFillConfirmPrompt'));
+            return;
+          }
+          requestCreateSkillAutoFill();
+        });
+      }
+
+      if (createSkillAutoFillConfirmOverwrite) {
+        createSkillAutoFillConfirmOverwrite.addEventListener('click', function() {
+          requestCreateSkillAutoFill();
+        });
+      }
+
+      if (createSkillAutoFillConfirmKeep) {
+        createSkillAutoFillConfirmKeep.addEventListener('click', function() {
+          if (createSkillAutoFillConfirm) {
+            createSkillAutoFillConfirm.classList.add('hidden');
+          }
+          setCreateSkillDialogStatus(t('createSkillAutoFillKept'));
+        });
+      }
+
 `.slice(1)
 };
 
@@ -138,7 +312,13 @@ export const createSkillBindingsFragment: WebviewFragment = {
         });
       }
 
-      [createSkillNameInput, createSkillDescriptionInput].forEach(function(input) {
+      if (createSkillAutoFillInput) {
+        createSkillAutoFillInput.addEventListener('change', function() {
+          renderCreateSkillAutoFillState();
+        });
+      }
+
+      [createSkillNameInput, createSkillDescriptionInput, createSkillMarkdownPreview, createSkillOpenAiYamlPreview].forEach(function(input) {
         if (!input) { return; }
         input.addEventListener('input', function() {
           setCreateSkillDialogStatus(t('createSkillDialogDesc'));
@@ -171,4 +351,3 @@ export const createSkillOverlayBindingsFragment: WebviewFragment = {
 
 `.slice(1)
 };
-

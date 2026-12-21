@@ -20,10 +20,30 @@ export const createSkillTemplateFragment: WebviewFragment = {
           </label>
           <label class="settings-field settings-toggle-field">
             <span class="settings-toggle-copy">
-              <span class="settings-field-label" data-i18n="createSkillAllowAutoLabel">Allow Auto</span>
+              <span class="settings-field-label" data-i18n="createSkillAutoFillLabel">使用模型自动补全 Skill 内容</span>
             </span>
-            <input id="createSkillAllowImplicitInput" class="settings-toggle-input" type="checkbox" />
+            <input id="createSkillAutoFillInput" class="settings-toggle-input" type="checkbox" />
             <span class="settings-toggle-track" aria-hidden="true"></span>
+          </label>
+          <label class="settings-field">
+            <span class="settings-field-label" data-i18n="createSkillAutoFillModelLabel">补全模型</span>
+            <select id="createSkillModelSelect" class="settings-input" aria-label="补全模型" data-i18n-aria-label="createSkillAutoFillModelLabel"></select>
+          </label>
+          <div id="createSkillAutoFillActions" class="settings-dialog-desc">
+            <button id="createSkillAutoFillBtn" type="button" class="secondary" data-i18n="createSkillAutoFillGenerate">生成草案</button>
+          </div>
+          <div id="createSkillAutoFillConfirm" class="settings-dialog-desc hidden">
+            <span data-i18n="createSkillAutoFillConfirmPrompt">已有内容，生成会覆盖。是否继续？</span>
+            <button id="createSkillAutoFillConfirmOverwrite" type="button" data-i18n="createSkillAutoFillConfirmOverwrite">覆盖</button>
+            <button id="createSkillAutoFillConfirmKeep" type="button" class="secondary" data-i18n="createSkillAutoFillConfirmKeep">保留</button>
+          </div>
+          <label class="settings-field">
+            <span class="settings-field-label" data-i18n="createSkillMarkdownPreviewLabel">SKILL.md 草案</span>
+            <textarea id="createSkillMarkdownPreview" class="settings-input settings-textarea" rows="8" spellcheck="false"></textarea>
+          </label>
+          <label class="settings-field">
+            <span class="settings-field-label" data-i18n="createSkillOpenAiYamlPreviewLabel">agents/openai.yaml 草案</span>
+            <textarea id="createSkillOpenAiYamlPreview" class="settings-input settings-textarea" rows="3" spellcheck="false"></textarea>
           </label>
         </div>
         <div class="settings-dialog-footer">
@@ -34,4 +54,3 @@ export const createSkillTemplateFragment: WebviewFragment = {
     </div>
 `.slice(1)
 };
-

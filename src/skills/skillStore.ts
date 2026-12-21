@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import type { ChatSession } from '../shared/types';
-import { getConfiguredMaxFileBytes, getConfiguredMaxImplicitSkills } from '../shared/config';
+import { getConfiguredMaxFileBytes } from '../shared/config';
 import { getCurrentWorkspaceSessionScope } from '../sessions/chatSessionStore';
 import { normalizeUri } from '../agent/projectInstructions';
 import type { SharedCodexConfigSnapshot } from '../context/sharedCodexConfig';
@@ -180,7 +180,7 @@ export class SkillStore {
   }
 
   public async preloadActiveSkills(session: ChatSession): Promise<ActiveSkillLoadResult> {
-    return await this.resolveAndLoadSkills({ session, prompt: '' });
+    return await this.resolveAndLoadSkills({ session });
   }
 
   public async resolveAndLoadSkills(input: {
@@ -294,16 +294,6 @@ export class SkillStore {
     }
     try { return await read; }
     finally { if (reads.get(manifest.id) === read) reads.delete(manifest.id); }
-  }
-
-  /**
-   * 显式使用/移除 Skill、Skill 列表刷新后调用：清除会话内冻结的 implicit
-   * 集合，下次真实请求时重新按 prompt 匹配。
-   */
-  public invalidateImplicitSkillSnapshot(session: ChatSession): void {
-    if (Array.isArray(session.frozenImplicitSkillIds)) {
-      delete session.frozenImplicitSkillIds;
-    }
   }
 
   private getSessionActiveSkillIds(session: ChatSession): string[] {

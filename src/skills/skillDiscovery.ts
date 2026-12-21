@@ -160,7 +160,7 @@ export class SkillDiscovery {
       name: path.basename(rootUri.fsPath), description: '', source: base.source,
       sourceLabel: base.source === 'builtin' ? 'KeepSeek' : plugin ? `${plugin.name} · ${plugin.version} · ${plugin.marketplace}` : rootUri.fsPath,
       pluginInstallation: plugin, rootUri, skillUri, enabled: false,
-      allowImplicit: false, hasReferences: false, hasAssets: false, hasScripts: false, readBoundaryUri: base.boundary.toString() };
+      hasReferences: false, hasAssets: false, hasScripts: false, readBoundaryUri: base.boundary.toString() };
     try {
       const physical = await assertRealPathInside(skillUri, [base.boundary]);
       if (plugin && physical.fsPath !== skillUri.fsPath) throw new Error('Plugin Skill links are not supported / 插件 Skill 不支持符号链接');
@@ -170,16 +170,15 @@ export class SkillDiscovery {
       const parsed = parseSkillFrontmatter(content);
       const metadataText = await readSharedText(vscode.Uri.joinPath(rootUri, 'agents', 'openai.yaml'), [base.boundary], 65536);
       const metadata = parseSkillMetadata(metadataText);
-      if (base.source === 'builtin' && (parsed.name !== 'gen-prompt' || parsed.runAs || metadata.allowImplicit)) {
+      if (base.source === 'builtin' && (parsed.name !== 'gen-prompt' || parsed.runAs)) {
         throw new Error('Invalid built-in Skill identity or policy / 内置 Skill 身份或策略无效');
       }
-      Object.assign(manifest, { name: parsed.name, description: parsed.description, enabled: true, allowImplicit: metadata.allowImplicit,
+      Object.assign(manifest, { name: parsed.name, description: parsed.description, enabled: true,
         interface: metadata.interface, dependencies: metadata.dependencies,
         documentHash: createHash('sha256').update(content).digest('hex'),
         metadataHash: createHash('sha256').update(metadataText ?? '').digest('hex'),
         contentFingerprint: createHash('sha256').update(content).update('\0').update(metadataText ?? '').update(config.fingerprint).digest('hex') });
       if (plugin) {
-        manifest.allowImplicit = false;
         manifest.pluginQualifiedName = `${plugin.name}:${parsed.name}`;
         manifest.pluginSelectionStamp = createHash('sha256').update(plugin.installationHash)
           .update(manifest.contentFingerprint ?? '').digest('hex');

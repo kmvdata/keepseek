@@ -19,7 +19,6 @@ export const RUN_CONTEXT_PRECEDENCE = [
   'Skills explicitly selected for the current request',
   'Skills enabled for the current session',
   'Workspace-default personal or project Skills',
-  'Deterministically matched implicit Skills',
 ];
 
 type CandidateValue =
@@ -146,7 +145,6 @@ function getSkillPriority(source: SkillActivationSource | undefined): number {
     case 'explicit': return 40;
     case 'session': return 45;
     case 'workspace-default': return 50;
-    case 'implicit': return 60;
     default: return 60;
   }
 }
@@ -206,12 +204,8 @@ function mapActivationSkipReason(
 ): RunContextDiscardedSource['reason'] {
   switch (reason) {
     case 'duplicate_uri': return 'duplicate_uri';
-    case 'ambiguous_name': return 'ambiguous_name';
     case 'workspace_untrusted': return 'workspace_untrusted';
     case 'disabled': return 'disabled';
-    case 'implicit_limit': return 'implicit_limit';
-    case 'allow_implicit_false': return 'implicit_not_allowed';
-    case 'not_matched': return 'not_matched';
     case 'load_failed': return 'load_failed';
   }
 }

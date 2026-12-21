@@ -3,13 +3,16 @@ import { localize, type KeepseekLanguage } from '../shared/i18n';
 import { stringify } from 'yaml';
 import { projectSkillsUri } from '../context/sharedConfigPaths';
 import { SKILL_FILE_NAME } from './skillTypes';
+import { normalizeSkillNameInput, type SkillNameErrorCode } from '../shared/skillName';
+import { EMPTY_SKILL_METADATA_YAML, normalizeSkillDraftContent } from './skillDraftContent';
 
 export interface CreateSkillDraftInput {
   workspaceFolder: vscode.WorkspaceFolder;
   rawName: string;
   description: string;
-  allowImplicit: boolean;
   language: KeepseekLanguage;
+  /** Generated or hand-edited bodies. Missing fields keep the built-in template. */
+  draftContent?: { skillMarkdown?: string; openaiYaml?: string };
 }
 
 export interface CreatedSkillDraft {
@@ -21,11 +24,8 @@ export interface CreatedSkillDraft {
   files: Array<{ targetUri: vscode.Uri; content: string; label: string }>;
 }
 
-const VALID_SKILL_NAME_PATTERN = /^[a-z0-9_-]+$/u;
-
 export class SkillCreator {
   public createDraft(input: CreateSkillDraftInput): CreatedSkillDraft {
-    if (typeof input.allowImplicit !== 'boolean') throw new Error('Implicit invocation policy must be boolean / 隐式调用策略必须是布尔值');
     const normalizedName = normalizeSkillName(input.rawName, input.language);
     const description = normalizeDescription(input.description, input.language);
     const skillsRootUri = projectSkillsUri(input.workspaceFolder.uri);
@@ -36,37 +36,40 @@ export class SkillCreator {
     }
 
     const label = `.agents/skills/${normalizedName}/${SKILL_FILE_NAME}`;
-    const content = renderSkillMarkdown({ name: normalizedName, description });
+    const custom = input.draftContent;
+    const wantsCustom = Boolean(custom?.skillMarkdown?.trim() || custom?.openaiYaml?.trim());
+    const markdown = custom?.skillMarkdown?.trim() || renderSkillMarkdown({ name: normalizedName, description });
+    const metadata = custom?.openaiYaml?.trim() || EMPTY_SKILL_METADATA_YAML;
+    // A generated or edited body passes the same format gate as a hand-written Skill,
+    // and never reintroduces the removed implicit-invocation policy.
+    const validated = wantsCustom
+      ? normalizeSkillDraftContent({ name: normalizedName, skillMarkdown: markdown, openaiYaml: metadata, language: input.language })
+      : undefined;
+    const content = validated?.skillMarkdown ?? markdown;
     const files = [{ targetUri, content, label }, {
       targetUri: vscode.Uri.joinPath(skillsRootUri, normalizedName, 'agents', 'openai.yaml'),
-      content: stringify({ policy: { allow_implicit_invocation: input.allowImplicit } }),
+      content: validated?.openaiYaml ?? metadata,
       label: `.agents/skills/${normalizedName}/agents/openai.yaml`
     }];
     return { normalizedName, targetUri, label, reason: localize(input.language, 'createSkillDraftReason'), content, files };
-
   }
 }
 
 export function normalizeSkillName(rawName: string, language: KeepseekLanguage): string {
-  const trimmed = String(rawName ?? '').trim();
-  if (!trimmed) {
-    throw new Error(localize(language, 'createSkillNameRequired'));
+  const checked = normalizeSkillNameInput(rawName);
+  if (checked.ok) {
+    return checked.name;
   }
-  if (hasControlCharacters(trimmed)) {
-    throw new Error(localize(language, 'createSkillNameInvalidCharacters'));
-  }
-  if (trimmed.includes('..') || trimmed.includes('/') || trimmed.includes('\\')) {
-    throw new Error(localize(language, 'createSkillNameInvalidPath'));
-  }
+  throw new Error(localize(language, nameErrorKey(checked.code)));
+}
 
-  const normalized = trimmed
-    .replace(/\s+/gu, '-')
-    .replace(/-+/gu, '-')
-    .toLowerCase();
-  if (!normalized || normalized.length > 64 || !VALID_SKILL_NAME_PATTERN.test(normalized) || !/[a-z0-9]/u.test(normalized)) {
-    throw new Error(localize(language, 'createSkillNameInvalidCharacters'));
+function nameErrorKey(code: SkillNameErrorCode): string {
+  switch (code) {
+    case 'required': return 'createSkillNameRequired';
+    case 'invalid_path': return 'createSkillNameInvalidPath';
+    case 'too_long': return 'createSkillNameTooLong';
+    case 'invalid_characters': return 'createSkillNameInvalidCharacters';
   }
-  return normalized;
 }
 
 function normalizeDescription(description: string, language: KeepseekLanguage): string {

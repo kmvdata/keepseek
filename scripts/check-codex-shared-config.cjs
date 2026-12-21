@@ -52,7 +52,7 @@ async function connect(cwd, home) {
     Object.assign(vscode.workspace, { workspaceFolders: [folder], isTrusted: true });
     const creator = new SkillCreator();
     for (const name of ['shared-alpha', 'shared-beta']) {
-      const draft = creator.createDraft({ workspaceFolder: folder, rawName: name, description: 'Shared review: inspect evidence', allowImplicit: false, language: 'en' });
+      const draft = creator.createDraft({ workspaceFolder: folder, rawName: name, description: 'Shared review: inspect evidence', language: 'en' });
       for (const file of draft.files) { await fs.mkdir(path.dirname(file.targetUri.fsPath), { recursive: true }); await fs.writeFile(file.targetUri.fsPath, file.content); }
     }
     await fs.appendFile(path.join(repo, '.agents/skills/shared-beta/agents/openai.yaml'), 'interface:\n  display_name: Shared Beta Display\n');
@@ -73,7 +73,7 @@ async function connect(cwd, home) {
     const keepseek = await discovery.discover(await loadSharedCodexConfig(options));
     for (const skill of codex) {
       const peer = keepseek.find(item => item.name === skill.name);
-      assert.equal(peer.enabled, skill.enabled); assert.equal(peer.allowImplicit, false);
+      assert.equal(peer.enabled, skill.enabled);
       assert.equal(peer.skillUri.fsPath, skill.path);
     }
     await fs.writeFile(path.join(repo, '.codex/config.toml'), 'project_doc_fallback_filenames=["LOCAL.md"]\n[[skills.config]]\nname="shared-beta"\nenabled=false\n');

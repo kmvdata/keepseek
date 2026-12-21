@@ -349,7 +349,7 @@ export function normalizeUsageLedgerRecord(value: unknown): ProviderUsageLedgerR
     attemptIndex: Number(value.attemptIndex),
     kind: value.kind,
     ...(typeof value.subagentId === 'string' && /^[A-Za-z0-9_.:-]{1,256}$/u.test(value.subagentId) ? { subagentId: value.subagentId } : {}),
-    ...(value.purpose === 'session_title' && value.source === 'subagent' ? { purpose: 'session_title' as const } : {}),
+    ...(auxiliaryPurposeOf(value.purpose, value.source) ? { purpose: auxiliaryPurposeOf(value.purpose, value.source)! } : {}),
     source: normalizeSource(value.source),
     ...(requestBudget ? { requestBudget } : {}),
     sourceId: snapshot.sourceId,
@@ -714,6 +714,14 @@ function normalizeTimestamp(value: unknown): string {
 function normalizePersistedTimestamp(value: unknown): string | undefined {
   const parsed = typeof value === 'string' ? Date.parse(value) : Number.NaN;
   return Number.isFinite(parsed) ? new Date(parsed).toISOString() : undefined;
+}
+
+/** Only an isolated auxiliary request may carry a purpose: a session title is
+ * recorded under the subagent source, a Skill draft under the reviewer source. */
+function auxiliaryPurposeOf(value: unknown, source: unknown): 'session_title' | 'skill_draft' | undefined {
+  if (value === 'session_title' && source === 'subagent') return 'session_title';
+  if (value === 'skill_draft' && source === 'reviewer') return 'skill_draft';
+  return undefined;
 }
 
 function normalizeSource(value: unknown): UsageSource {

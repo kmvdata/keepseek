@@ -75,7 +75,6 @@ export const DEFAULT_MAX_VALIDATION_RUNS = 3;
 export const DEFAULT_MAX_REPAIR_ITERATIONS = 2;
 export const DEFAULT_VALIDATION_TIMEOUT_MS = 120_000;
 export const DEFAULT_SKILL_CONTEXT_BUDGET_CHARS = 72_000;
-export const DEFAULT_MAX_IMPLICIT_SKILLS = 3;
 export const DEFAULT_BACKGROUND_MAX_ROUNDS = 5;
 export const DEFAULT_BACKGROUND_MAX_DURATION_MS = 0;
 export const DEFAULT_BACKGROUND_MAX_TOOL_CALLS = 60;
@@ -315,13 +314,6 @@ export function getConfiguredSkillContextBudgetChars(): number {
     .getConfiguration(KEEPSEEK_CONFIGURATION_NAMESPACE)
     .get<number>('skills.contextBudgetChars', DEFAULT_SKILL_CONTEXT_BUDGET_CHARS);
   return normalizeIntegerInRange(configured, 0, 200_000, DEFAULT_SKILL_CONTEXT_BUDGET_CHARS);
-}
-
-export function getConfiguredMaxImplicitSkills(): number {
-  const configured = vscode.workspace
-    .getConfiguration(KEEPSEEK_CONFIGURATION_NAMESPACE)
-    .get<number>('skills.maxImplicitActivations', DEFAULT_MAX_IMPLICIT_SKILLS);
-  return normalizeIntegerInRange(configured, 0, 8, DEFAULT_MAX_IMPLICIT_SKILLS);
 }
 
 export function getConfiguredBackgroundMaxRounds(): number {

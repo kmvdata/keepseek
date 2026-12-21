@@ -258,7 +258,6 @@ export const commandSkillsImplementationFragment: WebviewFragment = {
           skill.plugin
             ? t(skill.enabled ? 'pluginSkillEnabled' : 'pluginSkillDisabled')
             : t(skill.enabled ? 'skillsEnabled' : 'skillsDisabled'),
-          (skill.plugin || isGenPromptSkill(skill)) ? t('pluginSkillTaskOnly') : t(skill.allowImplicit ? 'skillsAllowAuto' : 'skillsManualOnly'),
           skill.policySource || '',
           skill.workspaceDefault ? t('skillsWorkspaceDefault') : ''
         ];

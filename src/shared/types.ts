@@ -60,12 +60,11 @@ export type ContextFileSource = 'workspace' | 'external';
 
 export type SkillSource = 'admin' | 'workspace' | 'agentsWorkspace' | 'user' | 'agentsUser' | 'builtin' | 'codexPlugin';
 
-export type SkillActivationSource = 'explicit' | 'session' | 'workspace-default' | 'implicit';
+export type SkillActivationSource = 'explicit' | 'session' | 'workspace-default';
 
 export interface SkillActivationInfo {
   source: SkillActivationSource;
   reason: string;
-  score?: number;
 }
 
 export interface ContextFile {
@@ -128,7 +127,7 @@ export interface UsageCostRates {
 
 export interface UsageEvent {
   /** Isolated auxiliary request attribution when applicable. */
-  purpose?: 'session_title';
+  purpose?: AuxiliaryRequestPurpose;
   usage: Usage;
   cost: number;
   currency: string;
@@ -324,7 +323,7 @@ export interface CacheDiagnosticsMetrics {
 
 export interface ProviderUsageLedgerRecord {
   /** Isolated auxiliary request attribution; never a synthetic child task. */
-  purpose?: 'session_title';
+  purpose?: AuxiliaryRequestPurpose;
   /** Stable task owner; old records may only have cacheObservation.taskId. */
   subagentId?: string;
   requestBudget?: import('../agent/requestBudget').RequestBudgetSnapshot;
@@ -1065,7 +1064,7 @@ export interface RunContextDiscardedSource {
   id: string;
   kind: RunContextSourceKind;
   uri?: string;
-  reason: 'duplicate_uri' | 'duplicate_content' | 'duplicate_skill' | 'budget_exhausted' | 'workspace_untrusted' | 'disabled' | 'implicit_not_allowed' | 'not_matched' | 'implicit_limit' | 'load_failed' | 'ambiguous_name';
+  reason: 'duplicate_uri' | 'duplicate_content' | 'duplicate_skill' | 'budget_exhausted' | 'workspace_untrusted' | 'disabled' | 'load_failed';
   keptId?: string;
 }
 
@@ -1147,13 +1146,6 @@ export interface ChatSession {
   activeSkillIds?: string[];
   /** Explicit session task scope; never follows editor focus. */
   projectScopeUri?: string;
-  /**
-   * 会话内冻结的 implicit skill 激活结果（仅存 id 引用，不复制内容）。
-   * 首个真实用户请求确定后写入；后续轮次不再随 prompt 波动重新匹配，
-   * 保证 Skills 上下文块字节稳定（system 段前缀缓存可命中）。
-   * 显式使用/移除 Skill、Skill 列表刷新时失效并重新计算。
-   */
-  frozenImplicitSkillIds?: string[];
   requestProtocol?: SessionRequestProtocol;
   historyArchive?: HistoryArchiveEntry[];
   contextCompression?: ContextCompressionState;

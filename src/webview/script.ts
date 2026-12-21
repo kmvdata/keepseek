@@ -1647,6 +1647,10 @@ ${conversationsMenuBindingsFragment.source}
         if (window.keepseekInputControls && window.keepseekInputControls.onSkillDraftCreated) {
           window.keepseekInputControls.onSkillDraftCreated(message);
         }
+      } else if (message.type === 'skillDraftGenerated') {
+        if (window.keepseekInputControls && window.keepseekInputControls.onSkillDraftGenerated) {
+          window.keepseekInputControls.onSkillDraftGenerated(message);
+        }
       } else if (message.type === 'referenceResources') {
         otherWorkspacesError = message.error || '';
         if (!otherWorkspacesError) {

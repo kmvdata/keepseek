@@ -14,7 +14,6 @@ export interface SkillManifest {
   rootUri: vscode.Uri;
   skillUri: vscode.Uri;
   enabled: boolean;
-  allowImplicit: boolean;
   hasReferences: boolean;
   hasAssets: boolean;
   hasScripts: boolean;
@@ -54,7 +53,6 @@ export interface SkillManifestView {
   skillUri: string;
   skillPath: string;
   enabled: boolean;
-  allowImplicit: boolean;
   hasReferences: boolean;
   hasAssets: boolean;
   hasScripts: boolean;
@@ -133,7 +131,6 @@ export function toSkillManifestView(
     skillUri: manifest.skillUri.toString(),
     skillPath: getUriDisplayPath(manifest.skillUri),
     enabled: manifest.enabled,
-    allowImplicit: manifest.allowImplicit,
     hasReferences: manifest.hasReferences,
     hasAssets: manifest.hasAssets,
     hasScripts: manifest.hasScripts,

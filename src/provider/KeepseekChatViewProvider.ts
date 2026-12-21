@@ -226,6 +226,9 @@ import {
 import { SkillDiscovery } from '../skills/skillDiscovery';
 import { SkillStore, type PluginSkillToolContext } from '../skills/skillStore';
 import { SkillCreator } from '../skills/skillCreator';
+import { buildSkillDraftUserPrompt, parseSkillDraftModelOutput, SKILL_DRAFT_SYSTEM_PROMPT } from '../skills/skillDraftGenerator';
+import { OneShotTextRequestError, requestOneShotText } from '../agent/oneShotTextRequest';
+import { requiresModelSourceApiKey } from '../accounts/sourceCapabilities';
 import {
   copySelectionTextWithClipboardRestore,
   createTextReferenceFileName,
@@ -5417,8 +5420,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     if (!session.projectScopeUri && snapshot.scope) session.projectScopeUri = snapshot.scope.cwd.toString();
     await this.measureInteractionStage('skill-catalog', session.id, () => this.skillStore.refresh(snapshot));
     this.assertSessionContextOwner(session, generation);
-    // Navigation reuses source bytes, and never reselects a hot session's
-    // frozen implicit activation. Explicit source refresh owns invalidation.
+    // Navigation reuses source bytes. Explicit source refresh owns invalidation.
     await this.refreshCurrentRunContext(session, '');
   }
 
@@ -5643,7 +5645,6 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       }
       activeSession.contextUsage = undefined;
       activeSession.updatedAt = new Date().toISOString();
-      this.skillStore.invalidateImplicitSkillSnapshot(activeSession);
       await this.refreshCurrentRunContext(activeSession, '');
     });
   }
@@ -5655,7 +5656,6 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       }
       activeSession.contextUsage = undefined;
       activeSession.updatedAt = new Date().toISOString();
-      this.skillStore.invalidateImplicitSkillSnapshot(activeSession);
       await this.refreshCurrentRunContext(activeSession, '');
     });
   }
@@ -10373,7 +10373,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       if (replaceMessageId) {
         // A new task resolves Skills again. Tool freezing has its own lifetime:
         // removing a history suffix does not change the stable schema prefix.
-        this.skillStore.invalidateImplicitSkillSnapshot(activeSession);
+        activeSession.contextUsage = undefined;
       }
       let inheritedPluginSkills: ActivatedSkill[] | undefined;
       if (continuingTask || noProgressRecovery) {
@@ -10513,7 +10513,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
           ? 'context_semantics_changed' : undefined;
         if (rebaseStableContext && truncation) {
           // No retained turn owns the old task-derived context. Recompute it so
-          // deleted implicit Skills cannot survive in system or archive search.
+          // deleted Skills cannot survive in system or archive search.
           truncation.replacementContextInstructions = computedContextInstructions;
         }
         if (truncation) {

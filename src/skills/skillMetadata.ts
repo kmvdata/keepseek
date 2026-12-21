@@ -13,7 +13,6 @@ export interface ParsedSkillFrontmatter {
 }
 export interface SkillMetadata {
   interface?: Record<string, string>;
-  allowImplicit: boolean;
   dependencies: Array<{ type: string; value: string; description?: string }>;
 }
 function object(value: unknown, field: string): Record<string, unknown> {
@@ -64,22 +63,18 @@ export function parseSkillFrontmatter(content: string): ParsedSkillFrontmatter {
   }
   return result;
 }
+/** Skills are activated only by an explicit user action, so this file carries no
+ * invocation policy. An older file that still has an unknown `policy` block stays
+ * loadable: unknown metadata keys are ignored and never rewritten. */
 export function parseSkillMetadata(text?: string): SkillMetadata {
-  if (text === undefined) return { allowImplicit: true, dependencies: [] };
+  if (text === undefined) return { dependencies: [] };
   const raw = parseSafeYaml(text);
-  const result: SkillMetadata = { allowImplicit: true, dependencies: [] };
+  const result: SkillMetadata = { dependencies: [] };
   if (raw.interface !== undefined) {
     const fields = object(raw.interface, 'interface');
     result.interface = {};
     for (const key of ['display_name', 'short_description', 'icon_small', 'icon_large', 'brand_color', 'default_prompt']) {
       if (fields[key] !== undefined) result.interface[key] = requiredText(fields[key], `interface.${key}`, 4096);
-    }
-  }
-  if (raw.policy !== undefined) {
-    const policy = object(raw.policy, 'policy');
-    if (policy.allow_implicit_invocation !== undefined) {
-      if (typeof policy.allow_implicit_invocation !== 'boolean') throw new Error('policy.allow_implicit_invocation: expected boolean / 应为布尔值');
-      result.allowImplicit = policy.allow_implicit_invocation;
     }
   }
   if (raw.dependencies !== undefined) {

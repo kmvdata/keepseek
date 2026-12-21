@@ -1700,7 +1700,6 @@ export function normalizeStoredSessions(
       externalReadRoots: normalizeStoredExternalReadRoots(item.externalReadRoots),
       externalReadFiles: normalizeStoredExternalReadFiles(item.externalReadFiles),
       projectScopeUri: normalizeProjectScopeUri(item.projectScopeUri),
-      frozenImplicitSkillIds: normalizeStringArray(item.frozenImplicitSkillIds),
       requestProtocol,
       historyArchive: normalizeHistoryArchive(item.historyArchive),
       contextCompression: normalizeContextCompressionState(item.contextCompression),
@@ -2080,7 +2079,7 @@ function normalizeRunDetails(value: unknown, _restoring = false): ChatMessage['r
           scopeUri: normalizeProjectScopeUri(source.scopeUri),
           order: typeof source.order === 'number' && Number.isSafeInteger(source.order) && source.order >= 0 ? source.order : undefined,
           activation: source.activation === 'explicit' || source.activation === 'session'
-            || source.activation === 'workspace-default' || source.activation === 'implicit'
+            || source.activation === 'workspace-default'
             ? source.activation
             : undefined,
           reason: typeof source.reason === 'string' ? source.reason.slice(0, 240) : undefined,
@@ -2210,24 +2209,23 @@ function cacheHealthCounts(value: Record<string, unknown>): Partial<NonNullable<
   return result;
 }
 
+/** Only current reasons are restored. A reason produced by the removed implicit
+ * activation path (or any other retired value) drops the whole record instead
+ * of being rewritten into a different meaning. */
 function normalizeRunContextDiscardReason(
   value: unknown
-): NonNullable<ChatMessage['runDetails']>['contextDiscarded'][number]['reason'] {
+): NonNullable<ChatMessage['runDetails']>['contextDiscarded'][number]['reason'] | undefined {
   switch (value) {
     case 'duplicate_uri':
     case 'duplicate_content':
     case 'duplicate_skill':
-    case 'ambiguous_name':
     case 'budget_exhausted':
     case 'workspace_untrusted':
     case 'disabled':
-    case 'implicit_not_allowed':
-    case 'not_matched':
-    case 'implicit_limit':
     case 'load_failed':
       return value;
     default:
-      return 'load_failed';
+      return undefined;
   }
 }
 

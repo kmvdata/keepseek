@@ -83,7 +83,7 @@ export interface OneShotTextRequestInput {
   userPrompt: string;
   language: KeepseekLanguage;
   /** Isolated auxiliary purpose; never a tool-enabled child task. */
-  purpose: 'approval_review' | 'session_title';
+  purpose: 'approval_review' | 'session_title' | 'skill_draft';
   /** Stable host claim ID, reused for storage retries rather than model retries. */
   requestId?: string;
   maxOutputTokens?: number;
@@ -118,6 +118,9 @@ export class OneShotTextRequestError extends Error {
  * Unknown usage retains conservative shared budget reservations. */
 export async function requestOneShotText(input: OneShotTextRequestInput): Promise<string> {
   const isTitle = input.purpose === 'session_title';
+  // Attribution only: both isolated purposes are recorded, approval review is not.
+  const auxiliaryPurpose = input.purpose === 'session_title' ? 'session_title' as const
+    : input.purpose === 'skill_draft' ? 'skill_draft' as const : undefined;
   const source = isTitle ? 'subagent' : 'reviewer';
   if (isTitle && (!input.taskCostBudget || !input.taskRunBudget)) {
     throw new OneShotTextRequestError('budget_missing', 'Session title requires the owning task budget / 会话标题需要所属任务预算');
@@ -127,7 +130,7 @@ export async function requestOneShotText(input: OneShotTextRequestInput): Promis
       ? (isTitle ? 'The configured subagent model credentials are invalid or missing.' : 'The configured approval model credentials are invalid or missing.')
       : (isTitle ? '子代理模型的凭据无效或缺失。' : '审批模型的凭据无效或缺失。'));
   }
-  const requestId = input.requestId ?? `${isTitle ? 'session_title' : 'approval'}_${randomUUID()}`;
+  const requestId = input.requestId ?? `${auxiliaryPurpose ?? 'approval'}_${randomUUID()}`;
   const protocol = input.sourceConfig.provider === 'openai-responses'
     ? 'openai-responses'
     : input.sourceConfig.provider === 'anthropic-compatible' ? 'anthropic-messages' : 'chat-completions';
@@ -217,7 +220,7 @@ export async function requestOneShotText(input: OneShotTextRequestInput): Promis
           const attempt = createUsageLedgerRecords({ requestId, attempts: attemptSnapshots,
             source, cacheObservations: attemptCacheObservations })[attemptIndex];
           try { await input.onUsageLedgerRecord({ ...attempt, requestBudget: budget,
-            ...(isTitle ? { purpose: 'session_title' as const } : {}) }); }
+            ...(auxiliaryPurpose ? { purpose: auxiliaryPurpose } : {}) }); }
           catch { throw new OneShotTextRequestError('save_failed', isTitle
             ? 'Title attempt persistence unavailable'
             : 'Approval reviewer attempt could not be recorded. / 审批模型请求无法记账。'); }
@@ -241,7 +244,7 @@ export async function requestOneShotText(input: OneShotTextRequestInput): Promis
         reasoningTokens: response.usage.completion_tokens_details?.reasoning_tokens } : undefined,
       cacheObservations: attemptCacheObservations
     }).map((record): ProviderUsageLedgerRecord => ({ ...record, requestBudget: budget,
-      ...(isTitle ? { purpose: 'session_title' } : {}) }));
+      ...(auxiliaryPurpose ? { purpose: auxiliaryPurpose } : {}) }));
     if (tokenReservation) {
       if (undispatched) input.taskRunBudget?.releaseUndispatchedRequest(tokenReservation);
       else input.taskRunBudget?.settlePhysicalRequest(tokenReservation, response?.usage ?? undefined, response?.ok === true);
@@ -260,7 +263,7 @@ export async function requestOneShotText(input: OneShotTextRequestInput): Promis
         ledgerRecorded: true, providerAttemptCount: records.length,
         sourceId: input.sourceConfig.sourceId, modelId: input.model.id,
         provider: input.sourceConfig.provider, protocol, requestId, source
-      }), ...(isTitle ? { purpose: 'session_title' as const } : {}) });
+      }), ...(auxiliaryPurpose ? { purpose: auxiliaryPurpose } : {}) });
     } catch (error) {
       if (!isTitle) throw new OneShotTextRequestError('save_failed', 'Approval reviewer usage could not be recorded. / 审批模型用量无法保存。');
       throw error;

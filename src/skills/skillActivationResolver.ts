@@ -12,7 +12,7 @@ export interface SkillActivationSkip {
   id: string;
   name: string;
   skillUri: string;
-  reason: 'disabled' | 'workspace_untrusted' | 'allow_implicit_false' | 'not_matched' | 'implicit_limit' | 'duplicate_uri' | 'load_failed' | 'ambiguous_name';
+  reason: 'disabled' | 'workspace_untrusted' | 'duplicate_uri' | 'load_failed';
   keptId?: string;
 }
 
@@ -23,17 +23,10 @@ export interface SkillActivationResolution {
 
 export interface SkillActivationResolverInput {
   manifests: readonly SkillManifest[];
-  prompt: string;
   explicitSkillIds?: readonly string[];
   sessionSkillIds?: readonly string[];
   workspaceDefaultSkillIds?: readonly string[];
   workspaceTrusted: boolean;
-  maxImplicitSkills: number;
-  /**
-   * 会话冻结的 implicit skill id 集合：提供后跳过 prompt 关键词匹配，
-   * 只按这些 id 激活（跨轮字节稳定）；不提供时按当前 prompt 确定性匹配。
-   */
-  implicitSkillIds?: readonly string[];
 }
 
 interface RankedCandidate extends SkillActivationDecision {
@@ -44,6 +37,9 @@ interface RankedCandidate extends SkillActivationDecision {
 
 const WORKSPACE_SKILL_SOURCES = new Set(['workspace', 'agentsWorkspace']);
 
+/** A Skill becomes active only when the user selects it for this request, enables
+ * it for the session or configured it as a workspace default. There is no
+ * automatic activation path and no prompt matching. */
 export class SkillActivationResolver {
   public resolve(input: SkillActivationResolverInput): SkillActivationResolution {
     const byId = new Map(input.manifests.map((manifest, index) => [manifest.id, { manifest, index }]));
@@ -54,53 +50,6 @@ export class SkillActivationResolver {
     this.addRequestedCandidates(candidates, claimedIds, skipped, byId, input.explicitSkillIds, 'explicit', input);
     this.addRequestedCandidates(candidates, claimedIds, skipped, byId, input.sessionSkillIds, 'session', input);
     this.addRequestedCandidates(candidates, claimedIds, skipped, byId, input.workspaceDefaultSkillIds, 'workspace-default', input);
-
-    const implicitCandidates: RankedCandidate[] = [];
-    // 区分"未冻结"（undefined → 按 prompt 匹配）与"冻结为空集"（[] → 不激活任何 implicit）
-    const frozenImplicitIds = input.implicitSkillIds !== undefined
-      ? new Set(uniqueIds(input.implicitSkillIds))
-      : undefined;
-    input.manifests.forEach((manifest, index) => {
-      if (claimedIds.has(manifest.id)) {
-        return;
-      }
-      if (!canActivate(manifest, input.workspaceTrusted)) {
-        skipped.push(createSkip(manifest, getUnavailableReason(manifest, input.workspaceTrusted)));
-        return;
-      }
-      if (!manifest.allowImplicit || manifest.pluginInstallation || isBuiltinGenPrompt(manifest)) {
-        skipped.push(createSkip(manifest, 'allow_implicit_false'));
-        return;
-      }
-      if (frozenImplicitIds) {
-        // 会话冻结路径：不按当前 prompt 重新匹配，只激活快照中的 id
-        if (!frozenImplicitIds.has(manifest.id)) {
-          skipped.push(createSkip(manifest, 'not_matched'));
-          return;
-        }
-        implicitCandidates.push(createCandidate(manifest, index, 'implicit', 'Frozen from the first user request of this chat session.'));
-        return;
-      }
-      if (input.manifests.filter(item => !item.pluginInstallation && item.name === manifest.name).length > 1) {
-        skipped.push(createSkip(manifest, 'ambiguous_name')); return;
-      }
-      const match = scoreImplicitMatch(manifest, input.prompt);
-      if (match.score <= 0) {
-        skipped.push(createSkip(manifest, 'not_matched'));
-        return;
-      }
-      implicitCandidates.push(createCandidate(manifest, index, 'implicit', match.reason, match.score));
-    });
-
-    implicitCandidates.sort(compareCandidates);
-    const implicitLimit = Math.max(0, Math.floor(input.maxImplicitSkills));
-    implicitCandidates.forEach((candidate, index) => {
-      if (index < implicitLimit) {
-        candidates.push(candidate);
-      } else {
-        skipped.push(createSkip(candidate.manifest, 'implicit_limit'));
-      }
-    });
 
     candidates.sort(compareCandidates);
     const activated: SkillActivationDecision[] = [];
@@ -125,7 +74,7 @@ export class SkillActivationResolver {
     skipped: SkillActivationSkip[],
     byId: Map<string, { manifest: SkillManifest; index: number }>,
     ids: readonly string[] | undefined,
-    source: Exclude<SkillActivationSource, 'implicit'>,
+    source: SkillActivationSource,
     input: SkillActivationResolverInput
   ): void {
     for (const id of uniqueIds(ids)) {
@@ -152,52 +101,15 @@ export class SkillActivationResolver {
   }
 }
 
-export function scoreImplicitMatch(
-  manifest: Pick<SkillManifest, 'name' | 'description' | 'skillUri'>,
-  prompt: string
-): { score: number; reason: string } {
-  const normalizedPrompt = normalizeMatchText(prompt);
-  if (!normalizedPrompt) {
-    return { score: 0, reason: 'empty request' };
-  }
-  const normalizedName = normalizeMatchText(manifest.name);
-  const promptTerms = new Set(tokenize(normalizedPrompt));
-  const nameTerms = tokenize(normalizedName);
-  const descriptionTerms = tokenize(normalizeMatchText(manifest.description));
-  let score = 0;
-  const reasons: string[] = [];
-
-  if (normalizedName && normalizedPrompt.includes(normalizedName)) {
-    score += 80;
-    reasons.push('skill name');
-  }
-  const nameMatches = nameTerms.filter((term) => promptTerms.has(term)).length;
-  if (nameMatches) {
-    score += nameMatches * 12;
-    reasons.push(`${nameMatches} name keyword${nameMatches === 1 ? '' : 's'}`);
-  }
-  const descriptionMatches = Array.from(new Set(descriptionTerms))
-    .filter((term) => term.length >= 3 && promptTerms.has(term)).length;
-  if (descriptionMatches) {
-    score += Math.min(24, descriptionMatches * 3);
-    reasons.push(`${descriptionMatches} description keyword${descriptionMatches === 1 ? '' : 's'}`);
-  }
-
-  return score >= 8
-    ? { score, reason: `Deterministic request match: ${reasons.join(', ')}.` }
-    : { score: 0, reason: 'no deterministic keyword match' };
-}
-
 function createCandidate(
   manifest: SkillManifest,
   discoveryIndex: number,
   source: SkillActivationSource,
-  reason: string,
-  score?: number
+  reason: string
 ): RankedCandidate {
   return {
     manifest,
-    activation: { source, reason, score },
+    activation: { source, reason },
     activationRank: getActivationRank(source),
     sourceRank: WORKSPACE_SKILL_SOURCES.has(manifest.source) ? 0 : 1,
     discoveryIndex
@@ -206,7 +118,6 @@ function createCandidate(
 
 function compareCandidates(left: RankedCandidate, right: RankedCandidate): number {
   return left.activationRank - right.activationRank
-    || (right.activation.score ?? 0) - (left.activation.score ?? 0)
     || left.sourceRank - right.sourceRank
     || left.discoveryIndex - right.discoveryIndex
     || left.manifest.name.localeCompare(right.manifest.name, undefined, { sensitivity: 'base' });
@@ -217,11 +128,10 @@ function getActivationRank(source: SkillActivationSource): number {
     case 'explicit': return 0;
     case 'session': return 1;
     case 'workspace-default': return 2;
-    case 'implicit': return 3;
   }
 }
 
-function getActivationReason(source: Exclude<SkillActivationSource, 'implicit'>): string {
+function getActivationReason(source: SkillActivationSource): string {
   switch (source) {
     case 'explicit': return 'Selected for the current user request.';
     case 'session': return 'Already enabled in the current chat session.';
@@ -261,19 +171,4 @@ function createSkip(
 
 function uniqueIds(ids: readonly string[] | undefined): string[] {
   return Array.from(new Set((ids ?? []).map((id) => id.trim()).filter(Boolean)));
-}
-
-
-
-function normalizeMatchText(value: string): string {
-  return value
-    .normalize('NFKC')
-    .toLocaleLowerCase()
-    .replace(/[_./\\-]+/gu, ' ')
-    .replace(/\s+/gu, ' ')
-    .trim();
-}
-
-function tokenize(value: string): string[] {
-  return value.split(/[^\p{L}\p{N}]+/u).filter((term) => term.length >= 2);
 }

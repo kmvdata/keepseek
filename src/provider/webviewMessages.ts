@@ -133,7 +133,15 @@ export type WebviewMessage =
   | { type: 'removeActiveSkill'; skillId: string }
   | { type: 'openSkill'; skillId: string }
   | { type: 'setSkillWorkspaceDefault'; skillId: string; enabled: boolean }
-  | { type: 'createSkillDraft'; name: string; description: string; allowImplicit: boolean }
+  | { type: 'createSkillDraft'; name: string; description: string; skillMarkdown?: string; openaiYaml?: string }
+  | {
+      type: 'generateSkillDraft';
+      requestId: string;
+      name?: string;
+      description: string;
+      sourceId: string;
+      modelId: string;
+    }
   | { type: 'requestClipboardText'; requestId: string }
   | { type: 'writeClipboardText'; text: string; requestId?: string }
   | { type: 'readPath'; path: string }
