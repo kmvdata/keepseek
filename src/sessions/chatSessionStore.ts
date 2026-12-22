@@ -2090,16 +2090,24 @@ function normalizeRunDetails(value: unknown, _restoring = false): ChatMessage['r
           scriptsPresent: source.scriptsPresent === true
         }))
       : [],
+    // A record whose reason is no longer produced cannot be described truthfully,
+    // so it is dropped instead of being rewritten into another reason.
     contextDiscarded: Array.isArray(value.contextDiscarded)
-      ? value.contextDiscarded.filter(isRecord).filter(source => source.kind === 'project-instructions' || source.kind === 'skill').slice(0, 80).map((source, index) => ({
-          id: typeof source.id === 'string' ? source.id : `discarded-context-${index + 1}`,
-          kind: source.kind === 'project-instructions' || source.kind === 'skill'
-            ? source.kind
-            : 'skill',
-          uri: typeof source.uri === 'string' ? source.uri : undefined,
-          reason: normalizeRunContextDiscardReason(source.reason),
-          keptId: typeof source.keptId === 'string' ? source.keptId : undefined
-        }))
+      ? value.contextDiscarded.filter(isRecord)
+        .filter(source => source.kind === 'project-instructions' || source.kind === 'skill')
+        .slice(0, 80)
+        .flatMap((source, index) => {
+          const reason = normalizeRunContextDiscardReason(source.reason);
+          return reason ? [{
+            id: typeof source.id === 'string' ? source.id : `discarded-context-${index + 1}`,
+            kind: source.kind === 'project-instructions' || source.kind === 'skill'
+              ? source.kind
+              : 'skill',
+            uri: typeof source.uri === 'string' ? source.uri : undefined,
+            reason,
+            keptId: typeof source.keptId === 'string' ? source.keptId : undefined
+          }] : [];
+        })
       : [],
     contextDeduplication: isRecord(value.contextDeduplication)
       ? {
@@ -2495,6 +2503,11 @@ function normalizeContextCompressionState(value: unknown): ContextCompressionSta
   const lastFailureReason = typeof value.lastFailureReason === 'string' && value.lastFailureReason.trim()
     ? value.lastFailureReason.trim()
     : undefined;
+  const lastFailureAt = normalizeOptionalTimestamp(value.lastFailureAt);
+  const failureRetryCount = typeof value.failureRetryCount === 'number'
+    && Number.isSafeInteger(value.failureRetryCount) && value.failureRetryCount > 0
+    ? value.failureRetryCount
+    : undefined;
 
   const lifecycle = isRecord(value.protectionState) && value.protectionState.version === 1 ? value.protectionState : undefined;
   const ids = (v: unknown) => Array.isArray(v) ? [...new Set(v.filter((id): id is string => typeof id === 'string' && !!id))] : [];
@@ -2507,7 +2520,8 @@ function normalizeContextCompressionState(value: unknown): ContextCompressionSta
     ? { version: 1 as const, fingerprint: attempt.fingerprint, beforeTokens: Number(attempt.beforeTokens), afterTokens: Number(attempt.afterTokens),
       netReleasedTokens: Number(attempt.netReleasedTokens), durationMs: Number(attempt.durationMs), protectedCount: Number(attempt.protectedCount),
       compressibleCount: Number(attempt.compressibleCount), costKnown: attempt.costKnown === true } : undefined;
-  if (!summaries.length && !protectedMessageIds.length && !lastCompressedAt && !lastFailureReason && !protectionState && !lastCompression) {
+  if (!summaries.length && !protectedMessageIds.length && !lastCompressedAt && !lastFailureReason
+    && !lastFailureAt && !failureRetryCount && !protectionState && !lastCompression) {
     return undefined;
   }
 
@@ -2517,6 +2531,8 @@ function normalizeContextCompressionState(value: unknown): ContextCompressionSta
     protectedMessageIds,
     lastCompressedAt,
     lastFailureReason,
+    lastFailureAt,
+    failureRetryCount,
     protectionState, lastCompression
   };
 }

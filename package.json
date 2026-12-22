@@ -511,7 +511,7 @@
           "maximum": 200000,
           "scope": "window",
           "markdownDescription": "Maximum total characters used by activated Codex-compatible Skill instructions in each Agent run. Skill scripts are never executed."
-        },
+        }
       }
     },
     "keybindings": [

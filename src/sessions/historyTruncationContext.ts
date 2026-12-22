@@ -70,6 +70,8 @@ export function reconcileTruncatedContext(session: ChatSession, retainedMessages
       // Measurements and failure fingerprints describe the old projection, not the retained one.
       lastCompression: undefined,
       lastFailureReason: undefined,
+      lastFailureAt: undefined,
+      failureRetryCount: undefined,
       lastCompressedAt: validSummaries.at(-1)?.updatedAt
     };
   }

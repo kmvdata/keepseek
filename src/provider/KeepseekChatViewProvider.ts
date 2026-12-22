@@ -225,10 +225,9 @@ import {
 } from '../agent/subagentUsageStats';
 import { SkillDiscovery } from '../skills/skillDiscovery';
 import { SkillStore, type PluginSkillToolContext } from '../skills/skillStore';
-import { SkillCreator } from '../skills/skillCreator';
+import { normalizeSkillName, SkillCreator } from '../skills/skillCreator';
 import { buildSkillDraftUserPrompt, parseSkillDraftModelOutput, SKILL_DRAFT_SYSTEM_PROMPT } from '../skills/skillDraftGenerator';
-import { OneShotTextRequestError, requestOneShotText } from '../agent/oneShotTextRequest';
-import { requiresModelSourceApiKey } from '../accounts/sourceCapabilities';
+import { requestOneShotText } from '../agent/oneShotTextRequest';
 import {
   copySelectionTextWithClipboardRestore,
   createTextReferenceFileName,
@@ -3347,6 +3346,9 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       case 'createSkillDraft':
         await this.createSkillDraft(message);
         return;
+      case 'generateSkillDraft':
+        await this.generateSkillDraft(message);
+        return;
       case 'requestClipboardText':
         await this.postClipboardText(message.requestId);
         return;
@@ -5519,7 +5521,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     await this.measureInteractionStage('skill-catalog', session.id, () => this.skillStore.refresh(snapshot));
     if (!detached) this.assertSessionContextOwner(session, generation);
     const activeSkillResult = await this.measureInteractionStage('skill-bodies', session.id,
-      () => this.skillStore.resolveAndLoadSkills({ session, prompt, explicitSkillIds, pluginTools, inheritedPluginSkills }));
+      () => this.skillStore.resolveAndLoadSkills({ session, explicitSkillIds, pluginTools, inheritedPluginSkills }));
     if (!detached) this.assertSessionContextOwner(session, generation);
     const context = buildCurrentRunContext({
       projectInstructions,
@@ -5752,8 +5754,10 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         workspaceFolder,
         rawName: message.name,
         description: message.description,
-        allowImplicit: message.allowImplicit,
-        language: this.language
+        language: this.language,
+        draftContent: message.skillMarkdown || message.openaiYaml
+          ? { skillMarkdown: message.skillMarkdown, openaiYaml: message.openaiYaml }
+          : undefined
       });
 
       for (const file of draft.files) {
@@ -5783,6 +5787,50 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     } catch (error) {
       vscode.window.showErrorMessage(this.t('cannotCreateSkillDraft', { message: getErrorMessage(error) }));
     } finally { this.creatingSkill = false; }
+  }
+
+  /**
+   * One isolated model request that drafts Skill content from a description.
+   * It writes nothing: the webview receives an editable draft that becomes a
+   * pending DraftEdit only through the ordinary Create Draft path. A failure
+   * keeps every field the user already filled in.
+   */
+  private async generateSkillDraft(message: Extract<WebviewMessage, { type: 'generateSkillDraft' }>): Promise<void> {
+    const requestId = message.requestId;
+    try {
+      if (this.sessionStore.getActiveSession().approvalMode === 'readonly') throw new Error(this.t('readonlyModeBlocked'));
+      if (!vscode.workspace.isTrusted) throw new Error(this.t('createSkillWorkspaceUntrusted'));
+      const description = String(message.description ?? '').trim();
+      if (!description) throw new Error(this.t('createSkillDescriptionRequired'));
+      const model = findModelBySelection(this.availableModels, { sourceId: message.sourceId, modelId: message.modelId });
+      if (!model || model.agentCompatible === false) throw new Error(this.t('createSkillAutoFillNoModel'));
+      const sourceConfig = await this.resolveModelSelectionSource(model);
+      if (!sourceConfig.apiKey.trim() && requiresModelSourceApiKey(sourceConfig)) {
+        throw new MissingModelSourceApiKeyError(this.language);
+      }
+      // The name is normalized before it constrains the model, so the generated
+      // frontmatter name agrees with the directory the host will create.
+      const rawName = String(message.name ?? '').trim();
+      const requestedName = rawName ? normalizeSkillName(rawName, this.language) : '';
+      const text = await requestOneShotText({
+        model, sourceConfig, language: this.language,
+        purpose: 'skill_draft', requestId: `skill_draft_${requestId}`,
+        systemPrompt: SKILL_DRAFT_SYSTEM_PROMPT,
+        userPrompt: buildSkillDraftUserPrompt({ name: requestedName, description, language: this.language }),
+        maxOutputTokens: 3072, timeoutMs: getConfiguredModelRequestTimeoutMs(),
+        globalStorageUri: this.globalStorageUri,
+        sessionId: this.sessionStore.activeSessionId
+      });
+      const parsed = parseSkillDraftModelOutput(text, { name: requestedName, language: this.language });
+      this.postToWebview({
+        type: 'skillDraftGenerated', requestId,
+        name: parsed.name,
+        skillMarkdown: parsed.skillMarkdown,
+        openaiYaml: parsed.openaiYaml
+      });
+    } catch (error) {
+      this.postToWebview({ type: 'skillDraftGenerated', requestId, error: getErrorMessage(error) });
+    }
   }
 
   private async uriExists(uri: vscode.Uri): Promise<boolean> {
@@ -9672,7 +9720,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       }
       if (cp.request.turnIntent) {
         const selection = await this.skillStore.resolveAndLoadSkills({
-          session, prompt: '', explicitSkillIds: [BUILTIN_GEN_PROMPT_ID]
+          session, explicitSkillIds: [BUILTIN_GEN_PROMPT_ID]
         });
         const current = dominantPromptSkill(selection.skills);
         if (!current || current.content !== dominantPromptSkill(cp.request.currentRunContext?.skills)?.content) {

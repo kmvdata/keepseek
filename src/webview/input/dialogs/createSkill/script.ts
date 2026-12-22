@@ -1,5 +1,5 @@
 import type { WebviewFragment } from '../../composition';
-import { SKILL_NAME_MAX_LENGTH, SKILL_NAME_PATTERN_SOURCE } from '../../../shared/skillName';
+import { SKILL_NAME_MAX_LENGTH, SKILL_NAME_PATTERN_SOURCE } from '../../../../shared/skillName';
 
 export const createSkillDeclarationFragment: WebviewFragment = {
   id: 'dialogs.create-skill.declaration',

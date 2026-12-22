@@ -185,42 +185,19 @@ export class SkillStore {
 
   public async resolveAndLoadSkills(input: {
     session: ChatSession;
-    prompt: string;
     explicitSkillIds?: readonly string[];
-    maxImplicitSkills?: number;
     pluginTools?: PluginSkillToolContext;
     inheritedPluginSkills?: readonly ActivatedSkill[];
   }): Promise<ActiveSkillLoadResult> {
     const sourceSelection = this.refreshSelection;
     if (input.inheritedPluginSkills?.length) assertCodexPluginSkillsEnabled();
-    const hasFrozenImplicitSnapshot = Array.isArray(input.session.frozenImplicitSkillIds);
-    const frozenImplicitSkillIds = hasFrozenImplicitSnapshot
-      ? normalizeFrozenImplicitSkillIds(input.session.frozenImplicitSkillIds)
-      : [];
     const activation = this.activationResolver.resolve({
       manifests: this.manifests,
-      prompt: input.prompt,
       explicitSkillIds: input.explicitSkillIds,
       sessionSkillIds: this.getSessionActiveSkillIds(input.session),
       workspaceDefaultSkillIds: this.getWorkspaceDefaultSkillIds(),
-      workspaceTrusted: vscode.workspace.isTrusted,
-      maxImplicitSkills: input.maxImplicitSkills ?? getConfiguredMaxImplicitSkills(),
-      implicitSkillIds: hasFrozenImplicitSnapshot ? frozenImplicitSkillIds : undefined
+      workspaceTrusted: vscode.workspace.isTrusted
     });
-    // 会话冻结：首个真实用户请求确定 implicit 集合后写回快照（空集也冻结），
-    // 后续轮次不再随 prompt 波动。prompt 为空（预加载/刷新）时不写回。
-    if (!hasFrozenImplicitSnapshot && input.prompt.trim()) {
-      input.session.frozenImplicitSkillIds = activation.activated
-        .filter((decision) => decision.activation.source === 'implicit')
-        .map((decision) => decision.manifest.id);
-    } else if (frozenImplicitSkillIds.length) {
-      // 惰性清理：快照中的 id 已失效（manifest 被禁用/移除）时收缩快照
-      const validIds = activation.activated.map((decision) => decision.manifest.id);
-      const keptIds = frozenImplicitSkillIds.filter((id) => validIds.includes(id));
-      if (keptIds.length !== frozenImplicitSkillIds.length) {
-        input.session.frozenImplicitSkillIds = keptIds;
-      }
-    }
     const skills: ActivatedSkill[] = [...(input.inheritedPluginSkills ?? [])];
     const failures: ActiveSkillLoadResult['failures'] = activation.skipped
       .filter(skip => (input.explicitSkillIds ?? []).includes(skip.id) && (skip.reason === 'disabled' || skip.reason === 'workspace_untrusted'))
@@ -351,11 +328,4 @@ function freezeSkillSource<T>(value: T): T {
     Object.freeze(value);
   }
   return value;
-}
-
-function normalizeFrozenImplicitSkillIds(value: string[] | undefined): string[] {
-  if (!Array.isArray(value)) {
-    return [];
-  }
-  return Array.from(new Set(value.filter((id): id is string => typeof id === 'string' && Boolean(id.trim()))));
 }

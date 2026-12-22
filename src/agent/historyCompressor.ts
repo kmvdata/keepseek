@@ -58,6 +58,8 @@ import {
   resolveRecentMessageTokenBudget,
   type ContextCompressionThresholds
 } from '../shared/outputBudget';
+import { createCompressionSummaryWindow } from './compressionWindow';
+import { isCompressionFailureBackoffActive } from './compressionRetry';
 import {
   estimateDeepSeekMessageTokens
 } from './protocol';
@@ -99,10 +101,27 @@ export interface HistoryCompressionRefreshResult {
 
 export type HistoryCompressionRefreshMode = 'none' | 'sync' | 'background';
 
+export interface CompressionPlanDiagnostics {
+  version: 1;
+  triggerTokens: number;
+  forceTokens: number;
+  inputCapacityTokens: number;
+  inputBudgetTokens: number;
+  compressibleMessageCount: number;
+  hasFailureReason: boolean;
+  failureReason?: string;
+  failureBackoffActive: boolean;
+  triggerRatio: number;
+  forceRatio: number;
+  recentTokenBudgetScale: number;
+}
+
 export interface HistoryCompressionRefreshPlan {
   state: ContextCompressionState;
   changed: boolean;
   mode: HistoryCompressionRefreshMode;
+  /** Exact decision inputs, shared with the usage diagnostics view. */
+  diagnostics?: CompressionPlanDiagnostics;
   reason:
     | 'aborted'
     | 'no_compressible_messages'

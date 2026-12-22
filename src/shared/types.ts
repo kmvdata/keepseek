@@ -58,6 +58,9 @@ export interface AgentSettings {
 
 export type ContextFileSource = 'workspace' | 'external';
 
+/** Isolated auxiliary one-shot requests; never a tool-enabled child task. */
+export type AuxiliaryRequestPurpose = 'session_title' | 'skill_draft';
+
 export type SkillSource = 'admin' | 'workspace' | 'agentsWorkspace' | 'user' | 'agentsUser' | 'builtin' | 'codexPlugin';
 
 export type SkillActivationSource = 'explicit' | 'session' | 'workspace-default';
@@ -1008,6 +1011,10 @@ export interface ContextCompressionState {
   protectedMessageIds: string[];
   lastCompressedAt?: string;
   lastFailureReason?: string;
+  /** When the last failure was recorded; drives the bounded retry backoff. */
+  lastFailureAt?: string;
+  /** Consecutive failed summary attempts, capped by the backoff helper. */
+  failureRetryCount?: number;
   /** Host-derived lifecycle; missing lifecycle facts retain conservative protection. */
   protectionState?: { version: 1; pendingMessageIds: string[]; settledMessageIds: string[]; settledFacts?: HistoryWorkFact[] };
   lastCompression?: { version: 1; fingerprint: string; beforeTokens: number; afterTokens: number;

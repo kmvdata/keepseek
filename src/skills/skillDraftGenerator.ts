@@ -1,5 +1,7 @@
 import { localize, type KeepseekLanguage } from '../shared/i18n';
+import { normalizeSkillNameInput } from '../shared/skillName';
 import { EMPTY_SKILL_METADATA_YAML, normalizeSkillDraftContent } from './skillDraftContent';
+import { parseSkillFrontmatter } from './skillMetadata';
 
 /** The model drafts Skill content only; it never returns control flow or policy
  * fields. The removed implicit-invocation setting must not reappear. */
@@ -35,7 +37,7 @@ export function buildSkillDraftUserPrompt(input: { name?: string; description: s
 export function parseSkillDraftModelOutput(
   text: string,
   input: { name: string; language: KeepseekLanguage }
-): { skillMarkdown: string; openaiYaml: string } {
+): { name: string; skillMarkdown: string; openaiYaml: string } {
   const language = input.language;
   const raw = stripFence(String(text ?? '').trim());
   const parsed = parseJsonObject(raw);
@@ -46,7 +48,23 @@ export function parseSkillDraftModelOutput(
     throw new Error(localize(language, 'skillDraftEmpty'));
   }
   const metadata = typeof openaiYaml === 'string' && openaiYaml.trim() ? openaiYaml : EMPTY_SKILL_METADATA_YAML;
-  return normalizeSkillDraftContent({ name: input.name, skillMarkdown, openaiYaml: metadata, language });
+  // Without a name from the caller the model's own frontmatter name is the draft
+  // name, normalized so the directory, frontmatter and metadata stay consistent.
+  const resolvedName = input.name.trim() || deriveDraftName(skillMarkdown, language);
+  const checked = normalizeSkillNameInput(resolvedName);
+  if (!checked.ok) throw new Error(localize(language, 'skillDraftNameMismatch'));
+  const normalized = normalizeSkillDraftContent({
+    name: checked.name, skillMarkdown, openaiYaml: metadata, language
+  });
+  return { name: checked.name, ...normalized };
+}
+
+function deriveDraftName(skillMarkdown: string, language: KeepseekLanguage): string {
+  try {
+    return parseSkillFrontmatter(skillMarkdown).name;
+  } catch {
+    throw new Error(localize(language, 'skillDraftInvalidFormat'));
+  }
 }
 
 function stripFence(value: string): string {
