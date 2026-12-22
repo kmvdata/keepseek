@@ -17,7 +17,6 @@ export const RUN_CONTEXT_PRECEDENCE = [
   'Current explicit user request',
   'Applicable project AGENTS.md instructions',
   'Skills explicitly selected for the current request',
-  'Skills enabled for the current session',
   'Workspace-default personal or project Skills',
 ];
 
@@ -143,7 +142,6 @@ export function buildCurrentRunContext(input: CurrentRunContextBuilderInput): Cu
 function getSkillPriority(source: SkillActivationSource | undefined): number {
   switch (source) {
     case 'explicit': return 40;
-    case 'session': return 45;
     case 'workspace-default': return 50;
     default: return 60;
   }

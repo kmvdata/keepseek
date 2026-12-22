@@ -1402,7 +1402,6 @@ export function createEmptySession(
     agentSettings: commandSettings.agentSettings,
     ...(commandSettings.modelSelection ? { modelSelection: commandSettings.modelSelection } : {}),
     commandSettingsVersion: SESSION_COMMAND_SETTINGS_VERSION,
-    activeSkillIds: [],
     requestProtocol: createNewSessionRequestProtocol(now),
     createdAt: now,
     updatedAt: now,
@@ -1696,7 +1695,6 @@ export function normalizeStoredSessions(
       ...(commandSettings.modelSelection ? { modelSelection: commandSettings.modelSelection } : {}),
       commandSettingsVersion: SESSION_COMMAND_SETTINGS_VERSION,
       pendingHistoryTruncation: normalizePendingHistoryTruncation(item.pendingHistoryTruncation, item.id, normalizeStoredMessage),
-      activeSkillIds: normalizeStringArray(item.activeSkillIds),
       externalReadRoots: normalizeStoredExternalReadRoots(item.externalReadRoots),
       externalReadFiles: normalizeStoredExternalReadFiles(item.externalReadFiles),
       projectScopeUri: normalizeProjectScopeUri(item.projectScopeUri),
@@ -2078,8 +2076,7 @@ function normalizeRunDetails(value: unknown, _restoring = false): ChatMessage['r
           source: typeof source.source === 'string' ? source.source.slice(0, 80) : undefined,
           scopeUri: normalizeProjectScopeUri(source.scopeUri),
           order: typeof source.order === 'number' && Number.isSafeInteger(source.order) && source.order >= 0 ? source.order : undefined,
-          activation: source.activation === 'explicit' || source.activation === 'session'
-            || source.activation === 'workspace-default'
+          activation: source.activation === 'explicit' || source.activation === 'workspace-default'
             ? source.activation
             : undefined,
           reason: typeof source.reason === 'string' ? source.reason.slice(0, 240) : undefined,

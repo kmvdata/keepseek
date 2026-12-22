@@ -664,21 +664,14 @@ export const referenceMenuImplementationFragment: WebviewFragment = {
         if (!skill.enabled || skill.unavailableReason) {
           return;
         }
-        if (skill.plugin || isGenPromptSkill(skill)) {
-          var range = activeMentionRange && isRangeInsidePrompt(activeMentionRange)
-            ? activeMentionRange.cloneRange()
-            : getPromptInsertionRange();
-          insertSkillChip(skill, range);
-          closeReferenceMenu(true);
-          setComposerStatus(t(isGenPromptSkill(skill) ? 'genPromptSelected' : 'pluginSkillInserted', { name: getSkillMentionName(skill) }));
-          return;
-        }
-        consumeActiveMentionRangeForPicker();
-        if (!isSkillActive(skill.id)) {
-          vscode.postMessage({ type: 'useSkill', skillId: skill.id });
-        }
+        var range = activeMentionRange && isRangeInsidePrompt(activeMentionRange)
+          ? activeMentionRange.cloneRange()
+          : getPromptInsertionRange();
+        insertSkillChip(skill, range);
         closeReferenceMenu(true);
-        setComposerStatus(t('skillInserted', { name: skill.name || skill.id }));
+        var statusKey = isGenPromptSkill(skill) ? 'genPromptSelected'
+          : skill.plugin ? 'pluginSkillInserted' : 'skillInserted';
+        setComposerStatus(t(statusKey, { name: getSkillMentionName(skill) }));
       }
 
       function pickExternalFileReferences() {

@@ -57,7 +57,6 @@ export function getScript(): string {
       skills: {
         workspaceTrusted: true,
         items: [],
-        activeSkillIds: [],
         workspaceDefaultSkillIds: []
       },
       backgroundRun: null,
@@ -356,20 +355,6 @@ export function getScript(): string {
       });
     }
 
-    function getActiveSkillIdsForRequest() {
-      var skills = state.skills && typeof state.skills === 'object' ? state.skills : {};
-      var ids = Array.isArray(skills.activeSkillIds) ? skills.activeSkillIds : [];
-      var seen = new Set();
-      var result = [];
-      ids.forEach(function(id) {
-        var normalized = String(id || '').trim();
-        if (!normalized || seen.has(normalized)) { return; }
-        seen.add(normalized);
-        result.push(normalized);
-      });
-      return result;
-    }
-
     function getSkillItemsForView() {
       var skills = state.skills && typeof state.skills === 'object' ? state.skills : {};
       return Array.isArray(skills.items) ? skills.items : [];
@@ -551,21 +536,6 @@ export function getScript(): string {
       return Boolean(skill && skill.plugin && skill.enabled && !skill.unavailableReason
         && link.dataset.skillPath === getSkillPathForView(skill)
         && (link.dataset.skillSelectionStamp || '') === (skill.plugin.selectionStamp || ''));
-    }
-
-    function mergeSkillIdsForRequest() {
-      var seen = new Set();
-      var result = [];
-      for (var listIndex = 0; listIndex < arguments.length; listIndex++) {
-        var ids = arguments[listIndex] || [];
-        for (var i = 0; i < ids.length; i++) {
-          var normalized = String(ids[i] || '').trim();
-          if (!normalized || seen.has(normalized)) { continue; }
-          seen.add(normalized);
-          result.push(normalized);
-        }
-      }
-      return result;
     }
 
     function createEmptyContextUsage(maxTokensEstimate) {
@@ -2508,10 +2478,7 @@ ${conversationsSessionListFragment.source}
         modelId: state.selectedModelId,
         settings: getCurrentAgentSettings(),
         references: editor ? collectInlineEditorFileReferences(editor) : [],
-        skillIds: mergeSkillIdsForRequest(
-          getActiveSkillIdsForRequest(),
-          editor ? collectInlineEditorSkillIds(editor) : []
-        )
+        skillIds: editor ? collectInlineEditorSkillIds(editor) : []
       });
       render();
     }
@@ -6024,8 +5991,29 @@ ${conversationsSessionListFragment.source}
       return references;
     }
 
+    function collectPromptSkillIds(editor) {
+      if (!editor) return [];
+      var ids = [];
+      var seen = new Set();
+      editor.querySelectorAll('a.rich-skill-link').forEach(function(link) {
+        // Plugin Skills are resolved from their inline text reference instead.
+        if (link.dataset.skillReferenceText) { return; }
+        var id = String(link.dataset.skillId || '').trim();
+        if (!id || seen.has(id)) { return; }
+        seen.add(id);
+        ids.push(id);
+      });
+      return ids;
+    }
+
     function collectInlineEditorSkillIds(editor) {
-      return editor.querySelector('a.rich-skill-link[data-skill-id="builtin:gen-prompt"]') ? ['builtin:gen-prompt'] : [];
+      return collectPromptSkillIds(editor);
+    }
+
+    // Skill chips are the only source of per-message Skills now. The composer
+    // keeps its historical helper name; both editors share one collector.
+    function collectActiveSkillIds() {
+      return collectPromptSkillIds(promptInput);
     }
 
     function readInlineFileReferenceLink(link) {

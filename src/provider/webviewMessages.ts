@@ -129,8 +129,6 @@ export type WebviewMessage =
   | { type: 'requestSkills' }
   | { type: 'requestSessionRunRows' }
   | { type: 'selectProjectScope' }
-  | { type: 'useSkill'; skillId: string }
-  | { type: 'removeActiveSkill'; skillId: string }
   | { type: 'openSkill'; skillId: string }
   | { type: 'setSkillWorkspaceDefault'; skillId: string; enabled: boolean }
   | { type: 'createSkillDraft'; name: string; description: string; skillMarkdown?: string; openaiYaml?: string }

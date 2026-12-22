@@ -24,7 +24,6 @@ export interface SkillActivationResolution {
 export interface SkillActivationResolverInput {
   manifests: readonly SkillManifest[];
   explicitSkillIds?: readonly string[];
-  sessionSkillIds?: readonly string[];
   workspaceDefaultSkillIds?: readonly string[];
   workspaceTrusted: boolean;
 }
@@ -48,7 +47,6 @@ export class SkillActivationResolver {
     const claimedIds = new Set<string>();
 
     this.addRequestedCandidates(candidates, claimedIds, skipped, byId, input.explicitSkillIds, 'explicit', input);
-    this.addRequestedCandidates(candidates, claimedIds, skipped, byId, input.sessionSkillIds, 'session', input);
     this.addRequestedCandidates(candidates, claimedIds, skipped, byId, input.workspaceDefaultSkillIds, 'workspace-default', input);
 
     candidates.sort(compareCandidates);
@@ -126,7 +124,6 @@ function compareCandidates(left: RankedCandidate, right: RankedCandidate): numbe
 function getActivationRank(source: SkillActivationSource): number {
   switch (source) {
     case 'explicit': return 0;
-    case 'session': return 1;
     case 'workspace-default': return 2;
   }
 }
@@ -134,7 +131,6 @@ function getActivationRank(source: SkillActivationSource): number {
 function getActivationReason(source: SkillActivationSource): string {
   switch (source) {
     case 'explicit': return 'Selected for the current user request.';
-    case 'session': return 'Already enabled in the current chat session.';
     case 'workspace-default': return 'Configured as a default Skill for this workspace.';
   }
 }

@@ -58,8 +58,6 @@ import {
   resolveRecentMessageTokenBudget,
   type ContextCompressionThresholds
 } from '../shared/outputBudget';
-import { createCompressionSummaryWindow } from './compressionWindow';
-import { isCompressionFailureBackoffActive } from './compressionRetry';
 import {
   estimateDeepSeekMessageTokens
 } from './protocol';

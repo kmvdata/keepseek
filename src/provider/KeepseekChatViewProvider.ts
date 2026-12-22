@@ -3332,12 +3332,6 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         // the band itself: it never writes, approves or reorders anything.
         this.postLiveRunStatuses();
         return;
-      case 'useSkill':
-        await this.useSkill(message.skillId);
-        return;
-      case 'removeActiveSkill':
-        await this.removeActiveSkill(message.skillId);
-        return;
       case 'openSkill':
         await this.openSkill(message.skillId);
         return;
@@ -5522,7 +5516,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     await this.measureInteractionStage('skill-catalog', session.id, () => this.skillStore.refresh(snapshot));
     if (!detached) this.assertSessionContextOwner(session, generation);
     const activeSkillResult = await this.measureInteractionStage('skill-bodies', session.id,
-      () => this.skillStore.resolveAndLoadSkills({ session, explicitSkillIds, pluginTools, inheritedPluginSkills }));
+      () => this.skillStore.resolveAndLoadSkills({ explicitSkillIds, pluginTools, inheritedPluginSkills }));
     if (!detached) this.assertSessionContextOwner(session, generation);
     const context = buildCurrentRunContext({
       projectInstructions,
@@ -5636,31 +5630,6 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     if (options.post !== false) {
       this.postState();
     }
-  }
-
-  private async useSkill(skillId: string): Promise<void> {
-    await this.changeSessionContext(async activeSession => {
-      if (!(await this.skillStore.useSkill(activeSession, skillId))) {
-        const reason = this.skillStore.getManifest(skillId)?.unavailableReason;
-        if (reason) vscode.window.showWarningMessage(reason);
-        this.postState();
-        return;
-      }
-      activeSession.contextUsage = undefined;
-      activeSession.updatedAt = new Date().toISOString();
-      await this.refreshCurrentRunContext(activeSession, '');
-    });
-  }
-
-  private async removeActiveSkill(skillId: string): Promise<void> {
-    await this.changeSessionContext(async activeSession => {
-      if (!this.skillStore.removeActiveSkill(activeSession, skillId)) {
-        return;
-      }
-      activeSession.contextUsage = undefined;
-      activeSession.updatedAt = new Date().toISOString();
-      await this.refreshCurrentRunContext(activeSession, '');
-    });
   }
 
   private async openSkill(skillId: string): Promise<void> {
@@ -9729,7 +9698,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       }
       if (cp.request.turnIntent) {
         const selection = await this.skillStore.resolveAndLoadSkills({
-          session, explicitSkillIds: [BUILTIN_GEN_PROMPT_ID]
+          explicitSkillIds: [BUILTIN_GEN_PROMPT_ID]
         });
         const current = dominantPromptSkill(selection.skills);
         if (!current || current.content !== dominantPromptSkill(cp.request.currentRunContext?.skills)?.content) {
@@ -9917,15 +9886,13 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   /**
-   * A gen-prompt turn is a read-only prompt-generation turn from any source the
-   * user configured it in: the submitted selection, the session's enabled Skills
-   * or the workspace defaults. Tool exposure and the output contract follow it.
+   * A gen-prompt turn is a read-only prompt-generation turn when the submitted
+   * selection explicitly includes gen-prompt. Tool exposure and the output
+   * contract follow it.
    */
-  private promptOnlyTurnRequested(session: ChatSession, explicitSkillIds?: readonly string[]): boolean {
+  private promptOnlyTurnRequested(explicitSkillIds?: readonly string[]): boolean {
     return dominantPromptRequested({
-      explicitSkillIds: normalizeSkillIds(explicitSkillIds),
-      sessionSkillIds: this.skillStore.getSessionSkillIds(session),
-      workspaceDefaultSkillIds: this.skillStore.getWorkspaceDefaultSkillIds()
+      explicitSkillIds: normalizeSkillIds(explicitSkillIds)
     });
   }
 
@@ -9944,7 +9911,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     const detached = incoming?.detachedSession === true && targetSessionId !== this.sessionStore.activeSessionId;
     const promptTurnIncoming = incoming?.draftRunAutoContinue
       ? false
-      : this.promptOnlyTurnRequested(targetSession, incoming?.skillIds);
+      : this.promptOnlyTurnRequested(incoming?.skillIds);
     // Busy is a property of the target conversation. The viewed session's legacy
     // override is honoured only while it *is* the target, so a fixture or a
     // one-shot assignment can still block its own send without freezing a
@@ -9975,7 +9942,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     const taskSessionForSave = targetSession;
     const promptOnlyRequested = incoming?.draftRunAutoContinue
       ? false
-      : this.promptOnlyTurnRequested(taskSessionForSave, incoming?.skillIds);
+      : this.promptOnlyTurnRequested(incoming?.skillIds);
     if (!detached && !incoming?.draftRunBatch && !promptOnlyRequested
       && this.draftRunBatches?.state?.sessionId === targetSessionId) this.draftRunBatches.cancel();
     if (promptOnlyRequested) this.promptOnlyPreparation = taskSessionForSave.id;
@@ -10351,7 +10318,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       if (!admittedSession) return;
       const promptOnlyRequested = options?.draftRunAutoContinue
         ? false
-        : this.promptOnlyTurnRequested(admittedSession, options?.skillIds);
+        : this.promptOnlyTurnRequested(options?.skillIds);
       const externalReadGrants = promptOnlyRequested
         ? { files: new Set<string>(), roots: new Set<string>() }
         // A detached run carries no view-input authority: the viewed session's
@@ -12222,7 +12189,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         // authorizes anything or becomes a write precondition.
         sessionRunStatuses: this.sessionRunStatusViews(),
         contextFiles: contextFiles.map(({ content: _content, ...file }) => file),
-        skills: this.skillStore.getStateView(activeSession),
+        skills: this.skillStore.getStateView(),
         subagents: this.subagentProgress.filter((item) => item.parentSessionId === activeSession.id)
           .map(toSubagentProgressViewModel),
         subagentModelSetting: this.subagentModelSetting,

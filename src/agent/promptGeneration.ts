@@ -18,26 +18,22 @@ export function isPromptInspectionTool(name: string): boolean {
 }
 
 /**
- * The dominant built-in prompt Skill of this turn. Every activation source counts:
- * a selected, session-enabled or workspace-default gen-prompt all make the turn a
- * read-only prompt-generation turn whose output contract nothing else may change.
+ * The dominant built-in prompt Skill of this turn. An explicitly selected
+ * gen-prompt makes the turn a read-only prompt-generation turn whose output
+ * contract nothing else may change.
  */
 export function dominantPromptSkill(skills?: readonly ActivatedSkill[]): ActivatedSkill | undefined {
   return skills?.find(skill => isBuiltinGenPrompt(skill));
 }
 
 /**
- * True when this submission asks for prompt generation through any source the user
- * configured: the request itself, the session's enabled Skills, or workspace defaults.
- * It is evaluated before Skill resolution so tool exposure can fail closed first.
+ * True when this submission explicitly selects gen-prompt. It is evaluated before
+ * Skill resolution so tool exposure can fail closed first.
  */
 export function dominantPromptRequested(input: {
   explicitSkillIds?: readonly string[];
-  sessionSkillIds?: readonly string[];
-  workspaceDefaultSkillIds?: readonly string[];
 }): boolean {
-  return [input.explicitSkillIds, input.sessionSkillIds, input.workspaceDefaultSkillIds]
-    .some(ids => ids?.includes(BUILTIN_GEN_PROMPT_ID) === true);
+  return input.explicitSkillIds?.includes(BUILTIN_GEN_PROMPT_ID) === true;
 }
 
 /** The persisted receipt is written only after the selected bundled body loaded successfully. */

@@ -1,5 +1,4 @@
 import * as vscode from 'vscode';
-import type { ChatSession } from '../shared/types';
 import { getConfiguredMaxFileBytes } from '../shared/config';
 import { getCurrentWorkspaceSessionScope } from '../sessions/chatSessionStore';
 import { normalizeUri } from '../agent/projectInstructions';
@@ -14,7 +13,6 @@ import {
 import {
   BUILTIN_GEN_PROMPT_ID,
   BUILTIN_CREATE_SKILL_ID,
-  isBuiltinGenPrompt,
   isBuiltinSkill,
   toSkillManifestView,
   type ActivatedSkill,
@@ -107,9 +105,7 @@ export class SkillStore {
     return { manifests, diagnostics: [...discovered.diagnostics], loaded: new Map() };
   }
 
-  public getStateView(session: ChatSession): SkillStateView {
-    const activeSkillIds = this.getSessionActiveSkillIds(session);
-    const active = new Set(activeSkillIds);
+  public getStateView(): SkillStateView {
     const workspaceDefaultSkillIds = this.getWorkspaceDefaultSkillIds();
     const workspaceDefaults = new Set(workspaceDefaultSkillIds);
     return {
@@ -118,11 +114,9 @@ export class SkillStore {
       configSummary: this.config ? { projectDocMaxBytes: this.config.projectDocMaxBytes, fallbackFilenames: [...this.config.fallbackFilenames], origins: { ...this.config.origins }, fingerprint: this.config.fingerprint } : undefined,
       diagnostics: [...(this.config?.diagnostics.map(item => `${item.uri}: ${item.message}`) ?? []), ...this.discoveryDiagnostics],
       items: this.manifests.map((manifest) => toSkillManifestView(manifest, {
-        active: active.has(manifest.id),
         loadError: this.activeSkillLoadErrors.get(manifest.id),
         workspaceDefault: workspaceDefaults.has(manifest.id)
       })),
-      activeSkillIds,
       workspaceDefaultSkillIds
     };
   }
@@ -133,30 +127,6 @@ export class SkillStore {
 
   public getManifests(): readonly SkillManifest[] {
     return this.manifests;
-  }
-
-  public async useSkill(session: ChatSession, id: string): Promise<boolean> {
-    const manifest = this.getManifest(id);
-    if (!manifest || manifest.pluginInstallation || isBuiltinGenPrompt(manifest) || !this.canUseSkill(manifest)) {
-      return false;
-    }
-
-    const activeSkillIds = this.getSessionActiveSkillIds(session);
-    if (!activeSkillIds.includes(id)) {
-      session.activeSkillIds = [...activeSkillIds, id];
-    }
-    await this.preloadActiveSkills(session);
-    return true;
-  }
-
-  public removeActiveSkill(session: ChatSession, id: string): boolean {
-    const next = this.getSessionActiveSkillIds(session).filter((skillId) => skillId !== id);
-    if (next.length === this.getSessionActiveSkillIds(session).length) {
-      return false;
-    }
-    session.activeSkillIds = next;
-    this.activeSkillLoadErrors.delete(id);
-    return true;
   }
 
   public async setSkillWorkspaceDefault(id: string, enabled: boolean): Promise<boolean> {
@@ -181,12 +151,7 @@ export class SkillStore {
     return true;
   }
 
-  public async preloadActiveSkills(session: ChatSession): Promise<ActiveSkillLoadResult> {
-    return await this.resolveAndLoadSkills({ session });
-  }
-
   public async resolveAndLoadSkills(input: {
-    session: ChatSession;
     explicitSkillIds?: readonly string[];
     pluginTools?: PluginSkillToolContext;
     inheritedPluginSkills?: readonly ActivatedSkill[];
@@ -196,7 +161,6 @@ export class SkillStore {
     const activation = this.activationResolver.resolve({
       manifests: this.manifests,
       explicitSkillIds: input.explicitSkillIds,
-      sessionSkillIds: this.getSessionActiveSkillIds(input.session),
       workspaceDefaultSkillIds: this.getWorkspaceDefaultSkillIds(),
       workspaceTrusted: vscode.workspace.isTrusted
     });
@@ -253,10 +217,6 @@ export class SkillStore {
       }, cwd);
   }
 
-  private canUseSkill(manifest: SkillManifest): boolean {
-    return manifest.enabled && !manifest.unavailableReason;
-  }
-
   private async loadManifest(manifest: SkillManifest): Promise<ActivatedSkill> {
     const cache = this.cachedActiveSkills;
     const cached = cache.get(manifest.id);
@@ -276,28 +236,6 @@ export class SkillStore {
     }
     try { return await read; }
     finally { if (reads.get(manifest.id) === read) reads.delete(manifest.id); }
-  }
-
-  private getSessionActiveSkillIds(session: ChatSession): string[] {
-    if (!Array.isArray(session.activeSkillIds)) {
-      return [];
-    }
-    const seen = new Set<string>();
-    const ids: string[] = [];
-    for (const id of session.activeSkillIds) {
-      if (typeof id !== 'string' || !id.trim() || seen.has(id)) {
-        continue;
-      }
-      if (id === BUILTIN_GEN_PROMPT_ID || (!isCodexPluginSkillsEnabled() && id.startsWith('codexPlugin:'))) continue;
-      seen.add(id);
-      ids.push(id);
-    }
-    return ids;
-  }
-
-  /** Enabled-Skill IDs of this session, including the built-in prompt Skill. */
-  public getSessionSkillIds(session: ChatSession): string[] {
-    return this.getSessionActiveSkillIds(session);
   }
 
   public getWorkspaceDefaultSkillIds(): string[] {

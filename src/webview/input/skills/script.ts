@@ -3,55 +3,6 @@ import type { WebviewFragment } from '../composition';
 export const skillsDeclarationFragment: WebviewFragment = {
   id: 'skills.declaration',
   source: `
-      var skillsBar = document.getElementById('skillsBar');
-      var skillsBarList = document.getElementById('skillsBarList');
-`.slice(1)
-};
-
-export const skillsBarBindingsFragment: WebviewFragment = {
-  id: 'skills.bar-bindings',
-  source: `
-      if (skillsBarList) {
-        skillsBarList.addEventListener('click', function(event) {
-          var target = event.target instanceof Element ? event.target : null;
-          var removeButton = target?.closest('button[data-skill-id]');
-          if (removeButton) {
-            event.preventDefault();
-            event.stopPropagation();
-            if (!canChangeContext()) { return; }
-            var skillId = removeButton.dataset.skillId || '';
-            var skill = getSkillById(skillId);
-            vscode.postMessage({ type: 'removeActiveSkill', skillId: skillId });
-            removePromptSkillChip(skillId);
-            setComposerStatus(t('skillRemoved', { name: skill ? skill.name : skillId }));
-            return;
-          }
-          var pill = target?.closest('[data-skill-id]');
-          if (!pill) { return; }
-          event.preventDefault();
-          event.stopPropagation();
-          if (!canChangeContext()) { return; }
-          var pillSkillId = pill.dataset.skillId || '';
-          var pillSkill = getSkillById(pillSkillId);
-          vscode.postMessage({ type: 'openSkill', skillId: pillSkillId });
-          setComposerStatus(t('skillOpened', { name: pillSkill ? pillSkill.name : pillSkillId }));
-        });
-        skillsBarList.addEventListener('keydown', function(event) {
-          var target = event.target instanceof Element ? event.target : null;
-          var pill = target?.closest('[data-skill-id]');
-          if (!pill || pill.matches('button')) { return; }
-          if (event.key === 'Enter' || event.key === ' ') {
-            event.preventDefault();
-            event.stopPropagation();
-            if (!canChangeContext()) { return; }
-            var skillId = pill.dataset.skillId || '';
-            var skill = getSkillById(skillId);
-            vscode.postMessage({ type: 'openSkill', skillId: skillId });
-            setComposerStatus(t('skillOpened', { name: skill ? skill.name : skillId }));
-          }
-        });
-      }
-
 `.slice(1)
 };
 
@@ -128,68 +79,10 @@ export const skillsImplementationFragment: WebviewFragment = {
         });
       }
 
-      function collectActiveSkillIds() {
-        var ids = [];
-        var seen = new Set();
-        function add(id) {
-          var normalized = String(id || '').trim();
-          if (!normalized || seen.has(normalized)) { return; }
-          seen.add(normalized);
-          ids.push(normalized);
-        }
-        promptInput.querySelectorAll('a.rich-skill-link').forEach(function(link) {
-          if (!link.dataset.skillReferenceText) {
-            add(link.dataset.skillId || '');
-          }
-        });
-        return ids;
-      }
-
-      function renderActiveSkillsBar() {
-        if (!skillsBar || !skillsBarList) { return; }
-        var activeIds = getActiveSkillIds();
-        skillsBar.classList.toggle('hidden', activeIds.length === 0);
-        skillsBarList.innerHTML = '';
-        for (var i = 0; i < activeIds.length; i++) {
-          var skill = getSkillById(activeIds[i]);
-          if (!skill) { continue; }
-          skillsBarList.append(createSkillPill(skill));
-        }
-      }
-
-      function createSkillPill(skill) {
-        var pill = document.createElement('span');
-        pill.className = 'skill-pill';
-        pill.title = skill.description || skill.name || skill.id;
-        pill.dataset.skillId = skill.id;
-        pill.setAttribute('role', 'button');
-        pill.tabIndex = 0;
-        pill.setAttribute('aria-label', t('openSkillInstruction', { name: skill.name || skill.id }));
-
-        var icon = createSkillReferenceIcon('skill-pill-icon');
-
-        var name = document.createElement('span');
-        name.className = 'skill-pill-name';
-        name.textContent = getSkillMentionName(skill);
-
-        var remove = document.createElement('button');
-        remove.type = 'button';
-        remove.className = 'skill-pill-remove';
-        remove.dataset.skillId = skill.id;
-        remove.disabled = !canChangeContext();
-        remove.title = !canChangeContext() ? t('skillRemoveDisabledWhileBusy') : t('removeSkill');
-        remove.setAttribute('aria-label', !canChangeContext() ? t('skillRemoveDisabledWhileBusy') : t('removeSkill'));
-        remove.textContent = '×';
-
-        pill.append(icon, name, remove);
-        return pill;
-      }
-
       function getSkillsState() {
         var skills = state.skills && typeof state.skills === 'object' ? state.skills : {};
         return {
           items: Array.isArray(skills.items) ? skills.items : [],
-          activeSkillIds: Array.isArray(skills.activeSkillIds) ? skills.activeSkillIds : [],
           workspaceDefaultSkillIds: Array.isArray(skills.workspaceDefaultSkillIds) ? skills.workspaceDefaultSkillIds : [],
           scopeUri: skills.scopeUri,
           diagnostics: Array.isArray(skills.diagnostics) ? skills.diagnostics : [],
@@ -212,28 +105,6 @@ export const skillsImplementationFragment: WebviewFragment = {
 
       function getSkillItems() {
         return getSkillsState().items;
-      }
-
-      function getCommandSkillItems() {
-        var activeOrder = new Map();
-        getActiveSkillIds().forEach(function(skillId, index) {
-          activeOrder.set(skillId, index);
-        });
-        var orderedSkills = getSkillItems().slice().sort(function(left, right) {
-          var leftActive = activeOrder.has(left.id);
-          var rightActive = activeOrder.has(right.id);
-          if (leftActive && rightActive) {
-            return activeOrder.get(left.id) - activeOrder.get(right.id);
-          }
-          if (leftActive !== rightActive) {
-            return leftActive ? -1 : 1;
-          }
-          var leftName = String(left.name || left.id || '');
-          var rightName = String(right.name || right.id || '');
-          var nameOrder = leftName.localeCompare(rightName, undefined, { sensitivity: 'base', numeric: true });
-          return nameOrder || String(left.id || '').localeCompare(String(right.id || ''), undefined, { sensitivity: 'base' });
-        });
-        return filterSkillItemsByName(orderedSkills, commandSkillFilterQuery);
       }
 
       function getFilteredSkillMenuItems() {
@@ -270,18 +141,6 @@ export const skillsImplementationFragment: WebviewFragment = {
         return false;
       }
 
-      function getActiveSkillIds() {
-        var seen = new Set();
-        var ids = [];
-        getSkillsState().activeSkillIds.forEach(function(id) {
-          var normalized = String(id || '').trim();
-          if (!normalized || seen.has(normalized)) { return; }
-          seen.add(normalized);
-          ids.push(normalized);
-        });
-        return ids;
-      }
-
       function getSkillById(skillId) {
         var skills = getSkillItems();
         for (var i = 0; i < skills.length; i++) {
@@ -292,13 +151,10 @@ export const skillsImplementationFragment: WebviewFragment = {
         return null;
       }
 
-      function isSkillActive(skillId) {
-        return getActiveSkillIds().indexOf(skillId) >= 0;
-      }
-
       function isTaskSkillInPrompt(skill) {
         return Array.from(promptInput.querySelectorAll('a.rich-skill-link')).some(function(link) {
-          return link.dataset.skillId === skill.id && (isGenPromptSkill(skill) || isPluginSkillLinkCurrent(link, skill));
+          if (link.dataset.skillId !== skill.id) { return false; }
+          return skill.plugin ? isPluginSkillLinkCurrent(link, skill) : true;
         });
       }
 

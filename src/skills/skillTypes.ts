@@ -66,7 +66,6 @@ export interface SkillManifestView {
   dependencies?: Array<{ type: string; value: string; description?: string }>;
   policySource?: string;
   unavailableReason?: string;
-  active?: boolean;
   loadError?: string;
   workspaceDefault?: boolean;
   plugin?: {
@@ -87,7 +86,6 @@ export interface SkillStateView {
   diagnostics?: string[];
   configSummary?: { projectDocMaxBytes: number; fallbackFilenames: string[]; origins: Record<string, string>; fingerprint: string };
   items: SkillManifestView[];
-  activeSkillIds: string[];
   workspaceDefaultSkillIds: string[];
 }
 
@@ -138,7 +136,7 @@ export function toActivatedSkill(manifest: SkillManifest, content: string): Acti
 
 export function toSkillManifestView(
   manifest: SkillManifest,
-  options: { active?: boolean; loadError?: string; workspaceDefault?: boolean } = {}
+  options: { loadError?: string; workspaceDefault?: boolean } = {}
 ): SkillManifestView {
   return {
     id: manifest.id,
@@ -163,7 +161,6 @@ export function toSkillManifestView(
     dependencies: manifest.dependencies,
     policySource: manifest.policySource,
     unavailableReason: manifest.unavailableReason,
-    active: options.active,
     loadError: options.loadError,
     workspaceDefault: options.workspaceDefault,
     plugin: manifest.pluginInstallation && manifest.pluginQualifiedName ? {

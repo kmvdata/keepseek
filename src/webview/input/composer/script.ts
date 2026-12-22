@@ -90,7 +90,6 @@ export const composerRenderFragment: WebviewFragment = {
         promptInput.setAttribute('contenteditable', interaction?.canEdit === false ? 'false' : 'true');
         refreshPromptFileLinkLabels();
         refreshPromptSkillLinkLabels();
-        renderActiveSkillsBar();
         renderContextProgress();
         renderCommandMenu();
         renderComposerApprovalMode();

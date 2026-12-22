@@ -63,7 +63,7 @@ export type AuxiliaryRequestPurpose = 'session_title' | 'skill_draft';
 
 export type SkillSource = 'admin' | 'workspace' | 'agentsWorkspace' | 'user' | 'agentsUser' | 'builtin' | 'codexPlugin';
 
-export type SkillActivationSource = 'explicit' | 'session' | 'workspace-default';
+export type SkillActivationSource = 'explicit' | 'workspace-default';
 
 export interface SkillActivationInfo {
   source: SkillActivationSource;
@@ -1150,7 +1150,6 @@ export interface ChatSession {
   id: string;
   title: string;
   messages: ChatMessage[];
-  activeSkillIds?: string[];
   /** Explicit session task scope; never follows editor focus. */
   projectScopeUri?: string;
   requestProtocol?: SessionRequestProtocol;
