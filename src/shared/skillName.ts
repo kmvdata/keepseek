@@ -22,10 +22,20 @@ export function hasSkillNameControlCharacters(value: string): boolean {
   return false;
 }
 
+/** The Create Skill field is often filled by copying a name that still carries
+ * Markdown code ticks (`wechat-format` or ```wechat-format```). Strip surrounding
+ * backticks and whitespace before any validation so every caller agrees. */
+export function stripSkillNameCodeTicks(rawName: string): string {
+  let value = String(rawName ?? '').trim();
+  while (value.startsWith('`')) value = value.slice(1).trim();
+  while (value.endsWith('`')) value = value.slice(0, -1).trim();
+  return value;
+}
+
 /** Whitespace runs become hyphens, repeated hyphens collapse and ASCII case is
  * lowered. Underscores are preserved untouched. */
 export function normalizeSkillNameInput(rawName: string): SkillNameCheck {
-  const trimmed = String(rawName ?? '').trim();
+  const trimmed = stripSkillNameCodeTicks(rawName);
   if (!trimmed) return { ok: false, code: 'required' };
   if (hasSkillNameControlCharacters(trimmed)) return { ok: false, code: 'invalid_characters' };
   if (trimmed.includes('..') || trimmed.includes('/') || trimmed.includes('\\')) {

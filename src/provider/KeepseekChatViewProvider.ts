@@ -5832,6 +5832,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       this.postToWebview({
         type: 'skillDraftGenerated', requestId,
         name: parsed.name,
+        description: parsed.description,
         skillMarkdown: parsed.skillMarkdown,
         openaiYaml: parsed.openaiYaml,
         ...(parsed.warning ? { warning: this.t('createSkillAutoFillIncomplete') } : {})

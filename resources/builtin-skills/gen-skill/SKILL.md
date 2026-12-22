@@ -6,11 +6,11 @@ description: 根据用户的一句话需求，生成一份可直接使用的 SKI
 # Skill 生成器（gen-skill）
 
 ## 目标
-根据用户提供的 Skill 名称和需求描述，输出两部分内容：一份可直接作为 `SKILL.md` 使用的 Markdown（包含 YAML frontmatter 与正文），以及一份可写入 `agents/openai.yaml` 的 YAML 配置。
+根据用户提供的 Skill 名称和需求描述，输出三部分内容：一份可直接作为 `SKILL.md` 使用的 Markdown（包含 YAML frontmatter 与正文），一份可写入 `agents/openai.yaml` 的 YAML 配置，以及一句不超过 64 个字符的极简描述。
 
 ## 输入
 - `skill_name`：技能标识符（kebab-case）
-- `description`：用户填写的需求描述
+- `description`：用户填写的需求描述（可能较长、较详细，请充分吸收其中的目标、步骤与约束）
 
 ## 输出格式
 严格按以下结构输出，不要添加额外解释：
@@ -19,6 +19,8 @@ description: 根据用户的一句话需求，生成一份可直接使用的 SKI
 （这里放完整的 SKILL.md：先是以 `---` 分隔的 YAML frontmatter，再是 Markdown 正文）
 ---OPENAI_YAML---
 （这里放 agents/openai.yaml 的完整 YAML 内容）
+---DESCRIPTION---
+（这里只放一句极简描述，供输入框和提示栏显示）
 ---END---
 
 ## SKILL.md 生成规则
@@ -47,6 +49,11 @@ interface:
 - YAML 字符串值使用双引号。
 - 不要编造不存在的图标路径、依赖或 MCP 依赖。
 - 只有用户明确提供了文件路径或工具依赖时，才允许生成对应的 `dependencies` 字段。
+
+## ---DESCRIPTION--- 段规则
+- 输出一句 `---DESCRIPTION---` 段的极简描述：**不超过 64 个字符**（含标点），只说明这个技能做什么、给谁用，不重复步骤。
+- 极简描述用于 Create Skill 对话框的输入框和 hint 提示栏，必须是单行纯文本，不加引号、不加 Markdown、不加列表符号。
+- 该段位于 `---END---` 之前、`---OPENAI_YAML---` 之后。
 
 ## 约束
 - 输出必须是纯文本，不要用 Markdown 代码块包裹整个输出。

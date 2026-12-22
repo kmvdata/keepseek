@@ -178,7 +178,7 @@ export const createSkillImplementationFragment: WebviewFragment = {
         vscode.postMessage({
           type: 'generateSkillDraft',
           requestId: createSkillAutoFillPendingRequestId,
-          name: createSkillNameInput ? createSkillNameInput.value.trim() : '',
+          name: createSkillNameInput ? normalizeCreateSkillNameValue(createSkillNameInput.value.trim()) : '',
           description: description,
           sourceId: selection[0],
           modelId: selection[1],
@@ -196,6 +196,9 @@ export const createSkillImplementationFragment: WebviewFragment = {
         if (createSkillNameInput && !createSkillNameInput.value.trim() && message.name) {
           createSkillNameInput.value = String(message.name);
         }
+        if (createSkillDescriptionInput && typeof message.description === 'string' && message.description.trim()) {
+          createSkillDescriptionInput.value = String(message.description).trim();
+        }
         if (createSkillMarkdownPreview) {
           createSkillMarkdownPreview.value = String(message.skillMarkdown || '');
         }
@@ -205,11 +208,46 @@ export const createSkillImplementationFragment: WebviewFragment = {
         setCreateSkillDialogStatus(message.warning ? String(message.warning) : t('createSkillAutoFillDone'));
       }
 
+      function normalizeCreateSkillName(name) {
+        var value = String(name || '').trim();
+        var tick = String.fromCharCode(96);
+        while (value.charAt(0) === tick) {
+          value = value.slice(1).trim();
+        }
+        while (value.charAt(value.length - 1) === tick) {
+          value = value.slice(0, -1).trim();
+        }
+        return value;
+      }
+
+      function isCreateSkillWhitespace(code) {
+        return code === 32 || (code >= 9 && code <= 13) || code === 160 || code === 12288;
+      }
+
+      function normalizeCreateSkillNameValue(name) {
+        var value = normalizeCreateSkillName(name);
+        var out = '';
+        for (var i = 0; i < value.length; i += 1) {
+          var code = value.charCodeAt(i);
+          if (isCreateSkillWhitespace(code) || value.charAt(i) === '-') {
+            if (out && out.charAt(out.length - 1) !== '-') { out += '-'; }
+            continue;
+          }
+          out += value.charAt(i);
+        }
+        return out.toLowerCase();
+      }
+
       function validateCreateSkillName(name) {
+        name = normalizeCreateSkillName(name);
         if (!name) { return 'createSkillNameRequired'; }
-        if (/[\\\\u0000-\\\\u001f\\\\u007f]/u.test(name)) { return 'createSkillNameInvalidCharacters'; }
-        if (name.indexOf('..') >= 0 || name.indexOf('/') >= 0 || name.indexOf('\\\\') >= 0) { return 'createSkillNameInvalidPath'; }
-        var normalized = name.replace(/\\\\s+/gu, '-').replace(/-+/gu, '-').toLowerCase();
+        for (var i = 0; i < name.length; i += 1) {
+          var code = name.charCodeAt(i);
+          if (code < 32 || code === 127) { return 'createSkillNameInvalidCharacters'; }
+        }
+        var backslash = String.fromCharCode(92);
+        if (name.indexOf('..') >= 0 || name.indexOf('/') >= 0 || name.indexOf(backslash) >= 0) { return 'createSkillNameInvalidPath'; }
+        var normalized = normalizeCreateSkillNameValue(name);
         if (normalized.length > ${SKILL_NAME_MAX_LENGTH}) { return 'createSkillNameTooLong'; }
         if (!/^${SKILL_NAME_PATTERN_SOURCE}$/u.test(normalized) || !/[a-z0-9]/u.test(normalized)) {
           return 'createSkillNameInvalidCharacters';
@@ -232,7 +270,7 @@ export const createSkillImplementationFragment: WebviewFragment = {
           setCreateSkillDialogStatus(t('createSkillAutoFillRunning'));
           return;
         }
-        var name = createSkillNameInput ? createSkillNameInput.value.trim() : '';
+        var name = normalizeCreateSkillNameValue(createSkillNameInput ? createSkillNameInput.value.trim() : '');
         var description = createSkillDescriptionInput ? createSkillDescriptionInput.value.trim() : '';
         var nameError = validateCreateSkillName(name);
         if (nameError) {

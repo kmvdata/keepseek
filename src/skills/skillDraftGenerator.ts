@@ -1,7 +1,12 @@
 import type { KeepseekLanguage } from '../shared/i18n';
 import { normalizeSkillNameInput } from '../shared/skillName';
 import { normalizeSkillDraftContent } from './skillDraftContent';
-import { parseSkillFrontmatter } from './skillMetadata';
+import { parseSkillFrontmatter, parseSkillMetadata } from './skillMetadata';
+
+/** The Create Skill dialog's Description field doubles as the one-line Skill
+ * summary after model auto-fill, so it is rewritten to at most this many
+ * characters. */
+export const SKILL_DRAFT_DESCRIPTION_MAX_CHARS = 64;
 
 /** How a model response is split into the two editable drafts. The bundled
  * gen-skill Skill owns the generation rules; this module only transports and
@@ -10,11 +15,11 @@ export type SkillDraftWarning = 'incomplete_format' | 'invalid_format';
 
 export interface ParsedSkillDraftModelOutput {
   name: string;
+  description: string;
   skillMarkdown: string;
   openaiYaml: string;
   warning?: SkillDraftWarning;
 }
-
 export function buildSkillDraftUserPrompt(input: { name?: string; description: string; language: KeepseekLanguage }): string {
   const name = input.name?.trim();
   if (input.language === 'en') {
@@ -39,9 +44,10 @@ export function buildSkillDraftUserPrompt(input: { name?: string; description: s
   ].join('\n');
 }
 
-/** Splits ``---SKILL_MD---`` / ``---OPENAI_YAML---`` output. Incomplete or
- * malformed responses keep the content that did arrive and report a warning so
- * the user can edit it instead of losing the model output. */
+/** Splits ``---SKILL_MD---`` / ``---OPENAI_YAML---`` / ``---DESCRIPTION---``
+ * output. Incomplete or malformed responses keep the content that did arrive
+ * and report a warning so the user can edit it instead of losing the model
+ * output. */
 export function parseSkillDraftModelOutput(
   text: string,
   input: { name: string; language: KeepseekLanguage }
@@ -74,7 +80,8 @@ export function parseSkillDraftModelOutput(
       const normalized = normalizeSkillDraftContent({
         name: checked.name, skillMarkdown, openaiYaml, language: input.language
       });
-      return { name: checked.name, skillMarkdown: normalized.skillMarkdown, openaiYaml: normalized.openaiYaml };
+      const description = resolveSkillDraftDescription(sections.description, normalized.skillMarkdown, normalized.openaiYaml);
+      return { name: checked.name, description, skillMarkdown: normalized.skillMarkdown, openaiYaml: normalized.openaiYaml };
     } catch {
       warning = 'invalid_format';
     }
@@ -82,10 +89,35 @@ export function parseSkillDraftModelOutput(
 
   return {
     name,
+    description: resolveSkillDraftDescription(sections.description, skillMarkdown, openaiYaml),
     skillMarkdown: ensureTrailingNewline(skillMarkdown),
     openaiYaml: ensureTrailingNewline(openaiYaml),
     ...(warning ? { warning } : {})
   };
+}
+
+/** The Create Skill dialog reuses its Description field as the one-line hint,
+ * so it must stay within 64 characters. A model-sent summary wins; otherwise
+ * fall back to the frontmatter description or the openai.yaml short one. */
+function resolveSkillDraftDescription(explicit: string, skillMarkdown: string, openaiYaml: string): string {
+  const direct = normalizeSkillDraftDescription(explicit);
+  if (direct) return direct;
+  try {
+    const fallback = normalizeSkillDraftDescription(parseSkillFrontmatter(skillMarkdown).description);
+    if (fallback) return fallback;
+  } catch { /* an incomplete draft still exposes the short description below */ }
+  try {
+    const fallback = normalizeSkillDraftDescription(parseSkillMetadata(openaiYaml).interface?.short_description ?? '');
+    if (fallback) return fallback;
+  } catch { /* the user can still edit the raw draft */ }
+  return '';
+}
+
+function normalizeSkillDraftDescription(value: string): string {
+  const collapsed = String(value ?? '').replace(/\s+/gu, ' ').trim();
+  const chars = Array.from(collapsed);
+  if (chars.length <= SKILL_DRAFT_DESCRIPTION_MAX_CHARS) return collapsed;
+  return `${chars.slice(0, SKILL_DRAFT_DESCRIPTION_MAX_CHARS - 1).join('').trimEnd()}…`;
 }
 
 interface SkillDraftSections {
@@ -93,6 +125,7 @@ interface SkillDraftSections {
   hasYamlMarker: boolean;
   skillMarkdown: string;
   openaiYaml: string;
+  description: string;
 }
 
 function splitSkillDraftSections(text: string): SkillDraftSections {
@@ -100,23 +133,27 @@ function splitSkillDraftSections(text: string): SkillDraftSections {
   const preamble: string[] = [];
   const skillLines: string[] = [];
   const yamlLines: string[] = [];
-  let mode: 'preamble' | 'skill' | 'yaml' | 'end' = 'preamble';
+  const descriptionLines: string[] = [];
+  let mode: 'preamble' | 'skill' | 'yaml' | 'description' | 'end' = 'preamble';
   let hasSkillMarker = false;
   let hasYamlMarker = false;
   for (const line of lines) {
     const marker = line.trim().toUpperCase();
     if (marker === '---SKILL_MD---') { hasSkillMarker = true; mode = 'skill'; continue; }
     if (marker === '---OPENAI_YAML---') { hasYamlMarker = true; mode = 'yaml'; continue; }
+    if (marker === '---DESCRIPTION---') { mode = 'description'; continue; }
     if (marker === '---END---') { mode = 'end'; continue; }
     if (mode === 'preamble') preamble.push(line);
     else if (mode === 'skill') skillLines.push(line);
     else if (mode === 'yaml') yamlLines.push(line);
+    else if (mode === 'description') descriptionLines.push(line);
   }
   return {
     hasSkillMarker,
     hasYamlMarker,
     skillMarkdown: hasSkillMarker ? skillLines.join('\n') : preamble.join('\n'),
-    openaiYaml: hasYamlMarker ? yamlLines.join('\n') : ''
+    openaiYaml: hasYamlMarker ? yamlLines.join('\n') : '',
+    description: descriptionLines.join(' ')
   };
 }
 

@@ -11,12 +11,13 @@ export const createSkillTemplateFragment: WebviewFragment = {
         <div class="settings-dialog-body">
           <p id="createSkillDialogStatus" class="settings-dialog-desc" data-i18n="createSkillDialogDesc">创建 .agents/skills/&lt;name&gt;/SKILL.md 待确认修改。</p>
           <label class="settings-field">
-            <span class="settings-field-label" data-i18n="createSkillNameLabel">Skill name</span>
+            <span class="settings-field-label" data-i18n="createSkillNameLabel">Skill 名称</span>
             <input id="createSkillNameInput" class="settings-input" type="text" autocomplete="off" />
           </label>
           <label class="settings-field">
-            <span class="settings-field-label" data-i18n="createSkillDescriptionLabel">Description</span>
+            <span class="settings-field-label" data-i18n="createSkillDescriptionLabel">需求描述</span>
             <textarea id="createSkillDescriptionInput" class="settings-input settings-textarea" rows="4"></textarea>
+            <span class="settings-dialog-desc" data-i18n="createSkillDescriptionHint">写下尽可能详细的需求：要完成什么、输入输出、步骤和约束。使用模型补全后，这里会被改写为 64 个字符以内的极简描述。</span>
           </label>
           <label class="settings-field settings-toggle-field">
             <span class="settings-toggle-copy">
@@ -42,7 +43,7 @@ export const createSkillTemplateFragment: WebviewFragment = {
             <textarea id="createSkillMarkdownPreview" class="settings-input settings-textarea" rows="8" spellcheck="false"></textarea>
           </label>
           <label class="settings-field">
-            <span class="settings-field-label" data-i18n="createSkillOpenAiYamlPreviewLabel">agents/openai.yaml 草案</span>
+            <span class="settings-field-label" data-i18n="createSkillOpenAiYamlPreviewLabel">openai.yaml 草案</span>
             <textarea id="createSkillOpenAiYamlPreview" class="settings-input settings-textarea" rows="3" spellcheck="false"></textarea>
           </label>
         </div>
