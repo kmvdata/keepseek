@@ -87,7 +87,6 @@ export const commandMenuImplementationFragment: WebviewFragment = {
         if (!commandMenu || !commandMenuButton) { return; }
         commandMenuOpen = false;
         commandModelListOpen = false;
-        commandSkillListOpen = false;
         commandMenu.classList.add('hidden');
         commandMenuButton.classList.remove('is-active');
         commandMenuButton.setAttribute('aria-expanded', 'false');
@@ -120,11 +119,6 @@ export const commandMenuImplementationFragment: WebviewFragment = {
             openCommandModelListAndFocus();
             return;
           }
-          if (target === commandSkillsMainButton || target === commandSkillsButton) {
-            event.preventDefault();
-            openCommandSkillListAndFocus();
-            return;
-          }
         }
 
         if (event.key === 'ArrowLeft') {
@@ -133,17 +127,6 @@ export const commandMenuImplementationFragment: WebviewFragment = {
             commandModelListOpen = false;
             renderCommandMenu();
             if (commandModelSwitch) { commandModelSwitch.focus(); }
-            return;
-          }
-          if (commandSkillListOpen && commandSkillList && (commandSkillList.contains(target) || target === commandSkillsMainButton || target === commandSkillsButton || target === commandCreateSkillButton)) {
-            event.preventDefault();
-            commandSkillListOpen = false;
-            renderCommandMenu();
-            if (commandSkillsMainButton) {
-              commandSkillsMainButton.focus();
-            } else if (commandSkillsButton) {
-              commandSkillsButton.focus();
-            }
             return;
           }
         }
@@ -176,18 +159,8 @@ export const commandMenuImplementationFragment: WebviewFragment = {
       function openCommandModelListAndFocus() {
         if (!commandModelSwitch || isModelSelectionLocked()) { return; }
         commandModelListOpen = true;
-        commandSkillListOpen = false;
         renderCommandMenu();
         focusFirstCommandMenuControl(commandModelList);
-      }
-
-      function openCommandSkillListAndFocus() {
-        if ((!commandSkillsMainButton && !commandSkillsButton) || !canChangeContext()) { return; }
-        commandSkillListOpen = true;
-        commandModelListOpen = false;
-        vscode.postMessage({ type: 'requestSkills' });
-        renderCommandMenu();
-        focusFirstCommandMenuControl(commandSkillList);
       }
 
       function isCommandMenuNativeNavigationTarget(target) {
@@ -263,9 +236,6 @@ export const commandMenuRenderFragment: WebviewFragment = {
         commandMenu.classList.toggle('allows-model-selection', Boolean(state.isBusy && !isModelSelectionLocked()));
         renderCommandModel();
         renderCompressionThreshold();
-        renderCommandSkillFilter();
-        renderCommandSkills();
-        renderCreateSkillCommand();
         renderBackgroundRunCommand();
         renderEffort();
       }

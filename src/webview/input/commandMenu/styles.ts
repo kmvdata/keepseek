@@ -25,7 +25,6 @@ export const commandMenuReadonlyStylesFragment: WebviewFragment = {
     }
 
     .command-menu.is-readonly .command-row,
-    .command-menu.is-readonly .command-skill-create-button,
     .command-menu.is-readonly .command-control-row,
     .command-menu.is-readonly .command-model-option,
     .command-menu.is-readonly .command-subagent-profile-model-button,
@@ -36,8 +35,6 @@ export const commandMenuReadonlyStylesFragment: WebviewFragment = {
     .command-menu.is-readonly .command-row:hover,
     .command-menu.is-readonly .command-row:focus-visible,
     .command-menu.is-readonly .command-row[aria-expanded="true"],
-    .command-menu.is-readonly .command-skill-create-button:hover,
-    .command-menu.is-readonly .command-skill-create-button:focus-visible,
     .command-menu.is-readonly .command-control-row:hover,
     .command-menu.is-readonly .command-control-row:focus-within,
     .command-menu.is-readonly .command-model-option:hover,
@@ -190,139 +187,6 @@ export const commandMenuStylesFragment: WebviewFragment = {
       text-align: right;
     }
 
-    .command-skills-row {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) auto;
-      align-items: center;
-      gap: 10px;
-      width: 100%;
-      min-height: 38px;
-      padding: 6px 8px;
-      border-radius: 6px;
-      min-width: 0;
-    }
-
-    .command-skills-row:focus-within {
-      color: var(--vscode-quickInputList-focusForeground, var(--vscode-foreground));
-      background: var(--vscode-quickInputList-focusBackground, var(--vscode-list-hoverBackground));
-    }
-
-    .command-skills-main-button {
-      display: flex;
-      align-self: stretch;
-      align-items: center;
-      min-width: 0;
-      padding: 0;
-      border: none;
-      color: inherit;
-      background: transparent;
-      text-align: left;
-    }
-
-    .command-skills-main-button:hover:not(:disabled),
-    .command-skills-main-button:focus-visible:not(:disabled) {
-      color: var(--vscode-quickInputList-focusForeground, var(--vscode-foreground));
-      background: transparent;
-      outline: none;
-    }
-
-    .command-skills-actions {
-      display: inline-flex;
-      align-items: center;
-      justify-content: flex-end;
-      gap: 2px;
-    }
-
-    .command-skill-filter-control {
-      display: inline-flex;
-      align-items: center;
-      justify-content: flex-end;
-      max-width: 26px;
-      overflow: hidden;
-      transition: max-width 140ms ease;
-    }
-
-    .command-skill-filter-control.is-open {
-      max-width: calc(clamp(88px, 34vw, 140px) + 28px);
-    }
-
-    .command-skill-filter-input {
-      flex: 0 0 auto;
-      width: 0;
-      min-width: 0;
-      height: 24px;
-      min-height: 24px;
-      margin: 0;
-      padding: 0;
-      border: 0 solid transparent;
-      border-radius: 4px;
-      opacity: 0;
-      color: var(--vscode-input-foreground);
-      background: var(--vscode-input-background);
-      font-size: 11px;
-      line-height: 22px;
-      pointer-events: none;
-      transform: translateX(4px);
-      transition: width 140ms ease, padding 140ms ease, opacity 100ms ease, transform 140ms ease;
-    }
-
-    .command-skill-filter-control.is-open .command-skill-filter-input {
-      width: clamp(88px, 34vw, 140px);
-      margin-right: 2px;
-      padding: 1px 6px;
-      border-width: 1px;
-      border-color: var(--vscode-input-border, transparent);
-      opacity: 1;
-      pointer-events: auto;
-      transform: translateX(0);
-    }
-
-    .command-skill-filter-input:focus {
-      border-color: var(--vscode-focusBorder);
-      outline: 1px solid var(--vscode-focusBorder);
-      outline-offset: -1px;
-    }
-
-    .command-skill-filter-button[aria-expanded="true"] {
-      color: var(--vscode-textLink-foreground, var(--vscode-foreground));
-    }
-
-    .command-skill-icon-button {
-      display: inline-flex;
-      flex: 0 0 26px;
-      align-items: center;
-      justify-content: center;
-      width: 26px;
-      height: 26px;
-      padding: 0;
-      border: none;
-      border-radius: 5px;
-      color: var(--vscode-descriptionForeground);
-      background: transparent;
-      cursor: pointer;
-    }
-
-    .command-skill-icon-button:hover:not(:disabled),
-    .command-skill-icon-button:focus-visible:not(:disabled) {
-      color: var(--vscode-quickInputList-focusForeground, var(--vscode-foreground));
-      background: var(--vscode-toolbar-hoverBackground, var(--vscode-list-hoverBackground));
-      outline: none;
-    }
-
-    .command-skills-chevron {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      width: 14px;
-      height: 14px;
-      color: var(--vscode-descriptionForeground);
-      transition: transform 120ms ease;
-    }
-
-    .command-skills-toggle-button[aria-expanded="true"] .command-skills-chevron {
-      transform: rotate(90deg);
-    }
-
     .command-model-current {
       display: inline-flex;
       align-items: center;
@@ -473,89 +337,6 @@ export const commandMenuStylesFragment: WebviewFragment = {
       object-fit: contain;
       pointer-events: none;
       user-select: none;
-    }
-
-    .command-skill-list {
-      display: grid;
-      gap: 3px;
-      padding: 2px 0 4px 10px;
-    }
-
-    .command-skill-item {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr);
-      gap: 5px;
-      padding: 6px 8px;
-      border-radius: 6px;
-      background: transparent;
-    }
-
-    .command-skill-item.is-disabled {
-      opacity: 0.72;
-    }
-
-    .command-skill-item:focus-within {
-      background: var(--vscode-list-hoverBackground, transparent);
-    }
-
-    .command-skill-main {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) auto;
-      gap: 8px;
-      width: 100%;
-      min-height: 30px;
-      padding: 0;
-      border: none;
-      background: transparent;
-      color: var(--vscode-foreground);
-      text-align: left;
-    }
-
-    .command-skill-main:hover,
-    .command-skill-main:focus-within {
-      color: var(--vscode-quickInputList-focusForeground, var(--vscode-foreground));
-      background: transparent;
-      outline: none;
-    }
-
-    .command-skill-name,
-    .command-skill-description,
-    .command-skill-meta {
-      min-width: 0;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-
-    .command-skill-name {
-      font-size: 12px;
-      font-weight: 650;
-      line-height: 1.3;
-    }
-
-    .command-skill-description,
-    .command-skill-meta,
-    .command-plugin-capability {
-      color: var(--vscode-descriptionForeground);
-      font-size: 11px;
-      line-height: 1.25;
-    }
-
-    .command-plugin-capability {
-      overflow-wrap: anywhere;
-    }
-
-    .command-skill-checkbox {
-      flex: 0 0 auto;
-      width: 16px;
-      height: 16px;
-      margin: 0;
-      accent-color: var(--vscode-focusBorder);
-      cursor: pointer;
-    }
-
-    .command-skill-checkbox:disabled {
-      cursor: default;
     }
 
     .command-model-option {

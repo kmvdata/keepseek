@@ -147,7 +147,7 @@ export async function requestOneShotText(input: OneShotTextRequestInput): Promis
     // endpoint. Compatible gateways retain their existing text contract.
     cacheControl: isTitle && isOfficialAnthropicSource(input.sourceConfig) ? { type: 'ephemeral' } : undefined,
     // Only the approval-review prompt asks for JSON. Skill drafts follow the
-    // bundled gen-skill Skill's plain-text delimiter contract.
+    // bundled create-skill Skill's plain-text delimiter contract.
     jsonObject: input.purpose === 'approval_review' && isOfficialDeepSeekSource(input.sourceConfig)
   });
   // Use the same admission estimator/calibration as all other Provider requests,

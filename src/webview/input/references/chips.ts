@@ -3,7 +3,6 @@ import type { WebviewFragment } from '../composition';
 export const referenceButtonDeclarationFragment: WebviewFragment = {
   id: 'references.button-declaration',
   source: `
-      var referenceMenuButton = document.getElementById('referenceMenuButton');
 `.slice(1)
 };
 

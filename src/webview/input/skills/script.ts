@@ -309,6 +309,33 @@ export const skillsImplementationFragment: WebviewFragment = {
         });
       }
 
+      function pickShortDescription(meta, locale) {
+        var normalized = String(locale || '').trim().toLowerCase();
+        if (!meta || typeof meta !== 'object') { return ''; }
+        var zh = typeof meta.zh === 'string' ? meta.zh : '';
+        var en = typeof meta.en === 'string' ? meta.en : '';
+        var fallback = typeof meta['default'] === 'string' ? meta['default'] : '';
+        if (normalized === 'zh' || normalized.indexOf('zh-') === 0 || normalized.indexOf('zh_') === 0) {
+          return zh || fallback;
+        }
+        return en || fallback;
+      }
+
+      // The Skill list promotes interface.display_name as the title (single value,
+      // never localized) and this localized short_description as the grey hint.
+      function getSkillListTitle(skill) {
+        var name = String(skill && skill.interface && skill.interface.display_name || '').trim();
+        return name || getSkillMentionName(skill);
+      }
+
+      function getSkillListHint(skill) {
+        var localized = pickShortDescription(skill && skill.shortDescription, getLanguage());
+        if (localized) { return localized; }
+        var single = String(skill && skill.interface && skill.interface.short_description || '').trim();
+        if (single) { return single; }
+        return String(skill && skill.description || '').trim();
+      }
+
       function getSkillMentionName(skill) {
         var qualifiedName = getPluginSkillMentionName(skill);
         if (qualifiedName) { return qualifiedName; }
@@ -360,12 +387,22 @@ export const skillsImplementationFragment: WebviewFragment = {
         return skillUri;
       }
 
+      function getSkillOriginGroup(skill) {
+        if (!skill) { return 'workspace'; }
+        if (skill.source === 'builtin') { return 'builtin'; }
+        if (skill.source === 'workspace' || skill.source === 'agentsWorkspace') { return 'workspace'; }
+        if (skill.source === 'user' || skill.source === 'agentsUser' || skill.source === 'admin') { return 'system'; }
+        return 'workspace';
+      }
+
       function getSkillSourceGroupLabel(skill) {
-        if (isGenPromptSkill(skill)) return t('genPromptOrigin');
+        var group = getSkillOriginGroup(skill);
+        if (group === 'builtin') { return t('skillOriginBuiltin'); }
+        if (group === 'system') { return t('skillOriginSystem'); }
         if (skill && skill.plugin) {
           return formatPluginSkillOrigin(skill.plugin);
         }
-        return String(skill && skill.sourceLabel || skill && skill.source || t('skillsTitle')).trim() || t('skillsTitle');
+        return t('skillOriginWorkspace');
       }
 
       function formatPluginSkillOrigin(plugin) {

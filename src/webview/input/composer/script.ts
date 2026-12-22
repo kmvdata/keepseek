@@ -94,7 +94,6 @@ export const composerRenderFragment: WebviewFragment = {
         renderContextProgress();
         renderCommandMenu();
         renderComposerApprovalMode();
-        renderReferenceMenuButton();
         if (referenceMenuOpen && referenceMenuSource === 'skill') {
           renderReferenceMenu();
         }
@@ -133,13 +132,8 @@ export const composerRenderFragment: WebviewFragment = {
       }
 
       function renderReferenceMenuButton() {
-        if (!referenceMenuButton) { return; }
-        var busy = !canChangeContext();
-        referenceMenuButton.disabled = busy;
-        referenceMenuButton.title = busy ? t('referenceFileDisabledWhileBusy') : t('referenceFileTitle');
-        referenceMenuButton.setAttribute('aria-disabled', busy ? 'true' : 'false');
-        referenceMenuButton.setAttribute('aria-label', busy ? t('referenceFileDisabledWhileBusy') : t('referenceFile'));
       }
+
 
       function renderSendButton(isEmpty) {
         if (!sendButton) { return; }

@@ -11,8 +11,17 @@ export interface ParsedSkillFrontmatter {
   canDelegate?: boolean;
   resultMaxChars?: number;
 }
+export interface LocalizedShortDescription {
+  default: string;
+  zh?: string;
+  en?: string;
+}
 export interface SkillMetadata {
   interface?: Record<string, string>;
+  /** Localized interface.short_description; display_name stays single-valued. */
+  shortDescription?: LocalizedShortDescription;
+  /** Localized interface.default_prompt; zh supplies the Chinese default prompt. */
+  defaultPrompt?: LocalizedShortDescription;
   dependencies: Array<{ type: string; value: string; description?: string }>;
 }
 function object(value: unknown, field: string): Record<string, unknown> {
@@ -75,6 +84,20 @@ export function parseSkillMetadata(text?: string): SkillMetadata {
     result.interface = {};
     for (const key of ['display_name', 'short_description', 'icon_small', 'icon_large', 'brand_color', 'default_prompt']) {
       if (fields[key] !== undefined) result.interface[key] = requiredText(fields[key], `interface.${key}`, 4096);
+    }
+    // Only the hint is localized; an older file without `_zh`/`_en` keeps working
+    // and falls back to the default `short_description`.
+    const fallback = result.interface.short_description;
+    const zh = fields.short_description_zh === undefined ? undefined : requiredText(fields.short_description_zh, 'interface.short_description_zh', 4096);
+    const en = fields.short_description_en === undefined ? undefined : requiredText(fields.short_description_en, 'interface.short_description_en', 4096);
+    if (fallback !== undefined || zh !== undefined || en !== undefined) {
+      result.shortDescription = {
+        default: fallback ?? zh ?? en ?? '',
+        ...(zh !== undefined ? { zh } : {}),
+        ...(en !== undefined ? { en } : {})
+      };
+      if (zh !== undefined) result.interface.short_description_zh = zh;
+      if (en !== undefined) result.interface.short_description_en = en;
     }
   }
   if (raw.dependencies !== undefined) {

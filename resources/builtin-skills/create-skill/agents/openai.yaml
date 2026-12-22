@@ -1,0 +1,5 @@
+interface:
+  display_name: "create-skill"
+  short_description: "Generate a SKILL.md and a compliant agents/openai.yaml from a one-line user requirement."
+  short_description_zh: "根据用户的一句话需求，生成一份可直接使用的 SKILL.md 正文和一份合规的 agents/openai.yaml。"
+  default_prompt: "Use $create-skill to generate a SKILL.md and agents/openai.yaml from this requirement."

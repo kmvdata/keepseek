@@ -160,7 +160,7 @@ export class SkillDiscovery {
     const manifest: SkillManifest = {
       id: base.source === 'builtin' && base.builtinName ? builtinSkillIdForName(base.builtinName) : plugin ? `codexPlugin:${encodeURIComponent(plugin.id)}:${encodeURIComponent(relativeSkill!)}` : createSkillId(base.source, rootUri),
       name: path.basename(rootUri.fsPath), description: '', source: base.source,
-      sourceLabel: base.source === 'builtin' ? 'KeepSeek' : plugin ? `${plugin.name} · ${plugin.version} · ${plugin.marketplace}` : rootUri.fsPath,
+      sourceLabel: base.source === 'builtin' ? 'Built-in' : plugin ? `${plugin.name} · ${plugin.version} · ${plugin.marketplace}` : rootUri.fsPath,
       pluginInstallation: plugin, rootUri, skillUri, enabled: false,
       hasReferences: false, hasAssets: false, hasScripts: false, readBoundaryUri: base.boundary.toString() };
     try {
@@ -176,7 +176,7 @@ export class SkillDiscovery {
         throw new Error('Invalid built-in Skill identity or policy / 内置 Skill 身份或策略无效');
       }
       Object.assign(manifest, { name: parsed.name, description: parsed.description, enabled: true,
-        interface: metadata.interface, dependencies: metadata.dependencies,
+        interface: metadata.interface, shortDescription: metadata.shortDescription, dependencies: metadata.dependencies,
         documentHash: createHash('sha256').update(content).digest('hex'),
         metadataHash: createHash('sha256').update(metadataText ?? '').digest('hex'),
         contentFingerprint: createHash('sha256').update(content).update('\0').update(metadataText ?? '').update(config.fingerprint).digest('hex') });

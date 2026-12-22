@@ -1,9 +1,9 @@
 ---
-name: gen-skill
+name: create-skill
 description: 根据用户的一句话需求，生成一份可直接使用的 SKILL.md 正文和一份合规的 agents/openai.yaml。当用户需要创建新技能、或需要补全技能草案时使用。
 ---
 
-# Skill 生成器（gen-skill）
+# Skill 创建器（create-skill）
 
 ## 目标
 根据用户提供的 Skill 名称和需求描述，输出三部分内容：一份可直接作为 `SKILL.md` 使用的 Markdown（包含 YAML frontmatter 与正文），一份可写入 `agents/openai.yaml` 的 YAML 配置，以及一句不超过 64 个字符的极简描述。
@@ -41,11 +41,13 @@ description: 根据用户的一句话需求，生成一份可直接使用的 SKI
 interface:
   display_name: "<简洁的中文展示名称>"
   short_description: "<25–64 个字符，说明用户能得到什么>"
+  short_description_zh: "<25–64 个字符的中文 hint，可与 short_description 同文>"
   default_prompt: "请使用 $<skill_name> <一句默认使用场景的提示>"
 ```
 
 - `default_prompt` 必须包含 `$<skill_name>`。
 - `short_description` 控制在 25–64 个字符。
+- `short_description_zh` 提供 Skill 列表的中文 hint；`display_name` 和 `default_prompt` 不加语言后缀，所有语言显示同一个值。
 - YAML 字符串值使用双引号。
 - 不要编造不存在的图标路径、依赖或 MCP 依赖。
 - 只有用户明确提供了文件路径或工具依赖时，才允许生成对应的 `dependencies` 字段。

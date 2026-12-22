@@ -5,10 +5,10 @@ import { test } from 'node:test';
 import './registerVscodeStub';
 import * as vscode from 'vscode';
 import { loadSharedCodexConfig } from '../src/context/sharedCodexConfig';
-import { loadGenSkillInstructions } from '../src/skills/builtinSkillInstructions';
+import { loadCreateSkillInstructions } from '../src/skills/builtinSkillInstructions';
 import { SkillDiscovery } from '../src/skills/skillDiscovery';
 import { buildSkillDraftUserPrompt, parseSkillDraftModelOutput } from '../src/skills/skillDraftGenerator';
-import { BUILTIN_GEN_SKILL_ID } from '../src/skills/skillTypes';
+import { BUILTIN_CREATE_SKILL_ID } from '../src/skills/skillTypes';
 
 const repositoryRoot = path.resolve(__dirname, '..', '..');
 
@@ -43,7 +43,7 @@ const completeOutput = [
   '---END---'
 ].join('\n');
 
-test('gen-skill delimited output becomes two validated drafts', () => {
+test('create-skill delimited output becomes two validated drafts', () => {
   const parsed = parseSkillDraftModelOutput(completeOutput, { name: 'wechat-format', language: 'zh-CN' });
   assert.equal(parsed.warning, undefined);
   assert.equal(parsed.name, 'wechat-format');
@@ -95,8 +95,8 @@ test('incomplete or malformed output keeps the raw content and reports a warning
   assert.match(forbidden.openaiYaml, /allow_implicit_invocation/u);
 });
 
-test('the bundled gen-skill instructions load from the packaged Skill file', async () => {
-  const body = await loadGenSkillInstructions(vscode.Uri.file(repositoryRoot));
+test('the bundled create-skill instructions load from the packaged Skill file', async () => {
+  const body = await loadCreateSkillInstructions(vscode.Uri.file(repositoryRoot));
   assert.match(body, /## 目标/u);
   assert.match(body, /## 执行步骤/u);
   assert.match(body, /## 约束/u);
@@ -109,8 +109,8 @@ test('the bundled gen-skill instructions load from the packaged Skill file', asy
   assert.match(userPrompt, /排版公众号/u);
 });
 
-test('gen-skill is discovered as a built-in Skill next to gen-prompt', async () => {
-  const codexHome = await import('node:fs/promises').then((fs) => fs.mkdtemp(path.join(os.tmpdir(), 'keepseek-genskill-')));
+test('create-skill is discovered as a built-in Skill next to gen-prompt', async () => {
+  const codexHome = await import('node:fs/promises').then((fs) => fs.mkdtemp(path.join(os.tmpdir(), 'keepseek-createskill-')));
   try {
     const config = await loadSharedCodexConfig({ folders: [], codexHome: vscode.Uri.file(codexHome) });
     const discovery = new SkillDiscovery({
@@ -119,13 +119,13 @@ test('gen-skill is discovered as a built-in Skill next to gen-prompt', async () 
       includeUserSkills: false
     });
     const manifests = await discovery.discover(config);
-    const genSkill = manifests.find((manifest) => manifest.id === BUILTIN_GEN_SKILL_ID);
-    assert.ok(genSkill, 'gen-skill built-in manifest exists');
-    assert.equal(genSkill.source, 'builtin');
-    assert.equal(genSkill.name, 'gen-skill');
-    assert.equal(genSkill.enabled, true);
-    assert.equal(genSkill.unavailableReason, undefined);
-    assert.equal(genSkill.skillUri.fsPath, path.join(repositoryRoot, 'resources', 'builtin-skills', 'gen-skill', 'SKILL.md'));
+    const createSkill = manifests.find((manifest) => manifest.id === BUILTIN_CREATE_SKILL_ID);
+    assert.ok(createSkill, 'create-skill built-in manifest exists');
+    assert.equal(createSkill.source, 'builtin');
+    assert.equal(createSkill.name, 'create-skill');
+    assert.equal(createSkill.enabled, true);
+    assert.equal(createSkill.unavailableReason, undefined);
+    assert.equal(createSkill.skillUri.fsPath, path.join(repositoryRoot, 'resources', 'builtin-skills', 'create-skill', 'SKILL.md'));
   } finally {
     await import('node:fs/promises').then((fs) => fs.rm(codexHome, { recursive: true, force: true }));
   }

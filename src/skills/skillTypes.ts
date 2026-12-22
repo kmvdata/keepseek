@@ -2,8 +2,9 @@ import * as vscode from 'vscode';
 import type { ActivatedSkill, SkillSource } from '../shared/types';
 import type { CodexPluginInstallation } from './codexPluginDiscovery';
 import type { CodexPluginCapability } from './codexPluginResources';
+import type { LocalizedShortDescription } from './skillMetadata';
 
-export { type ActivatedSkill, type SkillSource };
+export { type ActivatedSkill, type SkillSource, type LocalizedShortDescription };
 
 export interface SkillManifest {
   id: string;
@@ -27,6 +28,8 @@ export interface SkillManifest {
     resultMaxChars?: number;
   };
   interface?: Record<string, string>;
+  /** Localized hint for the Skill list; display_name/default_prompt stay single-valued. */
+  shortDescription?: LocalizedShortDescription;
   dependencies?: Array<{ type: string; value: string; description?: string }>;
   policySource?: string;
   unavailableReason?: string;
@@ -59,6 +62,7 @@ export interface SkillManifestView {
   runAs?: 'subagent';
   subagentProfile?: SkillManifest['subagentProfile'];
   interface?: Record<string, string>;
+  shortDescription?: LocalizedShortDescription;
   dependencies?: Array<{ type: string; value: string; description?: string }>;
   policySource?: string;
   unavailableReason?: string;
@@ -90,9 +94,9 @@ export interface SkillStateView {
 export const SKILL_FILE_NAME = 'SKILL.md';
 export const BUILTIN_GEN_PROMPT_NAME = 'gen-prompt';
 export const BUILTIN_GEN_PROMPT_ID = 'builtin:gen-prompt';
-export const BUILTIN_GEN_SKILL_NAME = 'gen-skill';
-export const BUILTIN_GEN_SKILL_ID = 'builtin:gen-skill';
-export const BUILTIN_SKILL_NAMES = [BUILTIN_GEN_PROMPT_NAME, BUILTIN_GEN_SKILL_NAME] as const;
+export const BUILTIN_CREATE_SKILL_NAME = 'create-skill';
+export const BUILTIN_CREATE_SKILL_ID = 'builtin:create-skill';
+export const BUILTIN_SKILL_NAMES = [BUILTIN_GEN_PROMPT_NAME, BUILTIN_CREATE_SKILL_NAME] as const;
 
 export function builtinSkillIdForName(name: string): string {
   return `builtin:${name}`;
@@ -106,8 +110,8 @@ export function isBuiltinGenPrompt(skill: Pick<SkillManifest, 'id' | 'source'>):
   return skill.source === 'builtin' && skill.id === BUILTIN_GEN_PROMPT_ID;
 }
 
-export function isBuiltinGenSkill(skill: Pick<SkillManifest, 'id' | 'source'>): boolean {
-  return skill.source === 'builtin' && skill.id === BUILTIN_GEN_SKILL_ID;
+export function isBuiltinCreateSkill(skill: Pick<SkillManifest, 'id' | 'source'>): boolean {
+  return skill.source === 'builtin' && skill.id === BUILTIN_CREATE_SKILL_ID;
 }
 
 export function createSkillId(source: SkillSource, rootUri: vscode.Uri): string {
@@ -155,6 +159,7 @@ export function toSkillManifestView(
       ? { ...manifest.subagentProfile, tools: manifest.subagentProfile.tools ? [...manifest.subagentProfile.tools] : undefined }
       : undefined,
     interface: manifest.interface,
+    shortDescription: manifest.shortDescription,
     dependencies: manifest.dependencies,
     policySource: manifest.policySource,
     unavailableReason: manifest.unavailableReason,

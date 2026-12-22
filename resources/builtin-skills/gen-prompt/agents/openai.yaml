@@ -1,1 +1,5 @@
-{}
+interface:
+  display_name: "gen-prompt"
+  short_description: "Turn a rough one-line requirement into a prompt the model can act on immediately."
+  short_description_zh: "把一句粗糙的需求扩写成模型可直接执行的高质量提示词，并补齐约束与输出格式。"
+  default_prompt: "Use $gen-prompt to turn this rough requirement into an executable prompt."

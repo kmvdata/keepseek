@@ -41,9 +41,6 @@ export const modelSelectorBindingsFragment: WebviewFragment = {
             return;
           }
           commandModelListOpen = !commandModelListOpen;
-          if (commandModelListOpen) {
-            commandSkillListOpen = false;
-          }
           renderCommandMenu();
         });
       }

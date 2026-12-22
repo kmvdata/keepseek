@@ -9,7 +9,7 @@ import { parseSkillFrontmatter, parseSkillMetadata } from './skillMetadata';
 export const SKILL_DRAFT_DESCRIPTION_MAX_CHARS = 64;
 
 /** How a model response is split into the two editable drafts. The bundled
- * gen-skill Skill owns the generation rules; this module only transports and
+ * create-skill Skill owns the generation rules; this module only transports and
  * validates what it returns. */
 export type SkillDraftWarning = 'incomplete_format' | 'invalid_format';
 
@@ -107,7 +107,8 @@ function resolveSkillDraftDescription(explicit: string, skillMarkdown: string, o
     if (fallback) return fallback;
   } catch { /* an incomplete draft still exposes the short description below */ }
   try {
-    const fallback = normalizeSkillDraftDescription(parseSkillMetadata(openaiYaml).interface?.short_description ?? '');
+    const description = parseSkillMetadata(openaiYaml);
+    const fallback = normalizeSkillDraftDescription(description.shortDescription?.default ?? description.interface?.short_description ?? '');
     if (fallback) return fallback;
   } catch { /* the user can still edit the raw draft */ }
   return '';

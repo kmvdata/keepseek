@@ -226,7 +226,7 @@ import {
 import { SkillDiscovery } from '../skills/skillDiscovery';
 import { SkillStore, type PluginSkillToolContext } from '../skills/skillStore';
 import { normalizeSkillName, SkillCreator } from '../skills/skillCreator';
-import { loadGenSkillInstructions } from '../skills/builtinSkillInstructions';
+import { loadCreateSkillInstructions } from '../skills/builtinSkillInstructions';
 import { buildSkillDraftUserPrompt, parseSkillDraftModelOutput } from '../skills/skillDraftGenerator';
 import { requestOneShotText } from '../agent/oneShotTextRequest';
 import {
@@ -5813,10 +5813,10 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       // frontmatter name agrees with the directory the host will create.
       const rawName = String(message.name ?? '').trim();
       const requestedName = rawName ? normalizeSkillName(rawName, this.language) : '';
-      // The bundled gen-skill Skill owns the generation rules. Read its current
+      // The bundled create-skill Skill owns the generation rules. Read its current
       // SKILL.md body on every request so editing that file changes the draft
       // contract without touching interface code.
-      const systemPrompt = await loadGenSkillInstructions(this.extensionUri).catch(() => {
+      const systemPrompt = await loadCreateSkillInstructions(this.extensionUri).catch(() => {
         throw new Error(this.t('skillDraftInstructionsUnavailable'));
       });
       const text = await requestOneShotText({

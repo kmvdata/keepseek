@@ -27,23 +27,6 @@ export const referenceMenuStateFragment: WebviewFragment = {
 export const referenceMenuButtonBindingsFragment: WebviewFragment = {
   id: 'references.menu.button-bindings',
   source: `
-      if (referenceMenuButton) {
-        referenceMenuButton.addEventListener('mousedown', function(event) {
-          event.preventDefault();
-          savePromptSelection();
-        });
-
-        referenceMenuButton.addEventListener('click', function(event) {
-          event.preventDefault();
-          event.stopPropagation();
-          if (referenceMenuOpen) {
-            closeReferenceMenu(true);
-            return;
-          }
-          openReferenceMenuFromButton();
-        });
-      }
-
 `.slice(1)
 };
 
@@ -96,7 +79,7 @@ export const referenceMenuDismissBindingFragment: WebviewFragment = {
         if (!referenceMenuOpen) { return; }
         var target = event.target instanceof Element ? event.target : null;
         if (!target) { return; }
-        if ((referenceMenu && referenceMenu.contains(target)) || (referenceMenuButton && referenceMenuButton.contains(target)) || promptInput.contains(target)) {
+        if ((referenceMenu && referenceMenu.contains(target)) || promptInput.contains(target)) {
           return;
         }
         closeReferenceMenu(false);
@@ -162,10 +145,6 @@ export const referenceMenuImplementationFragment: WebviewFragment = {
         referenceMenuOpen = true;
         referenceMenuSource = source || referenceMenuSource || 'mention';
         referenceMenu.classList.remove('hidden');
-        if (referenceMenuButton) {
-          referenceMenuButton.classList.toggle('is-active', referenceMenuSource !== 'skill');
-          referenceMenuButton.setAttribute('aria-expanded', 'true');
-        }
         promptInput.setAttribute('aria-controls', 'referenceMenu');
         if (referenceMenuSource === 'skill') {
           vscode.postMessage({ type: 'requestSkills' });
@@ -192,10 +171,6 @@ export const referenceMenuImplementationFragment: WebviewFragment = {
         activeReferenceIndex = 0;
         referenceMenu.classList.add('hidden');
         referenceMenu.innerHTML = '';
-        if (referenceMenuButton) {
-          referenceMenuButton.classList.remove('is-active');
-          referenceMenuButton.setAttribute('aria-expanded', 'false');
-        }
         promptInput.removeAttribute('aria-controls');
         promptInput.removeAttribute('aria-activedescendant');
         if (restoreFocus) {
@@ -297,15 +272,22 @@ export const referenceMenuImplementationFragment: WebviewFragment = {
       }
 
       function appendSkillReferenceMenuEntries(list, entries) {
-        var previousGroup = '';
-        for (var i = 0; i < entries.length; i++) {
-          var entry = entries[i];
-          var group = entry.kind === 'skill' ? getSkillSourceGroupLabel(entry.skill) : '';
-          if (group && group !== previousGroup) {
-            previousGroup = group;
-            list.append(createReferenceMenuGroupLabel(group));
+        var groupOrder = ['builtin', 'system', 'workspace'];
+        for (var g = 0; g < groupOrder.length; g++) {
+          var groupKey = groupOrder[g];
+          var groupEntries = [];
+          for (var i = 0; i < entries.length; i++) {
+            var entry = entries[i];
+            if (entry.kind !== 'skill') { continue; }
+            if (getSkillOriginGroup(entry.skill) === groupKey) {
+              groupEntries.push({ entry: entry, index: i });
+            }
           }
-          list.append(createReferenceMenuEntryButton(entry, i));
+          if (!groupEntries.length) { continue; }
+          list.append(createReferenceMenuGroupLabel(getSkillSourceGroupLabel(groupEntries[0].entry.skill)));
+          for (var j = 0; j < groupEntries.length; j++) {
+            list.append(createReferenceMenuEntryButton(groupEntries[j].entry, groupEntries[j].index));
+          }
         }
       }
 
@@ -420,12 +402,12 @@ export const referenceMenuImplementationFragment: WebviewFragment = {
 
         var name = document.createElement('span');
         name.className = 'reference-menu-item-name';
-        name.textContent = getSkillMentionName(skill);
+        name.textContent = getSkillListTitle(skill);
         name.title = name.textContent;
 
         var pathLabel = document.createElement('span');
         pathLabel.className = 'reference-menu-item-path';
-        pathLabel.textContent = skill.description || getSkillPath(skill) || skill.sourceLabel || skill.source || '';
+        pathLabel.textContent = getSkillListHint(skill) || getSkillPath(skill) || skill.sourceLabel || skill.source || '';
         pathLabel.title = pathLabel.textContent;
 
         body.append(name, pathLabel);
@@ -677,7 +659,6 @@ export const referenceMenuImplementationFragment: WebviewFragment = {
         closeReferenceMenu(true);
         setComposerStatus(reference.kind === 'directory' ? t('insertedDirectoryReference') : t('insertedFileReference'));
       }
-
       function insertSkillFromReferenceMenu(skill) {
         if (!skill || !skill.id) { return; }
         if (!skill.enabled || skill.unavailableReason) {

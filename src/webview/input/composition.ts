@@ -66,7 +66,6 @@ export const INPUT_SCRIPT_FRAGMENTS = [
   commandMenuScript.commandMenuStateFragment,
   composerApprovalMode.approvalModeStateFragment,
   commandModels.modelControlsStateFragment,
-  commandSkills.commandSkillsStateFragment,
   referenceMenu.referenceMenuStateFragment,
   commandAgentSettings.agentSettingsStateFragment,
   composerScript.composerIconStateFragment,
