@@ -226,7 +226,8 @@ import {
 import { SkillDiscovery } from '../skills/skillDiscovery';
 import { SkillStore, type PluginSkillToolContext } from '../skills/skillStore';
 import { normalizeSkillName, SkillCreator } from '../skills/skillCreator';
-import { buildSkillDraftUserPrompt, parseSkillDraftModelOutput, SKILL_DRAFT_SYSTEM_PROMPT } from '../skills/skillDraftGenerator';
+import { loadGenSkillInstructions } from '../skills/builtinSkillInstructions';
+import { buildSkillDraftUserPrompt, parseSkillDraftModelOutput } from '../skills/skillDraftGenerator';
 import { requestOneShotText } from '../agent/oneShotTextRequest';
 import {
   copySelectionTextWithClipboardRestore,
@@ -5812,10 +5813,16 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       // frontmatter name agrees with the directory the host will create.
       const rawName = String(message.name ?? '').trim();
       const requestedName = rawName ? normalizeSkillName(rawName, this.language) : '';
+      // The bundled gen-skill Skill owns the generation rules. Read its current
+      // SKILL.md body on every request so editing that file changes the draft
+      // contract without touching interface code.
+      const systemPrompt = await loadGenSkillInstructions(this.extensionUri).catch(() => {
+        throw new Error(this.t('skillDraftInstructionsUnavailable'));
+      });
       const text = await requestOneShotText({
         model, sourceConfig, language: this.language,
         purpose: 'skill_draft', requestId: `skill_draft_${requestId}`,
-        systemPrompt: SKILL_DRAFT_SYSTEM_PROMPT,
+        systemPrompt,
         userPrompt: buildSkillDraftUserPrompt({ name: requestedName, description, language: this.language }),
         maxOutputTokens: 3072, timeoutMs: getConfiguredModelRequestTimeoutMs(),
         globalStorageUri: this.globalStorageUri,
@@ -5826,7 +5833,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         type: 'skillDraftGenerated', requestId,
         name: parsed.name,
         skillMarkdown: parsed.skillMarkdown,
-        openaiYaml: parsed.openaiYaml
+        openaiYaml: parsed.openaiYaml,
+        ...(parsed.warning ? { warning: this.t('createSkillAutoFillIncomplete') } : {})
       });
     } catch (error) {
       this.postToWebview({ type: 'skillDraftGenerated', requestId, error: getErrorMessage(error) });

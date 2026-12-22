@@ -202,7 +202,7 @@ export const createSkillImplementationFragment: WebviewFragment = {
         if (createSkillOpenAiYamlPreview) {
           createSkillOpenAiYamlPreview.value = String(message.openaiYaml || '');
         }
-        setCreateSkillDialogStatus(t('createSkillAutoFillDone'));
+        setCreateSkillDialogStatus(message.warning ? String(message.warning) : t('createSkillAutoFillDone'));
       }
 
       function validateCreateSkillName(name) {

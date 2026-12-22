@@ -14,7 +14,9 @@ const requiredEntries = new Set([
   'extension/out/provider/KeepseekChatViewProvider.js',
   'extension/out/workspace/gitIgnore.js',
   'extension/resources/builtin-skills/gen-prompt/SKILL.md',
-  'extension/resources/builtin-skills/gen-prompt/agents/openai.yaml'
+  'extension/resources/builtin-skills/gen-prompt/agents/openai.yaml',
+  'extension/resources/builtin-skills/gen-skill/SKILL.md',
+  'extension/resources/builtin-skills/gen-skill/agents/openai.yaml'
 ]);
 
 for (const dependencyName of Object.keys(packageJson.dependencies || {})) {
@@ -89,7 +91,8 @@ if (problems.length) {
   process.exit(1);
 }
 
-for (const relative of ['resources/builtin-skills/gen-prompt/SKILL.md', 'resources/builtin-skills/gen-prompt/agents/openai.yaml']) {
+for (const relative of ['resources/builtin-skills/gen-prompt/SKILL.md', 'resources/builtin-skills/gen-prompt/agents/openai.yaml',
+  'resources/builtin-skills/gen-skill/SKILL.md', 'resources/builtin-skills/gen-skill/agents/openai.yaml']) {
   if (readZipEntry(vsixPath, 'extension/' + relative) !== fs.readFileSync(path.join(root, relative), 'utf8')) {
     throw new Error('Packaged built-in Skill differs from its source: ' + relative);
   }

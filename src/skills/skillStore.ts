@@ -13,7 +13,9 @@ import {
 } from './skillActivationResolver';
 import {
   BUILTIN_GEN_PROMPT_ID,
+  BUILTIN_GEN_SKILL_ID,
   isBuiltinGenPrompt,
+  isBuiltinSkill,
   toSkillManifestView,
   type ActivatedSkill,
   type SkillManifest,
@@ -159,7 +161,7 @@ export class SkillStore {
 
   public async setSkillWorkspaceDefault(id: string, enabled: boolean): Promise<boolean> {
     const manifest = this.getManifest(id);
-    if (!manifest || manifest.pluginInstallation || isBuiltinGenPrompt(manifest)) {
+    if (!manifest || manifest.pluginInstallation || isBuiltinSkill(manifest)) {
       return false;
     }
     const workspaceKey = this.getWorkspaceKey();
@@ -204,6 +206,9 @@ export class SkillStore {
       .map(skip => ({ id: skip.id, name: skip.name, error: this.getManifest(skip.id)?.unavailableReason ?? skip.reason }));
     if (input.explicitSkillIds?.includes(BUILTIN_GEN_PROMPT_ID) && !this.getManifest(BUILTIN_GEN_PROMPT_ID)) {
       failures.push({ id: BUILTIN_GEN_PROMPT_ID, name: 'gen-prompt', error: 'Built-in Skill unavailable / 内置 Skill 不可用' });
+    }
+    if (input.explicitSkillIds?.includes(BUILTIN_GEN_SKILL_ID) && !this.getManifest(BUILTIN_GEN_SKILL_ID)) {
+      failures.push({ id: BUILTIN_GEN_SKILL_ID, name: 'gen-skill', error: 'Built-in Skill unavailable / 内置 Skill 不可用' });
     }
     for (const decision of activation.activated) {
       if (decision.manifest.pluginInstallation && input.inheritedPluginSkills) continue;
@@ -299,7 +304,7 @@ export class SkillStore {
     const refs = this.workspaceDefaultSkillRefs.get(this.getWorkspaceKey()) ?? [];
     const refKeys = new Set(refs.map((ref) => normalizeUri(ref)));
     return this.manifests
-      .filter((manifest) => !manifest.pluginInstallation && !isBuiltinGenPrompt(manifest) && (refs.includes(manifest.id) || refKeys.has(normalizeUri(manifest.skillUri))))
+      .filter((manifest) => !manifest.pluginInstallation && !isBuiltinSkill(manifest) && (refs.includes(manifest.id) || refKeys.has(normalizeUri(manifest.skillUri))))
       .map((manifest) => manifest.id);
   }
 

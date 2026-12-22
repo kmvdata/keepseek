@@ -146,7 +146,9 @@ export async function requestOneShotText(input: OneShotTextRequestInput): Promis
     // Match the existing main/summary policy only on the canonical Anthropic
     // endpoint. Compatible gateways retain their existing text contract.
     cacheControl: isTitle && isOfficialAnthropicSource(input.sourceConfig) ? { type: 'ephemeral' } : undefined,
-    jsonObject: !isTitle && isOfficialDeepSeekSource(input.sourceConfig)
+    // Only the approval-review prompt asks for JSON. Skill drafts follow the
+    // bundled gen-skill Skill's plain-text delimiter contract.
+    jsonObject: input.purpose === 'approval_review' && isOfficialDeepSeekSource(input.sourceConfig)
   });
   // Use the same admission estimator/calibration as all other Provider requests,
   // while respecting this auxiliary request's smaller output cap.
