@@ -14,42 +14,30 @@ export const createSkillTemplateFragment: WebviewFragment = {
             <span class="settings-field-label" data-i18n="createSkillNameLabel">Skill 名称</span>
             <input id="createSkillNameInput" class="settings-input" type="text" autocomplete="off" />
           </label>
-          <label class="settings-field">
-            <span class="settings-field-label" data-i18n="createSkillDescriptionLabel">需求描述</span>
-            <textarea id="createSkillDescriptionInput" class="settings-input settings-textarea" rows="4"></textarea>
-            <span class="settings-dialog-desc" data-i18n="createSkillDescriptionHint">写下尽可能详细的需求：要完成什么、输入输出、步骤和约束。使用模型补全后，这里会被改写为 64 个字符以内的极简描述。</span>
-          </label>
-          <label class="settings-field settings-toggle-field">
-            <span class="settings-toggle-copy">
-              <span class="settings-field-label" data-i18n="createSkillAutoFillLabel">使用模型自动补全 Skill 内容</span>
-            </span>
-            <input id="createSkillAutoFillInput" class="settings-toggle-input" type="checkbox" />
-            <span class="settings-toggle-track" aria-hidden="true"></span>
-          </label>
-          <label class="settings-field">
-            <span class="settings-field-label" data-i18n="createSkillAutoFillModelLabel">补全模型</span>
-            <select id="createSkillModelSelect" class="settings-input" aria-label="补全模型" data-i18n-aria-label="createSkillAutoFillModelLabel"></select>
-          </label>
-          <div id="createSkillAutoFillActions" class="settings-dialog-desc">
-            <button id="createSkillAutoFillBtn" type="button" class="secondary" data-i18n="createSkillAutoFillGenerate">生成草案</button>
-          </div>
-          <div id="createSkillAutoFillConfirm" class="settings-dialog-desc hidden">
-            <span data-i18n="createSkillAutoFillConfirmPrompt">已有内容，生成会覆盖。是否继续？</span>
-            <button id="createSkillAutoFillConfirmOverwrite" type="button" data-i18n="createSkillAutoFillConfirmOverwrite">覆盖</button>
-            <button id="createSkillAutoFillConfirmKeep" type="button" class="secondary" data-i18n="createSkillAutoFillConfirmKeep">保留</button>
-          </div>
-          <label class="settings-field">
-            <span class="settings-field-label" data-i18n="createSkillMarkdownPreviewLabel">SKILL.md 草案</span>
-            <textarea id="createSkillMarkdownPreview" class="settings-input settings-textarea" rows="8" spellcheck="false"></textarea>
-          </label>
-          <label class="settings-field">
-            <span class="settings-field-label" data-i18n="createSkillOpenAiYamlPreviewLabel">openai.yaml 草案</span>
-            <textarea id="createSkillOpenAiYamlPreview" class="settings-input settings-textarea" rows="3" spellcheck="false"></textarea>
-          </label>
+          <fieldset class="settings-field create-skill-scope">
+            <legend class="settings-field-label" data-i18n="createSkillScopeLabel">作用域</legend>
+            <label class="create-skill-scope-option">
+              <input id="createSkillScopeWorkspace" type="radio" name="createSkillScope" value="workspace" checked />
+              <span data-i18n="createSkillScopeWorkspace">工作区 .agents/skills</span>
+            </label>
+            <label class="create-skill-scope-option">
+              <input id="createSkillScopeGlobal" type="radio" name="createSkillScope" value="global" />
+              <span data-i18n="createSkillScopeGlobal">全局 ~/.agents/skills</span>
+            </label>
+          </fieldset>
+`.slice(1)
+};
+
+/** The description field and the footer are separate fragments so the Skill
+ * description input component keeps its own template module; the dialog body
+ * stays open here and closes in the footer fragment. */
+export const createSkillFooterTemplateFragment: WebviewFragment = {
+  id: 'template.dialogs.create-skill.footer',
+  source: `
         </div>
         <div class="settings-dialog-footer">
           <button id="createSkillCancelBtn" type="button" class="secondary" data-i18n="cancel">取消</button>
-          <button id="createSkillCreateBtn" type="button" data-i18n="createSkillCreateDraft">Create Draft</button>
+          <button id="createSkillCreateBtn" type="button" data-i18n="createSkillConfirm">确认</button>
         </div>
       </div>
     </div>

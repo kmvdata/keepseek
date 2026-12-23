@@ -8,6 +8,14 @@ import { parseSkillFrontmatter, parseSkillMetadata } from './skillMetadata';
  * characters. */
 export const SKILL_DRAFT_DESCRIPTION_MAX_CHARS = 64;
 
+/** A Create Skill request is one bounded dialog action, so it must fail with a
+ * readable error instead of holding the dialog in "waiting for the server" for
+ * the whole main-request timeout. Idle means no bytes at all: the response
+ * header wait and a stalled stream are covered by the same bound. */
+export const SKILL_DRAFT_STREAM_IDLE_TIMEOUT_MS = 90_000;
+/** Hard ceiling on the whole generation, even while keep-alive bytes arrive. */
+export const SKILL_DRAFT_REQUEST_TIMEOUT_CAP_MS = 300_000;
+
 /** How a model response is split into the two editable drafts. The bundled
  * create-skill Skill owns the generation rules; this module only transports and
  * validates what it returns. */
@@ -20,27 +28,43 @@ export interface ParsedSkillDraftModelOutput {
   openaiYaml: string;
   warning?: SkillDraftWarning;
 }
-export function buildSkillDraftUserPrompt(input: { name?: string; description: string; language: KeepseekLanguage }): string {
+export function buildSkillDraftUserPrompt(input: {
+  name?: string;
+  description: string;
+  language: KeepseekLanguage;
+  scope?: 'workspace' | 'global';
+}): string {
   const name = input.name?.trim();
+  const scope = input.scope === 'global' ? 'global' : 'workspace';
   if (input.language === 'en') {
     return [
       'Skill name (use exactly this kebab-case name):',
       name || '(no name was entered; derive a lowercase kebab-case name from the description)',
       '',
+      'Skill scope:',
+      scope === 'global'
+        ? 'global — the host writes ~/.agents/skills/<name>/SKILL.md and ~/.agents/skills/<name>/agents/openai.yaml'
+        : 'workspace — the host writes .agents/skills/<name>/SKILL.md and .agents/skills/<name>/agents/openai.yaml',
+      '',
       'Skill description:',
       input.description.trim(),
       '',
-      'Follow the system instructions and return exactly the delimited sections they require.'
+      'Do not output machine-specific absolute paths. Follow the system instructions and return exactly the delimited sections they require.'
     ].join('\n');
   }
   return [
     'Skill 名称（必须使用这个 kebab-case 名称）：',
     name || '（未填写名称；请根据描述推导一个小写 kebab-case 名称）',
     '',
+    'Skill 作用域：',
+    scope === 'global'
+      ? 'global（全局）— 宿主写入 ~/.agents/skills/<name>/SKILL.md 与 ~/.agents/skills/<name>/agents/openai.yaml'
+      : 'workspace（工作区）— 宿主写入 .agents/skills/<name>/SKILL.md 与 .agents/skills/<name>/agents/openai.yaml',
+    '',
     'Skill 描述：',
     input.description.trim(),
     '',
-    '请严格遵循系统指令，并按其中约定的分隔符返回两部分内容。'
+    '不要输出机器相关的绝对路径。请严格遵循系统指令，并按其中约定的分隔符返回各部分内容。'
   ].join('\n');
 }
 

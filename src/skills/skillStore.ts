@@ -12,7 +12,6 @@ import {
 } from './skillActivationResolver';
 import {
   BUILTIN_GEN_PROMPT_ID,
-  BUILTIN_CREATE_SKILL_ID,
   isBuiltinSkill,
   toSkillManifestView,
   type ActivatedSkill,
@@ -170,9 +169,6 @@ export class SkillStore {
       .map(skip => ({ id: skip.id, name: skip.name, error: this.getManifest(skip.id)?.unavailableReason ?? skip.reason }));
     if (input.explicitSkillIds?.includes(BUILTIN_GEN_PROMPT_ID) && !this.getManifest(BUILTIN_GEN_PROMPT_ID)) {
       failures.push({ id: BUILTIN_GEN_PROMPT_ID, name: 'gen-prompt', error: 'Built-in Skill unavailable / 内置 Skill 不可用' });
-    }
-    if (input.explicitSkillIds?.includes(BUILTIN_CREATE_SKILL_ID) && !this.getManifest(BUILTIN_CREATE_SKILL_ID)) {
-      failures.push({ id: BUILTIN_CREATE_SKILL_ID, name: 'create-skill', error: 'Built-in Skill unavailable / 内置 Skill 不可用' });
     }
     for (const decision of activation.activated) {
       if (decision.manifest.pluginInstallation && input.inheritedPluginSkills) continue;

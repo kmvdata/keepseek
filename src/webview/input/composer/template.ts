@@ -12,7 +12,7 @@ export const composerTemplateFragment: WebviewFragment = {
             contenteditable="true"
             role="textbox"
             aria-multiline="true"
-            data-placeholder="描述要构建的内容"
+            data-placeholder="描述需求，@ 引用文件，$ 引入 Skill"
             data-i18n-placeholder="promptPlaceholder"
           ></div>
           <div id="composerModelStatus" class="composer-model-selection-status hidden" role="status" aria-live="polite">

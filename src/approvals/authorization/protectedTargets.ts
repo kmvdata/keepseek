@@ -1,3 +1,4 @@
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { SKILL_NAME_PATTERN_SOURCE } from '../../shared/skillName';
 
@@ -6,9 +7,21 @@ import { SKILL_NAME_PATTERN_SOURCE } from '../../shared/skillName';
  * mixture are accepted exactly like the creator and the frontmatter name. */
 const WORKSPACE_SKILL_SCAFFOLD_PATH = new RegExp(
   `(?:^|/)\\.agents/skills/${SKILL_NAME_PATTERN_SOURCE}/(?:SKILL\\.md|agents/openai\\.yaml)$`, 'u');
+/** Relative shape of one Create Skill scaffold below a Skills root. */
+const SKILL_SCAFFOLD_RELATIVE_PATH = new RegExp(
+  `^${SKILL_NAME_PATTERN_SOURCE}/(?:SKILL\\.md|agents/openai\\.yaml)$`, 'u');
 
 export function isWorkspaceSkillScaffoldPath(value: string): boolean {
   return WORKSPACE_SKILL_SCAFFOLD_PATH.test(value.replace(/\\/gu, '/'));
+}
+
+/** Only Create Skill may write this exact shape under the user Skills root:
+ * `<name>/SKILL.md` or `<name>/agents/openai.yaml`, with a legal Skill name. */
+export function isUserSkillScaffoldPath(value: string, home = os.homedir()): boolean {
+  const root = path.join(home, '.agents', 'skills');
+  const relative = path.relative(root, path.resolve(value));
+  if (!relative || path.isAbsolute(relative) || relative === '..' || relative.startsWith(`..${path.sep}`)) return false;
+  return SKILL_SCAFFOLD_RELATIVE_PATH.test(relative.split(path.sep).join('/'));
 }
 
 /** Git may version project skills as repository content. Direct edits and
@@ -54,7 +67,7 @@ export function isProtectedOperationPath(value: string, systemWrite = false, ski
 
 export function assertOperationPath(value: string, systemWrite = false, skillScaffold = false): void {
   if (isProtectedOperationPath(value, systemWrite, skillScaffold)
-    || (skillScaffold && !isWorkspaceSkillScaffoldPath(value))) {
+    || (skillScaffold && !isWorkspaceSkillScaffoldPath(value) && !isUserSkillScaffoldPath(value))) {
     throw new Error(HARD_DENIAL_MESSAGE);
   }
 }

@@ -7,6 +7,7 @@ import { ExactOperationGrants, type OperationIdentity } from './exactOperationGr
 import { checkDraftRunApprovalIdentity, getDraftRunLaunchRefusal, hasCommandAuthority, type DraftRunUserOverride } from './executionBoundary';
 import { analyzeCommand } from './commandSemantics';
 import { assertCleanDraftEditTarget, inspectDraftEditTarget } from './editTargets';
+import { isUserSkillScaffoldPath } from './protectedTargets';
 import { isPathInside, resolveSelectedProjectRoot } from './pathScope';
 import { getErrorMessage } from '../../shared/errors';
 import { argvPartsOf } from '../../shared/shellResolve';
@@ -148,7 +149,7 @@ export async function inspectAutomaticEditAuthorization(input: { sessionId: stri
     targetId: edit.id, kind: 'edit', actionHash: hashDraftEditAction(edit) };
   const source = vscode.Uri.parse(edit.uri);
   const scaffold = input.skillScaffold === true && edit.kind === 'full_text_v1' && edit.action === 'create'
-    && !!vscode.workspace.getWorkspaceFolder(source);
+    && (!!vscode.workspace.getWorkspaceFolder(source) || (source.scheme === 'file' && isUserSkillScaffoldPath(source.fsPath)));
   const targets = [{ value: edit.uri, uri: source, create: edit.action === 'create', scaffold },
     ...(edit.kind === 'move_v1' ? [{ value: edit.targetUri, uri: vscode.Uri.parse(edit.targetUri), create: true, scaffold: false }] : [])];
   const resolved = await Promise.all(targets.map(async ({ value, uri, create, scaffold: allowScaffold }) => {

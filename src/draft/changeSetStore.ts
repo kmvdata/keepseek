@@ -6,7 +6,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { assertWriteAuthorized } from '../sessions/queue/writeGate';
 import { withWriteLease, type AcquireFailReason } from '../sessions/queue/writeLeaseRegistry';
 import { conflictOf } from './safeFileEditor';
-import { isWorkspaceSkillScaffoldPath } from '../approvals/authorization/protectedTargets';
+import { isUserSkillScaffoldPath, isWorkspaceSkillScaffoldPath } from '../approvals/authorization/protectedTargets';
+import { uriInside, userSkillsUri } from '../context/sharedConfigPaths';
 import { canonicalPath, isPathInside, resolveSelectedProjectRoot } from '../approvals/authorization/pathScope';
 import { assertCleanDraftEditTarget, inspectDraftEditTarget } from '../approvals/authorization/editTargets';
 import type { ApprovalDependency } from '../approvals/approvalProcessing';
@@ -537,7 +538,12 @@ export class ChangeSetStore {
   private isUserSkillScaffold(set: ChangeSet, edit: DraftEdit): boolean {
     if (edit.kind !== 'full_text_v1' || edit.action !== 'create') return false;
     const uri = vscode.Uri.parse(edit.uri);
-    if (uri.scheme !== 'file' || !vscode.workspace.getWorkspaceFolder(uri) || !isWorkspaceSkillScaffoldPath(uri.fsPath)) return false;
+    if (uri.scheme !== 'file') return false;
+    const workspaceScaffold = !!vscode.workspace.getWorkspaceFolder(uri) && isWorkspaceSkillScaffoldPath(uri.fsPath);
+    // Only Create Skill may write this exact scaffold under ~/.agents/skills;
+    // every other external path still requires an exact external grant.
+    const globalScaffold = !workspaceScaffold && uriInside(userSkillsUri(), uri) && isUserSkillScaffoldPath(uri.fsPath);
+    if (!workspaceScaffold && !globalScaffold) return false;
     const session = this.sessionStore.getActiveSession();
     const origin = session.id === set.sessionId ? session.messages?.find(message => message.id === set.messageId) : undefined;
     // The explicit Create Skill dialog has a host-authored timeline message,

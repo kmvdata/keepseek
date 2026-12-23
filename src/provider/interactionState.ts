@@ -7,7 +7,7 @@ import { createHash, randomUUID } from 'node:crypto';
 // user decision as ask.
 const implementationActions = new Set<WebviewMessage['type']>([
   'applyDraftEdit', 'applyChangeSet', 'applyAllDraftEdits', 'revertDraftEdit', 'revertChangeSet',
-  'createSkillDraft', 'continueRepair', 'startBackgroundRun', 'resumeBackgroundRun'
+  'createSkillFromPrompt', 'continueRepair', 'startBackgroundRun', 'resumeBackgroundRun'
 ]);
 
 export function readonlyActionBlocked(mode: ApprovalMode | undefined, action: WebviewMessage['type']): boolean {

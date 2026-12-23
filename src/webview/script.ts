@@ -1613,13 +1613,13 @@ ${conversationsMenuBindingsFragment.source}
         if (window.keepseekInputControls && window.keepseekInputControls.onHistoryCleanupMessage) {
           window.keepseekInputControls.onHistoryCleanupMessage(message);
         }
-      } else if (message.type === 'skillDraftCreated') {
+      } else if (message.type === 'createSkillCreated') {
         if (window.keepseekInputControls && window.keepseekInputControls.onSkillDraftCreated) {
           window.keepseekInputControls.onSkillDraftCreated(message);
         }
-      } else if (message.type === 'skillDraftGenerated') {
-        if (window.keepseekInputControls && window.keepseekInputControls.onSkillDraftGenerated) {
-          window.keepseekInputControls.onSkillDraftGenerated(message);
+      } else if (message.type === 'createSkillFailed') {
+        if (window.keepseekInputControls && window.keepseekInputControls.onSkillDraftFailed) {
+          window.keepseekInputControls.onSkillDraftFailed(message);
         }
       } else if (message.type === 'referenceResources') {
         otherWorkspacesError = message.error || '';

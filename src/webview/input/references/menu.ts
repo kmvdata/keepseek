@@ -209,7 +209,11 @@ export const referenceMenuImplementationFragment: WebviewFragment = {
         title.textContent = referenceMenuSource === 'skill' ? t('skillsTitle') : t('referenceFilesTitle');
         var count = document.createElement('span');
         count.className = 'reference-menu-count';
-        header.append(title, count);
+        if (referenceMenuSource === 'skill') {
+          header.append(title, createReferenceMenuCreateSkillButton(), count);
+        } else {
+          header.append(title, count);
+        }
         referenceMenu.append(header);
 
         if (referenceResourcesLoading && !referenceResourcesLoaded) {
@@ -250,6 +254,28 @@ export const referenceMenuImplementationFragment: WebviewFragment = {
 
         appendReferenceMenuEntries(entries);
         scrollActiveReferenceIntoView();
+      }
+
+      // A plain button (no data-reference-index) so keyboard navigation and
+      // insertReferenceResourceAtIndex keep matching only skill entries.
+      function createReferenceMenuCreateSkillButton() {
+        var button = document.createElement('button');
+        button.type = 'button';
+        button.id = 'referenceMenuCreateSkillButton';
+        button.className = 'reference-menu-create';
+        button.textContent = t('createSkill');
+        var disabledReason = getCreateSkillDisabledReason();
+        var isBusy = !canChangeContext();
+        button.disabled = Boolean(disabledReason) || isBusy;
+        button.title = disabledReason || (isBusy ? t('referenceFileDisabledWhileBusy') : t('createSkill'));
+        button.addEventListener('click', function(event) {
+          event.preventDefault();
+          event.stopPropagation();
+          if (button.disabled) { return; }
+          closeReferenceMenu(false);
+          showCreateSkillDialog({ scope: 'skill' });
+        });
+        return button;
       }
 
       function appendReferenceMenuEntries(entries) {

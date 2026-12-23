@@ -1,13 +1,15 @@
 import * as vscode from 'vscode';
 import { localize, type KeepseekLanguage } from '../shared/i18n';
 import { stringify } from 'yaml';
-import { projectSkillsUri } from '../context/sharedConfigPaths';
+import { projectSkillsUri, userSkillsUri } from '../context/sharedConfigPaths';
 import { SKILL_FILE_NAME } from './skillTypes';
 import { normalizeSkillNameInput, type SkillNameErrorCode } from '../shared/skillName';
 import { EMPTY_SKILL_METADATA_YAML, normalizeSkillDraftContent } from './skillDraftContent';
 
 export interface CreateSkillDraftInput {
-  workspaceFolder: vscode.WorkspaceFolder;
+  workspaceFolder?: vscode.WorkspaceFolder;
+  /** Defaults to the workspace scaffold; `global` targets `~/.agents/skills`. */
+  scope?: 'workspace' | 'global';
   rawName: string;
   description: string;
   language: KeepseekLanguage;
@@ -28,14 +30,26 @@ export class SkillCreator {
   public createDraft(input: CreateSkillDraftInput): CreatedSkillDraft {
     const normalizedName = normalizeSkillName(input.rawName, input.language);
     const description = normalizeDescription(input.description, input.language);
-    const skillsRootUri = projectSkillsUri(input.workspaceFolder.uri);
+    const scope = input.scope === 'global' ? 'global' : 'workspace';
+    let skillsRootUri: vscode.Uri;
+    if (scope === 'global') {
+      skillsRootUri = userSkillsUri();
+    } else {
+      if (!input.workspaceFolder) {
+        throw new Error(localize(input.language, 'createSkillWorkspaceRequired'));
+      }
+      skillsRootUri = projectSkillsUri(input.workspaceFolder.uri);
+    }
     const targetUri = vscode.Uri.joinPath(skillsRootUri, normalizedName, SKILL_FILE_NAME);
 
     if (!isUriInside(skillsRootUri, targetUri)) {
       throw new Error(localize(input.language, 'createSkillInvalidPath'));
     }
 
-    const label = `.agents/skills/${normalizedName}/${SKILL_FILE_NAME}`;
+    const skillRootLabel = scope === 'global'
+      ? `~/.agents/skills/${normalizedName}`
+      : `.agents/skills/${normalizedName}`;
+    const label = `${skillRootLabel}/${SKILL_FILE_NAME}`;
     const custom = input.draftContent;
     const wantsCustom = Boolean(custom?.skillMarkdown?.trim() || custom?.openaiYaml?.trim());
     const markdown = custom?.skillMarkdown?.trim() || renderSkillMarkdown({ name: normalizedName, description });
@@ -49,7 +63,7 @@ export class SkillCreator {
     const files = [{ targetUri, content, label }, {
       targetUri: vscode.Uri.joinPath(skillsRootUri, normalizedName, 'agents', 'openai.yaml'),
       content: validated?.openaiYaml ?? metadata,
-      label: `.agents/skills/${normalizedName}/agents/openai.yaml`
+      label: `${skillRootLabel}/agents/openai.yaml`
     }];
     return { normalizedName, targetUri, label, reason: localize(input.language, 'createSkillDraftReason'), content, files };
   }

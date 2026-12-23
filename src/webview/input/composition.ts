@@ -23,6 +23,10 @@ import * as accountSettingsRender from './dialogs/accountSettings/render';
 import * as historySettingsScript from './dialogs/historySettings/script';
 import * as aboutScript from './dialogs/about/script';
 import * as createSkillScript from './dialogs/createSkill/script';
+import * as createSkillStyles from './dialogs/createSkill/styles';
+import * as skillDescriptionScript from './skillDescription/script';
+import * as skillDescriptionTemplate from './skillDescription/template';
+import * as skillDescriptionStyles from './skillDescription/styles';
 import * as composerTemplate from './composer/template';
 import * as commandMenuTemplate from './commandMenu/template';
 import * as referenceTemplate from './references/template';
@@ -126,7 +130,12 @@ export const INPUT_SCRIPT_FRAGMENTS = [
   accountSettingsScript.accountSettingsButtonsFragment,
   historySettingsScript.historySettingsButtonsFragment,
   aboutScript.aboutButtonFragment,
+  skillDescriptionScript.skillDescriptionDeclarationFragment,
   createSkillScript.createSkillButtonsFragment,
+  skillDescriptionScript.skillDescriptionStateFragment,
+  skillDescriptionScript.skillDescriptionHelpersFragment,
+  skillDescriptionScript.skillDescriptionModelsFragment,
+  skillDescriptionScript.skillDescriptionStatusFragment,
   accountSettingsScript.accountSettingsStateFragment,
   historySettingsScript.historySettingsStateFragment,
   accountSettingsScript.accountSettingsHelpersFragment,
@@ -139,6 +148,7 @@ export const INPUT_SCRIPT_FRAGMENTS = [
   historySettingsScript.historySettingsCloseFragment,
   aboutScript.aboutCloseFragment,
   createSkillScript.createSkillImplementationFragment,
+  skillDescriptionScript.skillDescriptionImplementationFragment,
   accountSettingsScript.accountSettingsBindingsFragment,
   historySettingsScript.historySettingsCleanupBindingFragment,
   createSkillScript.createSkillSubmitBindingFragment,
@@ -146,6 +156,8 @@ export const INPUT_SCRIPT_FRAGMENTS = [
   historySettingsScript.historySettingsCancelBindingFragment,
   aboutScript.aboutCloseBindingFragment,
   createSkillScript.createSkillBindingsFragment,
+  skillDescriptionScript.skillDescriptionBindingsFragment,
+  skillDescriptionScript.skillDescriptionRenderFragment,
   accountSettingsScript.accountSettingsOverlayBindingsFragment,
   historySettingsScript.historySettingsOverlayBindingsFragment,
   aboutScript.aboutOverlayBindingsFragment,
@@ -173,6 +185,8 @@ export const INPUT_STYLE_FRAGMENTS = [
   accountSettingsStyles.accountSettingsStatusStylesFragment,
   accountSettingsStyles.accountSettingsStylesFragment,
   aboutStyles.aboutStylesFragment,
+  createSkillStyles.createSkillStylesFragment,
+  skillDescriptionStyles.skillDescriptionStylesFragment,
   dialogStyles.dialogFieldStylesFragment,
   accountSettingsStyles.accountSettingsSecretStylesFragment,
   dialogStyles.dialogFooterStylesFragment,
@@ -189,7 +203,9 @@ export const INPUT_TEMPLATE_FRAGMENTS = [
   accountSettingsTemplate.accountSettingsTemplateFragment,
   historySettingsTemplate.historySettingsTemplateFragment,
   aboutTemplate.aboutTemplateFragment,
-  createSkillTemplate.createSkillTemplateFragment
+  createSkillTemplate.createSkillTemplateFragment,
+  skillDescriptionTemplate.skillDescriptionTemplateFragment,
+  createSkillTemplate.createSkillFooterTemplateFragment
 ] as const satisfies readonly WebviewFragment[];
 
 export function composeWebviewFragments(fragments: readonly WebviewFragment[]): string {

@@ -131,15 +131,20 @@ export type WebviewMessage =
   | { type: 'selectProjectScope' }
   | { type: 'openSkill'; skillId: string }
   | { type: 'setSkillWorkspaceDefault'; skillId: string; enabled: boolean }
-  | { type: 'createSkillDraft'; name: string; description: string; skillMarkdown?: string; openaiYaml?: string }
   | {
-      type: 'generateSkillDraft';
+      type: 'createSkillFromPrompt';
       requestId: string;
-      name?: string;
+      name: string;
       description: string;
+      references?: PromptReferenceInput[];
       sourceId: string;
       modelId: string;
+      scope: 'workspace' | 'global';
+      /** Effort of this single generation; it never writes session settings. */
+      thinkingEnabled?: boolean;
+      reasoningEffort?: 'high' | 'max';
     }
+  | { type: 'cancelCreateSkill'; requestId: string }
   | { type: 'requestClipboardText'; requestId: string }
   | { type: 'writeClipboardText'; text: string; requestId?: string }
   | { type: 'readPath'; path: string }

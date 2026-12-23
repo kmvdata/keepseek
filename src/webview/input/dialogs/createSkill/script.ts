@@ -7,16 +7,8 @@ export const createSkillDeclarationFragment: WebviewFragment = {
       var createSkillOverlay = document.getElementById('createSkillDialogOverlay');
       var createSkillDialogStatus = document.getElementById('createSkillDialogStatus');
       var createSkillNameInput = document.getElementById('createSkillNameInput');
-      var createSkillDescriptionInput = document.getElementById('createSkillDescriptionInput');
-      var createSkillAutoFillInput = document.getElementById('createSkillAutoFillInput');
-      var createSkillModelSelect = document.getElementById('createSkillModelSelect');
-      var createSkillAutoFillActions = document.getElementById('createSkillAutoFillActions');
-      var createSkillAutoFillBtn = document.getElementById('createSkillAutoFillBtn');
-      var createSkillAutoFillConfirm = document.getElementById('createSkillAutoFillConfirm');
-      var createSkillAutoFillConfirmOverwrite = document.getElementById('createSkillAutoFillConfirmOverwrite');
-      var createSkillAutoFillConfirmKeep = document.getElementById('createSkillAutoFillConfirmKeep');
-      var createSkillMarkdownPreview = document.getElementById('createSkillMarkdownPreview');
-      var createSkillOpenAiYamlPreview = document.getElementById('createSkillOpenAiYamlPreview');
+      var createSkillScopeWorkspace = document.getElementById('createSkillScopeWorkspace');
+      var createSkillScopeGlobal = document.getElementById('createSkillScopeGlobal');
 `.slice(1)
 };
 
@@ -25,18 +17,18 @@ export const createSkillButtonsFragment: WebviewFragment = {
   source: `
       var createSkillCreateBtn = document.getElementById('createSkillCreateBtn');
       var createSkillCancelBtn = document.getElementById('createSkillCancelBtn');
-      var createSkillAutoFillRequestSequence = 0;
-      var createSkillAutoFillPendingRequestId = '';
-      var createSkillAutoFillRunning = false;
+      var createSkillRequestSequence = 0;
+      var createSkillPendingRequestId = '';
+      var createSkillRunning = false;
 `.slice(1)
 };
 
 export const createSkillOpenFragment: WebviewFragment = {
   id: 'dialogs.create-skill.open',
   source: `
-      function showCreateSkillDialog() {
+      function showCreateSkillDialog(options) {
         var disabledReason = getCreateSkillDisabledReason();
-        if (disabledReason) {
+        if (disabledReason && !(options && options.scope === 'skill')) {
           setComposerStatus(disabledReason);
           return;
         }
@@ -44,22 +36,10 @@ export const createSkillOpenFragment: WebviewFragment = {
         if (createSkillNameInput) {
           createSkillNameInput.value = '';
         }
-        if (createSkillDescriptionInput) {
-          createSkillDescriptionInput.value = '';
-        }
-        if (createSkillMarkdownPreview) {
-          createSkillMarkdownPreview.value = '';
-        }
-        if (createSkillOpenAiYamlPreview) {
-          createSkillOpenAiYamlPreview.value = '';
-        }
-        if (createSkillAutoFillInput) {
-          createSkillAutoFillInput.checked = false;
-        }
-        createSkillAutoFillPendingRequestId = '';
-        setCreateSkillAutoFillRunning(false);
-        renderCreateSkillModelOptions();
-        renderCreateSkillAutoFillState();
+        createSkillPendingRequestId = '';
+        setCreateSkillRunning(false);
+        resetSkillDescriptionInput();
+        renderCreateSkillScope();
         setCreateSkillDialogStatus(t('createSkillDialogDesc'));
         createSkillOverlay.classList.remove('hidden');
         if (createSkillNameInput) {
@@ -81,8 +61,14 @@ export const createSkillImplementationFragment: WebviewFragment = {
   source: `
       function hideCreateSkillDialog(shouldFocusPrompt) {
         if (!createSkillOverlay) { return; }
-        createSkillAutoFillPendingRequestId = '';
-        setCreateSkillAutoFillRunning(false);
+        if (createSkillRunning && createSkillPendingRequestId) {
+          // Closing the dialog releases the temporary session that owns the run.
+          vscode.postMessage({ type: 'cancelCreateSkill', requestId: createSkillPendingRequestId });
+        }
+        createSkillPendingRequestId = '';
+        setCreateSkillRunning(false);
+        clearSkillDescriptionReferenceMenu(false);
+        setSkillDescriptionCommandMenuOpen(false);
         createSkillOverlay.classList.add('hidden');
         if (shouldFocusPrompt !== false) {
           promptInput.focus();
@@ -96,116 +82,22 @@ export const createSkillImplementationFragment: WebviewFragment = {
         });
       }
 
-      function renderCreateSkillModelOptions() {
-        if (!createSkillModelSelect) { return; }
-        var models = getCreateSkillModels();
-        var previous = createSkillModelSelect.value;
-        createSkillModelSelect.innerHTML = '';
-        var placeholder = document.createElement('option');
-        placeholder.value = '';
-        placeholder.textContent = models.length ? t('createSkillAutoFillModelPlaceholder') : t('createSkillAutoFillNoModel');
-        createSkillModelSelect.append(placeholder);
-        models.forEach(function(model) {
-          var option = document.createElement('option');
-          option.value = JSON.stringify([model.sourceId, model.id]);
-          option.textContent = String(model.fetchedName || model.label || model.id);
-          createSkillModelSelect.append(option);
-        });
-        var keep = models.some(function(model) {
-          return JSON.stringify([model.sourceId, model.id]) === previous;
-        });
-        createSkillModelSelect.value = keep ? previous : '';
-        createSkillModelSelect.disabled = !models.length;
+      function getCreateSkillScope() {
+        if (createSkillScopeGlobal && createSkillScopeGlobal.checked) { return 'global'; }
+        return 'workspace';
       }
 
-      function renderCreateSkillAutoFillState() {
-        var enabled = Boolean(createSkillAutoFillInput && createSkillAutoFillInput.checked);
-        if (createSkillModelSelect) {
-          createSkillModelSelect.disabled = !enabled || !getCreateSkillModels().length;
-        }
-        if (createSkillAutoFillActions) {
-          createSkillAutoFillActions.classList.toggle('hidden', !enabled);
-        }
-        if (createSkillAutoFillBtn) {
-          createSkillAutoFillBtn.disabled = createSkillAutoFillRunning
-            || !enabled || !getCreateSkillModels().length;
-        }
-        if (!enabled && createSkillAutoFillConfirm) {
-          createSkillAutoFillConfirm.classList.add('hidden');
-        }
+      function renderCreateSkillScope() {
+        if (createSkillScopeWorkspace) { createSkillScopeWorkspace.checked = true; }
+        if (createSkillScopeGlobal) { createSkillScopeGlobal.checked = false; }
       }
 
-      function setCreateSkillAutoFillRunning(running) {
-        createSkillAutoFillRunning = Boolean(running);
-        renderCreateSkillAutoFillState();
-      }
-
-      function getCreateSkillSelection() {
-        if (!createSkillModelSelect || !createSkillModelSelect.value) { return null; }
-        try {
-          var parsed = JSON.parse(createSkillModelSelect.value);
-          return Array.isArray(parsed) && parsed.length === 2 ? parsed : null;
-        } catch (error) {
-          return null;
+      function setCreateSkillRunning(running) {
+        createSkillRunning = Boolean(running);
+        if (createSkillCreateBtn) {
+          createSkillCreateBtn.disabled = createSkillRunning;
         }
-      }
-
-      function hasCreateSkillDraftContent() {
-        return Boolean((createSkillMarkdownPreview && createSkillMarkdownPreview.value.trim())
-          || (createSkillOpenAiYamlPreview && createSkillOpenAiYamlPreview.value.trim()));
-      }
-
-      function requestCreateSkillAutoFill() {
-        if (!createSkillDescriptionInput) { return; }
-        var description = createSkillDescriptionInput.value.trim();
-        if (!description) {
-          setCreateSkillDialogStatus(t('createSkillDescriptionRequired'));
-          createSkillDescriptionInput.focus();
-          return;
-        }
-        var selection = getCreateSkillSelection();
-        if (!selection) {
-          setCreateSkillDialogStatus(t('createSkillAutoFillNoModel'));
-          return;
-        }
-        createSkillAutoFillRequestSequence += 1;
-        createSkillAutoFillPendingRequestId = 'skill-draft-' + String(createSkillAutoFillRequestSequence);
-        setCreateSkillAutoFillRunning(true);
-        if (createSkillAutoFillConfirm) {
-          createSkillAutoFillConfirm.classList.add('hidden');
-        }
-        setCreateSkillDialogStatus(t('createSkillAutoFillRunning'));
-        vscode.postMessage({
-          type: 'generateSkillDraft',
-          requestId: createSkillAutoFillPendingRequestId,
-          name: createSkillNameInput ? normalizeCreateSkillNameValue(createSkillNameInput.value.trim()) : '',
-          description: description,
-          sourceId: selection[0],
-          modelId: selection[1],
-        });
-      }
-
-      function onSkillDraftGenerated(message) {
-        if (!message || message.requestId !== createSkillAutoFillPendingRequestId) { return; }
-        createSkillAutoFillPendingRequestId = '';
-        setCreateSkillAutoFillRunning(false);
-        if (message.error) {
-          setCreateSkillDialogStatus(t('createSkillAutoFillFailed', { message: String(message.error) }));
-          return;
-        }
-        if (createSkillNameInput && !createSkillNameInput.value.trim() && message.name) {
-          createSkillNameInput.value = String(message.name);
-        }
-        if (createSkillDescriptionInput && typeof message.description === 'string' && message.description.trim()) {
-          createSkillDescriptionInput.value = String(message.description).trim();
-        }
-        if (createSkillMarkdownPreview) {
-          createSkillMarkdownPreview.value = String(message.skillMarkdown || '');
-        }
-        if (createSkillOpenAiYamlPreview) {
-          createSkillOpenAiYamlPreview.value = String(message.openaiYaml || '');
-        }
-        setCreateSkillDialogStatus(message.warning ? String(message.warning) : t('createSkillAutoFillDone'));
+        setSkillDescriptionBusy(createSkillRunning);
       }
 
       function normalizeCreateSkillName(name) {
@@ -256,6 +148,7 @@ export const createSkillImplementationFragment: WebviewFragment = {
       }
 
       function submitCreateSkillDraft() {
+        if (createSkillRunning) { return; }
         if (!canChangeContext()) {
           setCreateSkillDialogStatus(t('commandMenuReadonlyWhileBusy'));
           return;
@@ -266,38 +159,60 @@ export const createSkillImplementationFragment: WebviewFragment = {
           setComposerStatus(disabledReason);
           return;
         }
-        if (createSkillAutoFillRunning) {
-          setCreateSkillDialogStatus(t('createSkillAutoFillRunning'));
-          return;
-        }
         var name = normalizeCreateSkillNameValue(createSkillNameInput ? createSkillNameInput.value.trim() : '');
-        var description = createSkillDescriptionInput ? createSkillDescriptionInput.value.trim() : '';
+        var description = getSkillDescriptionPrompt();
         var nameError = validateCreateSkillName(name);
         if (nameError) {
           setCreateSkillDialogStatus(t(nameError));
           if (createSkillNameInput) { createSkillNameInput.focus(); }
           return;
         }
-        if (!description) {
-          setCreateSkillDialogStatus(t('createSkillDescriptionRequired'));
-          if (createSkillDescriptionInput) { createSkillDescriptionInput.focus(); }
+        var selection = getSkillDescriptionSelection();
+        if (!selection) {
+          setCreateSkillDialogStatus(t('createSkillAutoFillNoModel'));
           return;
         }
+        if (!description) {
+          setCreateSkillDialogStatus(t('createSkillDescriptionRequired'));
+          if (skillDescriptionInput) { skillDescriptionInput.focus(); }
+          return;
+        }
+        createSkillRequestSequence += 1;
+        createSkillPendingRequestId = 'skill-create-' + String(createSkillRequestSequence);
+        setCreateSkillRunning(true);
+        setCreateSkillDialogStatus(t('createSkillDialogDesc'));
+        setSkillDescriptionStatus('');
+        var effort = getSkillDescriptionEffort();
         vscode.postMessage({
-          type: 'createSkillDraft',
+          type: 'createSkillFromPrompt',
+          requestId: createSkillPendingRequestId,
           name: name,
           description: description,
-          skillMarkdown: createSkillMarkdownPreview ? createSkillMarkdownPreview.value : '',
-          openaiYaml: createSkillOpenAiYamlPreview ? createSkillOpenAiYamlPreview.value : '',
+          references: getSkillDescriptionInputReferences(),
+          sourceId: selection[0],
+          modelId: selection[1],
+          scope: getCreateSkillScope(),
+          thinkingEnabled: effort.thinkingEnabled,
+          reasoningEffort: effort.reasoningEffort,
         });
-        setCreateSkillDialogStatus(t('createSkillDraftRequested'));
-        setComposerStatus(t('createSkillDraftRequested'));
       }
 
       function onSkillDraftCreated(message) {
-        var label = message && typeof message.label === 'string' ? message.label : '';
+        if (!message || (message.requestId && message.requestId !== createSkillPendingRequestId)) { return; }
+        createSkillPendingRequestId = '';
+        setCreateSkillRunning(false);
+        var label = typeof message.label === 'string' ? message.label : '';
         hideCreateSkillDialog();
         setComposerStatus(t('createSkillDraftCreatedStatus', { label: label }));
+      }
+
+      function onSkillDraftFailed(message) {
+        if (!message || (message.requestId && message.requestId !== createSkillPendingRequestId)) { return; }
+        createSkillPendingRequestId = '';
+        setCreateSkillRunning(false);
+        // The failure stays readable inside the dialog; the status line returns idle.
+        applySkillDescriptionActivity({ base: 'idle', phase: 'idle' });
+        setCreateSkillDialogStatus(String(message.error || t('cannotCreateSkillDraft', { message: '' })));
       }
 `.slice(1)
 };
@@ -308,33 +223,6 @@ export const createSkillSubmitBindingFragment: WebviewFragment = {
       if (createSkillCreateBtn) {
         createSkillCreateBtn.addEventListener('click', function() {
           submitCreateSkillDraft();
-        });
-      }
-
-      if (createSkillAutoFillBtn) {
-        createSkillAutoFillBtn.addEventListener('click', function() {
-          if (createSkillAutoFillRunning) { return; }
-          if (hasCreateSkillDraftContent() && createSkillAutoFillConfirm) {
-            createSkillAutoFillConfirm.classList.remove('hidden');
-            setCreateSkillDialogStatus(t('createSkillAutoFillConfirmPrompt'));
-            return;
-          }
-          requestCreateSkillAutoFill();
-        });
-      }
-
-      if (createSkillAutoFillConfirmOverwrite) {
-        createSkillAutoFillConfirmOverwrite.addEventListener('click', function() {
-          requestCreateSkillAutoFill();
-        });
-      }
-
-      if (createSkillAutoFillConfirmKeep) {
-        createSkillAutoFillConfirmKeep.addEventListener('click', function() {
-          if (createSkillAutoFillConfirm) {
-            createSkillAutoFillConfirm.classList.add('hidden');
-          }
-          setCreateSkillDialogStatus(t('createSkillAutoFillKept'));
         });
       }
 
@@ -350,18 +238,13 @@ export const createSkillBindingsFragment: WebviewFragment = {
         });
       }
 
-      if (createSkillAutoFillInput) {
-        createSkillAutoFillInput.addEventListener('change', function() {
-          renderCreateSkillAutoFillState();
+      if (createSkillNameInput) {
+        createSkillNameInput.addEventListener('input', function() {
+          if (!createSkillRunning) {
+            setCreateSkillDialogStatus(t('createSkillDialogDesc'));
+          }
         });
       }
-
-      [createSkillNameInput, createSkillDescriptionInput, createSkillMarkdownPreview, createSkillOpenAiYamlPreview].forEach(function(input) {
-        if (!input) { return; }
-        input.addEventListener('input', function() {
-          setCreateSkillDialogStatus(t('createSkillDialogDesc'));
-        });
-      });
 
 `.slice(1)
 };

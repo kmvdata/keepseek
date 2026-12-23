@@ -118,6 +118,7 @@ import { getConfiguredKeepseekLanguage, getKeepseekLanguageName, localize, norma
 import {
   ChatSessionStore,
   HISTORY_SESSION_LOAD_TIMEOUT_MS,
+  createEmptySession,
   createSessionTitle,
   getCurrentWorkspaceSessionScope,
   getVisibleMessages
@@ -226,8 +227,13 @@ import {
 import { SkillDiscovery } from '../skills/skillDiscovery';
 import { SkillStore, type PluginSkillToolContext } from '../skills/skillStore';
 import { normalizeSkillName, SkillCreator } from '../skills/skillCreator';
-import { loadCreateSkillInstructions } from '../skills/builtinSkillInstructions';
-import { buildSkillDraftUserPrompt, parseSkillDraftModelOutput } from '../skills/skillDraftGenerator';
+import { SKILL_DRAFT_SYSTEM_PROMPT } from '../skills/skillCreateInstructions';
+import {
+  buildSkillDraftUserPrompt,
+  parseSkillDraftModelOutput,
+  SKILL_DRAFT_REQUEST_TIMEOUT_CAP_MS,
+  SKILL_DRAFT_STREAM_IDLE_TIMEOUT_MS
+} from '../skills/skillDraftGenerator';
 import { requestOneShotText } from '../agent/oneShotTextRequest';
 import {
   copySelectionTextWithClipboardRestore,
@@ -530,6 +536,10 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   private readonly skillCreator = new SkillCreator();
   private readonly sharedProjectSources = new SharedProjectSources();
   private creatingSkill = false;
+  private creatingSkillRequestId = '';
+  private creatingSkillAbortController?: AbortController;
+  /** The dialog's own temporary, exclusive session; never persisted or listed. */
+  private creatingSkillTempSession?: ChatSession;
   private readonly backgroundRunCoordinator: BackgroundRunCoordinator;
   private readonly backgroundRunStatusBar = new BackgroundRunStatusBar();
   private readonly sessionTraceLogUris = new Map<string, string>();
@@ -3338,11 +3348,11 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       case 'setSkillWorkspaceDefault':
         await this.setSkillWorkspaceDefault(message.skillId, message.enabled);
         return;
-      case 'createSkillDraft':
-        await this.createSkillDraft(message);
+      case 'createSkillFromPrompt':
+        await this.createSkillFromPrompt(message);
         return;
-      case 'generateSkillDraft':
-        await this.generateSkillDraft(message);
+      case 'cancelCreateSkill':
+        this.cancelCreateSkill(message.requestId);
         return;
       case 'requestClipboardText':
         await this.postClipboardText(message.requestId);
@@ -5704,40 +5714,115 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     return message;
   }
 
-  private async createSkillDraft(message: Extract<WebviewMessage, { type: 'createSkillDraft' }>): Promise<void> {
-    if (this.creatingSkill || this.isBusy || this.isStartingRun || this.sessionStore.getActiveSession().approvalMode === 'readonly') return;
-    if (!vscode.workspace.isTrusted) {
-      vscode.window.showErrorMessage(this.t('createSkillWorkspaceUntrusted'));
+  /**
+   * One Create Skill request: generate with the selected model, validate and
+   * prepare the two pending DraftEdits in a single step. Nothing is written on
+   * failure; `global` is limited to `~/.agents/skills/<name>/`.
+   *
+   * Generation runs against a temporary, exclusive session owned by this
+   * dialog: it never enters history or the session list, ignores the viewed
+   * conversation's context, model and approval mode (this flow is always
+   * approve-all), and is released on close, cancel, completion or failure. Its
+   * real runtime activity drives the dialog's own status line.
+   */
+  private async createSkillFromPrompt(message: Extract<WebviewMessage, { type: 'createSkillFromPrompt' }>): Promise<void> {
+    const requestId = message.requestId;
+    const scope = message.scope === 'global' ? 'global' : 'workspace';
+    if (this.creatingSkill) {
+      this.postToWebview({ type: 'createSkillFailed', requestId, error: this.t('createSkillAutoFillRunning') });
       return;
     }
-
+    if (this.sessionStore.getActiveSession().approvalMode === 'readonly' || !vscode.workspace.isTrusted) {
+      this.postToWebview({ type: 'createSkillFailed', requestId, error: this.t('readonlyModeBlocked') });
+      return;
+    }
     this.creatingSkill = true;
+    this.creatingSkillRequestId = requestId;
+    const controller = new AbortController();
+    this.creatingSkillAbortController = controller;
+    // Effort of this one generation: the dialog owns the choice, and neither the
+    // host nor this request ever reads or writes the conversation's agent settings.
+    const requestedEffort = normalizeSessionAgentSettings({
+      thinkingEnabled: message.thinkingEnabled === true,
+      reasoningEffort: message.reasoningEffort === 'max' ? 'max' : 'high'
+    });
+    const tempSession = createEmptySession(this.language, getCurrentWorkspaceSessionScope(), {
+      approvalMode: 'approve-all',
+      agentSettings: requestedEffort
+    });
+    this.creatingSkillTempSession = tempSession;
     try {
       const session = this.sessionStore.getActiveSession();
-      const scope = await resolveSharedScope({ cwd: session.projectScopeUri ? vscode.Uri.parse(session.projectScopeUri) : undefined });
-      const workspaceFolder = scope ? { uri: scope.cwd, name: scope.cwd.path.split('/').at(-1) ?? 'project', index: 0 } : undefined;
-      if (!workspaceFolder) {
-        vscode.window.showErrorMessage(this.t('createSkillWorkspaceRequired'));
-        return;
+      const description = String(message.description ?? '').trim();
+      if (!description) throw new Error(this.t('createSkillDescriptionRequired'));
+      const model = findModelBySelection(this.availableModels, { sourceId: message.sourceId, modelId: message.modelId });
+      if (!model || model.agentCompatible === false) throw new Error(this.t('createSkillAutoFillNoModel'));
+      const sourceConfig = await this.resolveModelSelectionSource(model);
+      if (!sourceConfig.apiKey.trim() && requiresModelSourceApiKey(sourceConfig)) {
+        throw new MissingModelSourceApiKeyError(this.language);
+      }
+      // File references keep the existing syntax and authorization: only
+      // workspace paths inline here, and no new external grant is created.
+      const referenceInlineLimits = resolveReferenceInlineLimits({ model });
+      const expandedDescription = await expandPromptReferencesInPrompt(description, {
+        referenceInlineLimits: {
+          smallFileChars: referenceInlineLimits.smallFileChars,
+          perReferenceChars: referenceInlineLimits.perReferenceChars,
+          perMessageChars: referenceInlineLimits.perMessageChars
+        },
+        skillManifests: this.skillStore.getManifests(),
+        expandSkillContents: false,
+        language: this.language
+      });
+      // The name is normalized before it constrains the model, so the generated
+      // frontmatter name agrees with the directory the host will create.
+      const requestedName = normalizeSkillName(String(message.name ?? ''), this.language);
+      this.postCreateSkillActivity({ base: 'thinking', phase: 'requesting_model' });
+      const text = await requestOneShotText({
+        model, sourceConfig, language: this.language,
+        purpose: 'skill_draft', requestId: `skill_draft_${requestId}`,
+        systemPrompt: SKILL_DRAFT_SYSTEM_PROMPT,
+        userPrompt: buildSkillDraftUserPrompt({ name: requestedName, description: expandedDescription, language: this.language, scope }),
+        // Bounded so a stalled response surfaces as a dialog error instead of
+        // an unbounded wait: the main-request timeout may be an hour.
+        maxOutputTokens: 3072,
+        timeoutMs: Math.min(getConfiguredModelRequestTimeoutMs(), SKILL_DRAFT_REQUEST_TIMEOUT_CAP_MS),
+        streamIdleTimeoutMs: SKILL_DRAFT_STREAM_IDLE_TIMEOUT_MS,
+        signal: controller.signal,
+        settings: {
+          thinkingEnabled: requestedEffort.thinkingEnabled,
+          reasoningEffort: requestedEffort.reasoningEffort
+        },
+        onProgress: (status) => this.postCreateSkillActivity(status),
+        globalStorageUri: this.globalStorageUri,
+        sessionId: tempSession.id
+      });
+      this.postCreateSkillActivity({ base: 'thinking', phase: 'finalizing' });
+      const parsed = parseSkillDraftModelOutput(text, { name: requestedName, language: this.language });
+      if (parsed.warning || !parsed.skillMarkdown.trim() || !parsed.openaiYaml.trim()) {
+        throw new Error(this.t('createSkillAutoFillIncomplete'));
+      }
+      if (parsed.name !== requestedName) throw new Error(this.t('skillDraftNameMismatch'));
+      let workspaceFolder: vscode.WorkspaceFolder | undefined;
+      if (scope === 'workspace') {
+        const shared = await resolveSharedScope({ cwd: session.projectScopeUri ? vscode.Uri.parse(session.projectScopeUri) : undefined });
+        workspaceFolder = shared ? { uri: shared.cwd, name: shared.cwd.path.split('/').at(-1) ?? 'project', index: 0 } : undefined;
+        if (!workspaceFolder) throw new Error(this.t('createSkillWorkspaceRequired'));
       }
       const draft = this.skillCreator.createDraft({
-        workspaceFolder,
-        rawName: message.name,
-        description: message.description,
-        language: this.language,
-        draftContent: message.skillMarkdown || message.openaiYaml
-          ? { skillMarkdown: message.skillMarkdown, openaiYaml: message.openaiYaml }
-          : undefined
+        workspaceFolder, scope,
+        rawName: requestedName, description, language: this.language,
+        draftContent: { skillMarkdown: parsed.skillMarkdown, openaiYaml: parsed.openaiYaml }
       });
-
       for (const file of draft.files) {
         if (this.changeSets.toWebviewState(session.id).some(set => set.files.some(item => item.uri === file.targetUri.toString() && !['discarded', 'reverted'].includes(item.status))) || await this.uriExists(file.targetUri)) {
-          vscode.window.showErrorMessage(this.t('createSkillAlreadyExists', { label: file.label }));
-          return;
+          throw new Error(this.t('createSkillAlreadyExists', { label: file.label }));
         }
       }
-      if (this.isBusy || this.isStartingRun || !vscode.workspace.isTrusted || this.sessionStore.activeSessionId !== session.id) return;
-      if (this.sessionApprovalMode(session.id) === 'readonly') return;
+      if (!vscode.workspace.isTrusted || this.sessionStore.activeSessionId !== session.id
+        || session.approvalMode === 'readonly') {
+        throw new Error(this.t('readonlyModeBlocked'));
+      }
       const edits = draft.files.map(file => createFullTextDraftEdit({
         id: randomUUID(), uri: file.targetUri.toString(), label: file.label, action: 'create', content: file.content, reason: draft.reason
       }));
@@ -5752,63 +5837,36 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       });
       await this.persistMainState(() => this.sessionStore.persist());
       this.postState();
-      this.postToWebview({ type: 'skillDraftCreated', label: draft.label });
-      vscode.window.showInformationMessage(this.t('createSkillDraftCreated', { label: draft.label }));
+      this.postToWebview({ type: 'createSkillCreated', requestId, label: draft.label });
     } catch (error) {
-      vscode.window.showErrorMessage(this.t('cannotCreateSkillDraft', { message: getErrorMessage(error) }));
-    } finally { this.creatingSkill = false; }
+      this.postToWebview({ type: 'createSkillFailed', requestId, error: getErrorMessage(error) });
+    } finally {
+      this.creatingSkill = false;
+      if (this.creatingSkillRequestId === requestId) this.creatingSkillRequestId = '';
+      if (this.creatingSkillAbortController === controller) this.creatingSkillAbortController = undefined;
+      // One temporary session at a time: always release it, including failure.
+      if (this.creatingSkillTempSession === tempSession) this.creatingSkillTempSession = undefined;
+    }
   }
 
-  /**
-   * One isolated model request that drafts Skill content from a description.
-   * It writes nothing: the webview receives an editable draft that becomes a
-   * pending DraftEdit only through the ordinary Create Draft path. A failure
-   * keeps every field the user already filled in.
-   */
-  private async generateSkillDraft(message: Extract<WebviewMessage, { type: 'generateSkillDraft' }>): Promise<void> {
-    const requestId = message.requestId;
-    try {
-      if (this.sessionStore.getActiveSession().approvalMode === 'readonly') throw new Error(this.t('readonlyModeBlocked'));
-      if (!vscode.workspace.isTrusted) throw new Error(this.t('createSkillWorkspaceUntrusted'));
-      const description = String(message.description ?? '').trim();
-      if (!description) throw new Error(this.t('createSkillDescriptionRequired'));
-      const model = findModelBySelection(this.availableModels, { sourceId: message.sourceId, modelId: message.modelId });
-      if (!model || model.agentCompatible === false) throw new Error(this.t('createSkillAutoFillNoModel'));
-      const sourceConfig = await this.resolveModelSelectionSource(model);
-      if (!sourceConfig.apiKey.trim() && requiresModelSourceApiKey(sourceConfig)) {
-        throw new MissingModelSourceApiKeyError(this.language);
-      }
-      // The name is normalized before it constrains the model, so the generated
-      // frontmatter name agrees with the directory the host will create.
-      const rawName = String(message.name ?? '').trim();
-      const requestedName = rawName ? normalizeSkillName(rawName, this.language) : '';
-      // The bundled create-skill Skill owns the generation rules. Read its current
-      // SKILL.md body on every request so editing that file changes the draft
-      // contract without touching interface code.
-      const systemPrompt = await loadCreateSkillInstructions(this.extensionUri).catch(() => {
-        throw new Error(this.t('skillDraftInstructionsUnavailable'));
-      });
-      const text = await requestOneShotText({
-        model, sourceConfig, language: this.language,
-        purpose: 'skill_draft', requestId: `skill_draft_${requestId}`,
-        systemPrompt,
-        userPrompt: buildSkillDraftUserPrompt({ name: requestedName, description, language: this.language }),
-        maxOutputTokens: 3072, timeoutMs: getConfiguredModelRequestTimeoutMs(),
-        globalStorageUri: this.globalStorageUri,
-        sessionId: this.sessionStore.activeSessionId
-      });
-      const parsed = parseSkillDraftModelOutput(text, { name: requestedName, language: this.language });
-      this.postToWebview({
-        type: 'skillDraftGenerated', requestId,
-        name: parsed.name,
-        description: parsed.description,
-        skillMarkdown: parsed.skillMarkdown,
-        openaiYaml: parsed.openaiYaml,
-        ...(parsed.warning ? { warning: this.t('createSkillAutoFillIncomplete') } : {})
-      });
-    } catch (error) {
-      this.postToWebview({ type: 'skillDraftGenerated', requestId, error: getErrorMessage(error) });
-    }
+  /** Real runtime activity of the dialog's own run, never the viewed session's. */
+  private postCreateSkillActivity(activity: { base: string; phase: string;
+    reconnectAttempt?: number; maxReconnectAttempts?: number }): void {
+    if (!this.creatingSkillRequestId) return;
+    this.postToWebview({
+      type: 'skillDescriptionActivity',
+      requestId: this.creatingSkillRequestId,
+      activity: { ...activity, sequence: this.agentActivitySequence + 1, updatedAt: new Date().toISOString() }
+    });
+  }
+
+  /** Closing the dialog aborts its own run and releases the temporary session. */
+  private cancelCreateSkill(requestId: string): void {
+    if (!this.creatingSkill) return;
+    if (requestId && this.creatingSkillRequestId && requestId !== this.creatingSkillRequestId) return;
+    this.creatingSkillAbortController?.abort();
+    this.postCreateSkillActivity({ base: 'idle', phase: 'idle' });
+    this.creatingSkillTempSession = undefined;
   }
 
   private async uriExists(uri: vscode.Uri): Promise<boolean> {
@@ -13021,7 +13079,7 @@ function isApprovalMutationMessage(type: WebviewMessage['type']): boolean {
     'editUserPrompt',
     'continueAgentTask',
     'continueRepair',
-    'createSkillDraft',
+    'createSkillFromPrompt',
     'applyDraftEdit',
     'discardDraftEdit',
     'applyChangeSet',

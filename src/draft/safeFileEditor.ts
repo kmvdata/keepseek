@@ -7,7 +7,7 @@ import { getConfiguredPatchSettings } from '../shared/config';
 import { formatBytes } from '../shared/format';
 import { decodeRollbackSafeUtf8Text } from '../shared/safeTextSnapshot';
 import { findSensitiveEvidence } from '../approvals/sensitiveText';
-import { assertOperationPath } from '../approvals/authorization/protectedTargets';
+import { assertOperationPath, isUserSkillScaffoldPath } from '../approvals/authorization/protectedTargets';
 import { assertCleanDraftEditTarget, findDraftEditTargetTabs, inspectDraftEditTarget } from '../approvals/authorization/editTargets';
 import { fileIdentity } from '../approvals/authorization/projectLaunchIdentity';
 import { shouldSkipTextUri } from '../shared/textFileGuards';
@@ -292,7 +292,8 @@ export class SafeFileEditor {
     if (!vscode.workspace.isTrusted) throw new Error('DraftEdit requires a trusted workspace.');
     this.checkApproval(edit, approval);
     const skillScaffold = approval?.skillScaffold === true && edit.kind === 'full_text_v1'
-      && edit.action === 'create' && !!vscode.workspace.getWorkspaceFolder(uri);
+      && edit.action === 'create'
+      && (!!vscode.workspace.getWorkspaceFolder(uri) || (uri.scheme === 'file' && isUserSkillScaffoldPath(uri.fsPath)));
     this.assertWorkspaceTarget(uri, edit.label, approval?.authorizedUri, skillScaffold);
     if (edit.kind === 'move_v1') {
       const target = vscode.Uri.parse(edit.targetUri);

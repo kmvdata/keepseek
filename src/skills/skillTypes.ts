@@ -92,9 +92,7 @@ export interface SkillStateView {
 export const SKILL_FILE_NAME = 'SKILL.md';
 export const BUILTIN_GEN_PROMPT_NAME = 'gen-prompt';
 export const BUILTIN_GEN_PROMPT_ID = 'builtin:gen-prompt';
-export const BUILTIN_CREATE_SKILL_NAME = 'create-skill';
-export const BUILTIN_CREATE_SKILL_ID = 'builtin:create-skill';
-export const BUILTIN_SKILL_NAMES = [BUILTIN_GEN_PROMPT_NAME, BUILTIN_CREATE_SKILL_NAME] as const;
+export const BUILTIN_SKILL_NAMES = [BUILTIN_GEN_PROMPT_NAME] as const;
 
 export function builtinSkillIdForName(name: string): string {
   return `builtin:${name}`;
@@ -106,10 +104,6 @@ export function isBuiltinSkill(skill: Pick<SkillManifest, 'source'>): boolean {
 
 export function isBuiltinGenPrompt(skill: Pick<SkillManifest, 'id' | 'source'>): boolean {
   return skill.source === 'builtin' && skill.id === BUILTIN_GEN_PROMPT_ID;
-}
-
-export function isBuiltinCreateSkill(skill: Pick<SkillManifest, 'id' | 'source'>): boolean {
-  return skill.source === 'builtin' && skill.id === BUILTIN_CREATE_SKILL_ID;
 }
 
 export function createSkillId(source: SkillSource, rootUri: vscode.Uri): string {

@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto';
 import type { ModelSourceConfigSnapshot } from '../accounts/types';
 import { isOfficialAnthropicSource, isOfficialDeepSeekSource, requiresModelSourceApiKey } from '../accounts/sourceCapabilities';
 import type { KeepseekLanguage } from '../shared/i18n';
-import type { KeepseekModel, ProviderCacheObservation, ProviderUsageLedgerRecord, UsageEvent, UsagePriceSnapshot } from '../shared/types';
+import type { AgentSettings, KeepseekModel, ProviderCacheObservation, ProviderUsageLedgerRecord, UsageEvent, UsagePriceSnapshot } from '../shared/types';
 import type { DeepSeekChatRequestBody } from './deepseek/types';
 import { createProviderClient } from './providers/factory';
 import type { AnthropicMessagesRequestBody } from './providers/anthropicTypes';
@@ -29,9 +29,12 @@ export function buildOneShotTextProviderBody(input: {
   maxOutputTokens?: number;
   cacheControl?: AnthropicMessagesRequestBody['cache_control'];
   jsonObject?: boolean;
+  /** Effort of this single request; it never changes any conversation's settings. */
+  settings?: OneShotThinkingSettings;
 }): DeepSeekChatRequestBody | OpenAiResponsesRequestBody | AnthropicMessagesRequestBody {
+  const settings = normalizeOneShotThinkingSettings(input.settings);
   const modelMaxTokens = getAgentRuntimeProfile(input.model ?? { id: input.modelId, label: input.modelId, provider: input.provider },
-    { thinkingEnabled: false, reasoningEffort: 'high' }).maxTokens;
+    settings).maxTokens;
   const maxTokens = input.maxOutputTokens === undefined ? modelMaxTokens
     : Math.min(modelMaxTokens, Math.max(1, Math.floor(input.maxOutputTokens)));
   if (input.provider === 'openai-responses') {
@@ -45,20 +48,26 @@ export function buildOneShotTextProviderBody(input: {
       store: false,
       max_output_tokens: maxTokens,
       temperature: 0,
-      top_p: 0.1
+      top_p: 0.1,
+      ...(settings.thinkingEnabled ? { reasoning: { effort: 'high' as const } } : {})
     };
   }
   if (input.provider === 'anthropic-compatible') {
+    const anthropicThinking = getOneShotAnthropicThinking(input.model, settings, maxTokens);
     return {
       model: input.modelId,
       system: [{ type: 'text', text: input.systemPrompt }],
       messages: [{ role: 'user', content: [{ type: 'text', text: input.userPrompt }] }],
       stream: true,
       max_tokens: maxTokens,
-      temperature: 0,
+      // Extended thinking requires temperature 1 on this protocol.
+      temperature: anthropicThinking.thinking ? 1 : 0,
+      ...(anthropicThinking.thinking ? { thinking: anthropicThinking.thinking } : {}),
+      ...(anthropicThinking.outputConfig ? { output_config: anthropicThinking.outputConfig } : {}),
       ...(input.cacheControl ? { cache_control: input.cacheControl } : {})
     };
   }
+  const deepseekThinking = input.provider === 'deepseek' && settings.thinkingEnabled;
   return {
     model: input.modelId,
     messages: [
@@ -66,14 +75,73 @@ export function buildOneShotTextProviderBody(input: {
       { role: 'user', content: input.userPrompt }
     ],
     stream: true,
-    enable_thinking: input.provider === 'qwencloud' ? false : undefined,
-    thinking: input.provider === 'deepseek' ? { type: 'disabled' } : undefined,
-    temperature: 0,
-    top_p: 0.1,
+    enable_thinking: input.provider === 'qwencloud' ? settings.thinkingEnabled : undefined,
+    thinking: input.provider === 'deepseek'
+      ? { type: settings.thinkingEnabled ? 'enabled' as const : 'disabled' as const }
+      : undefined,
+    ...(deepseekThinking ? { reasoning_effort: settings.reasoningEffort } : {}),
+    temperature: deepseekThinking ? 1 : 0,
+    top_p: deepseekThinking ? 1 : 0.1,
     max_tokens: maxTokens,
     ...(input.jsonObject ? { response_format: { type: 'json_object' } } : {}),
     stream_options: { include_usage: true }
   };
+}
+
+/** Effort settings one isolated request honors; they never touch a session. */
+type OneShotThinkingSettings = Pick<AgentSettings, 'thinkingEnabled' | 'reasoningEffort'>;
+
+const ONE_SHOT_NON_THINKING_SETTINGS: OneShotThinkingSettings = {
+  thinkingEnabled: false,
+  reasoningEffort: 'high'
+};
+
+function normalizeOneShotThinkingSettings(value: OneShotThinkingSettings | undefined): OneShotThinkingSettings {
+  if (!value) return ONE_SHOT_NON_THINKING_SETTINGS;
+  return {
+    thinkingEnabled: value.thinkingEnabled === true,
+    reasoningEffort: value.reasoningEffort === 'max' ? 'max' : 'high'
+  };
+}
+
+function getOneShotAnthropicThinking(
+  model: KeepseekModel | undefined,
+  settings: OneShotThinkingSettings,
+  maxTokens: number
+): { thinking?: AnthropicMessagesRequestBody['thinking']; outputConfig?: AnthropicMessagesRequestBody['output_config'] } {
+  if (!settings.thinkingEnabled) return {};
+  const capabilities = model?.anthropicCapabilities;
+  if (capabilities?.thinking === 'adaptive') {
+    return {
+      thinking: { type: 'adaptive', display: 'summarized' },
+      ...(settings.reasoningEffort === 'max' && capabilities.effort?.includes('max')
+        ? { outputConfig: { effort: 'max' as const } }
+        : {})
+    };
+  }
+  if (capabilities?.thinking === 'enabled') {
+    const maximumBudget = Math.floor(maxTokens) - 1;
+    if (maximumBudget < 1_024) return {};
+    const target = settings.reasoningEffort === 'max' ? 32_768 : 8_192;
+    return { thinking: { type: 'enabled', budget_tokens: Math.min(target, maximumBudget) } };
+  }
+  return {};
+}
+
+/** The admitted output cap can be far below the declared one. Keep the reasoning
+ * budget strictly below `max_tokens`, degrading to non-thinking otherwise, so the
+ * request is never rejected after admission. */
+function clampOneShotAnthropicThinkingBudget(
+  body: DeepSeekChatRequestBody | OpenAiResponsesRequestBody | AnthropicMessagesRequestBody,
+  admittedMaxOutputTokens: number
+): void {
+  if (!('system' in body) || body.thinking?.type !== 'enabled') return;
+  const limit = Math.floor(admittedMaxOutputTokens) - 1;
+  if (limit < 1_024) {
+    body.thinking = undefined;
+    return;
+  }
+  body.thinking = { type: 'enabled', budget_tokens: Math.min(body.thinking.budget_tokens, limit) };
 }
 
 export interface OneShotTextRequestInput {
@@ -84,16 +152,23 @@ export interface OneShotTextRequestInput {
   language: KeepseekLanguage;
   /** Isolated auxiliary purpose; never a tool-enabled child task. */
   purpose: 'approval_review' | 'session_title' | 'skill_draft';
+  /** Effort of this single request; absent keeps the historical non-thinking request. */
+  settings?: OneShotThinkingSettings;
   /** Stable host claim ID, reused for storage retries rather than model retries. */
   requestId?: string;
   maxOutputTokens?: number;
   timeoutMs?: number;
+  /** Per-attempt idle bound on a stalled response; 0 keeps the historical unlimited wait. */
+  streamIdleTimeoutMs?: number;
   deadlineAt?: number;
   signal?: AbortSignal;
   globalStorageUri?: vscode.Uri;
   taskCostBudget?: AgentRequest['taskCostBudget'];
   taskRunBudget?: AgentRequest['taskRunBudget'];
   onUsage?: (event: UsageEvent) => void;
+  /** Real transport/model progress for a caller that renders a live status line. */
+  onProgress?: (status: { base: 'thinking' | 'waiting'; phase: string; reconnectAttempt?: number;
+    maxReconnectAttempts?: number; detail?: string }) => void;
   onUsageLedgerRecord?: (record: ProviderUsageLedgerRecord) => Promise<void> | void;
   /** Persist shared reservations before dispatch and settled state after cleanup. */
   onBudgetChanged?: () => Promise<void> | void;
@@ -148,13 +223,14 @@ export async function requestOneShotText(input: OneShotTextRequestInput): Promis
     cacheControl: isTitle && isOfficialAnthropicSource(input.sourceConfig) ? { type: 'ephemeral' } : undefined,
     // Only the approval-review prompt asks for JSON. Skill drafts follow the
     // bundled create-skill Skill's plain-text delimiter contract.
-    jsonObject: input.purpose === 'approval_review' && isOfficialDeepSeekSource(input.sourceConfig)
+    jsonObject: input.purpose === 'approval_review' && isOfficialDeepSeekSource(input.sourceConfig),
+    settings: input.settings
   });
   // Use the same admission estimator/calibration as all other Provider requests,
   // while respecting this auxiliary request's smaller output cap.
   const admittedModel = maxOutputTokens === undefined ? input.model
     : { ...input.model, maxOutputTokens: Math.min(getAgentRuntimeProfile(input.model,
-      { thinkingEnabled: false, reasoningEffort: 'high' }).maxTokens, Math.max(1, Math.floor(maxOutputTokens))) };
+      normalizeOneShotThinkingSettings(input.settings)).maxTokens, Math.max(1, Math.floor(maxOutputTokens))) };
   const budget = await loadProviderRequestBudget({ model: admittedModel, sourceId: input.sourceConfig.sourceId,
     baseUrl: input.sourceConfig.baseUrl, provider: input.sourceConfig.provider, body }, input.globalStorageUri);
   if (isTitle && input.taskRunBudget) {
@@ -164,6 +240,7 @@ export async function requestOneShotText(input: OneShotTextRequestInput): Promis
     budget.actualMaxOutputTokens = Math.min(budget.actualMaxOutputTokens, available - budget.inputBudgetTokens);
     if (budget.actualMaxOutputTokens < 1) throw new OneShotTextRequestError('budget_exhausted', 'Insufficient title token budget');
   }
+  clampOneShotAnthropicThinkingBudget(body, budget.actualMaxOutputTokens);
   applyProviderRequestBudget(body, budget);
   const attemptSnapshots: UsagePriceSnapshot[] = [];
   const attemptCacheObservations: ProviderCacheObservation[] = [];
@@ -180,16 +257,28 @@ export async function requestOneShotText(input: OneShotTextRequestInput): Promis
   try {
     response = await createProviderClient(input.sourceConfig.provider).createModelResponse({
       apiKey: input.sourceConfig.apiKey, baseUrl: input.sourceConfig.baseUrl,
-      streamIdleTimeoutMs: 0, maxRequestRetries: 0, requestRetryBaseMs: 250
+      streamIdleTimeoutMs: input.streamIdleTimeoutMs ?? 0, maxRequestRetries: 0, requestRetryBaseMs: 250
     }, {
       body, language: input.language, signal: input.signal, requestId, runDeadlineAt, preserveRetryability: !isTitle,
-      callbacks: { beforeModelRequest: async () => {
+      callbacks: {
+        onStatus: (status) => input.onProgress?.({
+          base: status.base === 'waiting' ? 'waiting' : 'thinking',
+          phase: status.phase,
+          reconnectAttempt: status.reconnectAttempt,
+          maxReconnectAttempts: status.maxReconnectAttempts,
+          detail: status.detail
+        }),
+        onDelta: (event) => input.onProgress?.({
+          base: 'thinking',
+          phase: event.type === 'reasoning' ? 'reasoning' : 'generating'
+        }),
+        beforeModelRequest: async () => {
         input.taskRunBudget?.assertCanDispatch();
         if (costBudget.limit > 0) {
           const price = createSnapshot(new Date().toISOString());
           const rates = getConfiguredModelUsagePricing(input.model.id);
           const inputBound = isTitle ? budget.inputBudgetTokens : getAgentRuntimeProfile(input.model,
-            { thinkingEnabled: false, reasoningEffort: 'high' }).contextWindowTokens;
+            normalizeOneShotThinkingSettings(input.settings)).contextWindowTokens;
           const upperCost = (inputBound
             * Math.max(price.inputRate ?? NaN, price.cacheHitRate ?? NaN, rates?.peakInputPrice ?? 0, rates?.peakCacheHitPrice ?? 0)
             + budget.actualMaxOutputTokens * Math.max(price.outputRate ?? NaN, rates?.peakOutputPrice ?? 0)) / 1_000_000;
