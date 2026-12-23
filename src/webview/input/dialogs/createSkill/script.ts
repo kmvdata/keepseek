@@ -67,6 +67,9 @@ export const createSkillImplementationFragment: WebviewFragment = {
         }
         createSkillPendingRequestId = '';
         setCreateSkillRunning(false);
+        // Closing or cancelling always clears the dialog's own status line, so a
+        // cancelled generation never leaves a stale activity line behind.
+        applySkillDescriptionActivity({ base: 'idle', phase: 'idle' });
         clearSkillDescriptionReferenceMenu(false);
         setSkillDescriptionCommandMenuOpen(false);
         createSkillOverlay.classList.add('hidden');

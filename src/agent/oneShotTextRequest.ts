@@ -169,6 +169,8 @@ export interface OneShotTextRequestInput {
   /** Real transport/model progress for a caller that renders a live status line. */
   onProgress?: (status: { base: 'thinking' | 'waiting'; phase: string; reconnectAttempt?: number;
     maxReconnectAttempts?: number; detail?: string }) => void;
+  /** Real transport activity (bytes, SSE events, content) for a live status line. */
+  onActivity?: (kind: 'network' | 'event' | 'content' | 'request' | 'retry') => void;
   onUsageLedgerRecord?: (record: ProviderUsageLedgerRecord) => Promise<void> | void;
   /** Persist shared reservations before dispatch and settled state after cleanup. */
   onBudgetChanged?: () => Promise<void> | void;
@@ -268,6 +270,7 @@ export async function requestOneShotText(input: OneShotTextRequestInput): Promis
           maxReconnectAttempts: status.maxReconnectAttempts,
           detail: status.detail
         }),
+        onActivity: (kind) => input.onActivity?.(kind),
         onDelta: (event) => input.onProgress?.({
           base: 'thinking',
           phase: event.type === 'reasoning' ? 'reasoning' : 'generating'

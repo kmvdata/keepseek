@@ -44,6 +44,9 @@ export const skillDescriptionStateFragment: WebviewFragment = {
       var skillDescriptionStatusRotationTimer = 0;
       var skillDescriptionStatusRotationIndex = 0;
       var skillDescriptionActivity = { base: 'idle', phase: 'idle' };
+      // Host stamps the panel derives the same stall wording from as the main
+      // composer: phase start, last network byte, last content delta.
+      var skillDescriptionActivityStamps = { phaseStartedAt: '', lastNetworkAt: '', lastContentAt: '' };
       var skillDescriptionStatusPools = {
         preparing: ['agentStatusPreparingContext', 'agentStatusPreparingRequest'],
         expanding_references: ['agentStatusExpandingReferences', 'agentStatusPreparingRequest'],
@@ -467,8 +470,34 @@ export const skillDescriptionStatusFragment: WebviewFragment = {
         if (skillDescriptionStatusRotationTimer) { return; }
         skillDescriptionStatusRotationTimer = setInterval(function() {
           skillDescriptionStatusRotationIndex += 1;
-          setSkillDescriptionStatus(getSkillDescriptionStatusPhaseText());
+          setSkillDescriptionStatus(getSkillDescriptionStatusLine());
         }, AGENT_STATUS_ROTATION_MS);
+      }
+
+      // The main composer's own wording and thresholds: a long silence must not
+      // repeat the same waiting line forever.
+      function getSkillDescriptionStallText() {
+        var stamps = skillDescriptionActivityStamps || {};
+        var now = Date.now();
+        var networkAt = Date.parse(stamps.lastNetworkAt || '');
+        var contentAt = Date.parse(stamps.lastContentAt || '');
+        var startedAt = Date.parse(stamps.phaseStartedAt || '');
+        if (!isFinite(networkAt)) {
+          if (!isFinite(startedAt)) { return ''; }
+          return now - startedAt > 60000 ? t('runConnectionSilent') : t('runWaitingHeaders');
+        }
+        if (now - networkAt > 60000) { return t('runConnectionSilent'); }
+        if (!isFinite(contentAt) || now - contentAt > 30000) { return t('runHeartbeatOnly'); }
+        return '';
+      }
+
+      function getSkillDescriptionStatusLine() {
+        var phase = skillDescriptionActivity.phase || 'idle';
+        if (phase === 'requesting_model' || phase === 'reasoning' || phase === 'generating') {
+          var stall = getSkillDescriptionStallText();
+          if (stall) { return stall; }
+        }
+        return getSkillDescriptionStatusPhaseText();
       }
 
       // The host reports real runtime activity over the interaction channel; the
@@ -476,6 +505,11 @@ export const skillDescriptionStatusFragment: WebviewFragment = {
       function applySkillDescriptionActivity(activity) {
         var normalized = normalizeAgentActivity(activity);
         skillDescriptionActivity = normalized;
+        skillDescriptionActivityStamps = {
+          phaseStartedAt: activity && typeof activity.phaseStartedAt === 'string' ? activity.phaseStartedAt : '',
+          lastNetworkAt: activity && typeof activity.lastNetworkAt === 'string' ? activity.lastNetworkAt : '',
+          lastContentAt: activity && typeof activity.lastContentAt === 'string' ? activity.lastContentAt : ''
+        };
         if (normalized.base === 'idle' || normalized.phase === 'idle') {
           stopSkillDescriptionStatusRotation();
           setSkillDescriptionStatus('');
@@ -486,12 +520,15 @@ export const skillDescriptionStatusFragment: WebviewFragment = {
           setSkillDescriptionStatus(getSkillDescriptionStatusPhaseText());
           return;
         }
-        setSkillDescriptionStatus(getSkillDescriptionStatusPhaseText());
+        setSkillDescriptionStatus(getSkillDescriptionStatusLine());
         startSkillDescriptionStatusRotation();
       }
 
       function onSkillDescriptionActivity(message) {
         if (!message) { return; }
+        // A frame from a cancelled or finished dialog must never paint here.
+        if (typeof message.requestId === 'string' && message.requestId
+          && typeof createSkillPendingRequestId === 'string' && message.requestId !== createSkillPendingRequestId) { return; }
         applySkillDescriptionActivity(message.activity || { base: 'idle', phase: 'idle' });
       }
 `.slice(1)

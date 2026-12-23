@@ -15,6 +15,14 @@ export const SKILL_DRAFT_DESCRIPTION_MAX_CHARS = 64;
 export const SKILL_DRAFT_STREAM_IDLE_TIMEOUT_MS = 90_000;
 /** Hard ceiling on the whole generation, even while keep-alive bytes arrive. */
 export const SKILL_DRAFT_REQUEST_TIMEOUT_CAP_MS = 300_000;
+/** One deadline for the dialog action as a whole: the stages before the physical
+ * request (source resolution, reference expansion, budget admission) share it
+ * with the request itself, so nothing in this flow inherits the hour-long main
+ * request timeout. */
+export const SKILL_DRAFT_TOTAL_TIMEOUT_MS = SKILL_DRAFT_REQUEST_TIMEOUT_CAP_MS;
+/** Interval for republishing the current phase with fresh activity stamps: the
+ * panel needs live timestamps to tell a silent connection from a heartbeat. */
+export const SKILL_DRAFT_ACTIVITY_HEARTBEAT_MS = 5_000;
 
 /** How a model response is split into the two editable drafts. The bundled
  * create-skill Skill owns the generation rules; this module only transports and
