@@ -20,6 +20,10 @@ export const SKILL_DRAFT_REQUEST_TIMEOUT_CAP_MS = 300_000;
  * with the request itself, so nothing in this flow inherits the hour-long main
  * request timeout. */
 export const SKILL_DRAFT_TOTAL_TIMEOUT_MS = SKILL_DRAFT_REQUEST_TIMEOUT_CAP_MS;
+/** Bound for the local stages before the physical request (model source
+ * resolution and reference expansion). They already share the dialog's overall
+ * deadline; this cap keeps a stalled local read from consuming all of it. */
+export const SKILL_DRAFT_PRE_REQUEST_TIMEOUT_MS = 20_000;
 /** Interval for republishing the current phase with fresh activity stamps: the
  * panel needs live timestamps to tell a silent connection from a heartbeat. */
 export const SKILL_DRAFT_ACTIVITY_HEARTBEAT_MS = 5_000;

@@ -232,6 +232,7 @@ import {
   buildSkillDraftUserPrompt,
   parseSkillDraftModelOutput,
   SKILL_DRAFT_ACTIVITY_HEARTBEAT_MS,
+  SKILL_DRAFT_PRE_REQUEST_TIMEOUT_MS,
   SKILL_DRAFT_REQUEST_TIMEOUT_CAP_MS,
   SKILL_DRAFT_STREAM_IDLE_TIMEOUT_MS,
   SKILL_DRAFT_TOTAL_TIMEOUT_MS
@@ -547,13 +548,15 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   /** Activity snapshot of the dialog's own run; also the heartbeat payload. */
   private createSkillActivity?: { base: string; phase: string; detail?: string;
     reconnectAttempt?: number; maxReconnectAttempts?: number;
-    phaseStartedAt: string; lastNetworkAt: string; lastContentAt: string };  private createSkillActivityHeartbeat?: ReturnType<typeof setInterval>;
+    phaseStartedAt: string; lastNetworkAt: string; lastContentAt: string };
+  private createSkillActivityHeartbeat?: ReturnType<typeof setInterval>;
   private createSkillActivitySequence = 0;
   private createSkillActivityLastPostAt = 0;
   /** Timestamps of observed transport bytes/content: the panel derives the same
    * stall wording as the main composer from these stamps. */
   private createSkillNetworkAt = '';
-  private createSkillContentAt = '';  private readonly backgroundRunCoordinator: BackgroundRunCoordinator;
+  private createSkillContentAt = '';
+  private readonly backgroundRunCoordinator: BackgroundRunCoordinator;
   private readonly backgroundRunStatusBar = new BackgroundRunStatusBar();
   private readonly sessionTraceLogUris = new Map<string, string>();
   private readonly taskPlansBySession = new Map<string, TaskPlan>();
@@ -5755,6 +5758,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     // One deadline for the whole dialog action; every stage below runs against it.
     const deadlineAt = Date.now() + SKILL_DRAFT_TOTAL_TIMEOUT_MS;
     const controller = new AbortController();
+    // Local stages get their own cap, still bounded by the shared deadline.
+    const preRequestDeadlineAt = Math.min(deadlineAt, Date.now() + SKILL_DRAFT_PRE_REQUEST_TIMEOUT_MS);
     this.creatingSkill = true;
     this.creatingSkillRequestId = requestId;
     this.creatingSkillRunKey = runKey;
@@ -5770,7 +5775,9 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     }, SKILL_DRAFT_ACTIVITY_HEARTBEAT_MS);
     heartbeat.unref?.();
     this.createSkillActivityHeartbeat = heartbeat;
-    const owned = (): boolean => this.creatingSkillRunKey === runKey && !controller.signal.aborted;
+    // Ownership is only the invocation identity: a timeout aborts the transport
+    // but still owes the dialog a readable failure, while cancel clears the key.
+    const owned = (): boolean => this.creatingSkillRunKey === runKey;
     let tempSession: ChatSession | undefined;
     try {
       const session = this.sessionStore.getActiveSession();
@@ -5791,7 +5798,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       tempSession = dialogSession;
       this.creatingSkillTempSession = dialogSession;
       this.postCreateSkillActivity({ base: 'thinking', phase: 'preparing' });
-      const sourceConfig = await this.runBoundedCreateSkillStage(deadlineAt, controller.signal,
+      const sourceConfig = await this.runBoundedCreateSkillStage(preRequestDeadlineAt, controller,
         () => this.resolveModelSelectionSource(model));
       if (!sourceConfig.apiKey.trim() && requiresModelSourceApiKey(sourceConfig)) {
         throw new MissingModelSourceApiKeyError(this.language);
@@ -5800,7 +5807,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       // workspace paths inline here, and no new external grant is created.
       const referenceInlineLimits = resolveReferenceInlineLimits({ model });
       this.postCreateSkillActivity({ base: 'thinking', phase: 'expanding_references' });
-      const expandedDescription = await this.runBoundedCreateSkillStage(deadlineAt, controller.signal,
+      const expandedDescription = await this.runBoundedCreateSkillStage(preRequestDeadlineAt, controller,
         () => expandPromptReferencesInPrompt(description, {
           referenceInlineLimits: {
             smallFileChars: referenceInlineLimits.smallFileChars,
@@ -5817,7 +5824,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       if (!owned()) return;
       this.postCreateSkillActivity({ base: 'thinking', phase: 'requesting_model' });
       // The physical request shares the dialog's own deadline and cancellation.
-      const text = await this.runBoundedCreateSkillStage(deadlineAt, controller.signal, () => requestOneShotText({
+      const text = await this.runBoundedCreateSkillStage(deadlineAt, controller, () => requestOneShotText({
         model, sourceConfig, language: this.language,
         purpose: 'skill_draft', requestId: `skill_draft_${requestId}`,
         systemPrompt: SKILL_DRAFT_SYSTEM_PROMPT,
@@ -5937,11 +5944,17 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   private flushCreateSkillActivity(runKey: string, requestId: string): void {
     const activity = this.createSkillActivity;
     if (!activity || this.creatingSkillRunKey !== runKey || this.creatingSkillRequestId !== requestId) return;
+    // Every emission reports the stamps observed right now. A real stall stays
+    // visible only because nothing refreshed them; a live stream must never
+    // inherit an old timestamp from an earlier phase.
+    const fresh = { ...activity,
+      lastNetworkAt: this.createSkillNetworkAt, lastContentAt: this.createSkillContentAt };
+    this.createSkillActivity = fresh;
     this.createSkillActivityLastPostAt = Date.now();
     this.postToWebview({
       type: 'skillDescriptionActivity',
       requestId,
-      activity: { ...activity, sequence: ++this.createSkillActivitySequence, updatedAt: new Date().toISOString() }
+      activity: { ...fresh, sequence: ++this.createSkillActivitySequence, updatedAt: new Date().toISOString() }
     });
   }
 
@@ -5957,20 +5970,30 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   /** One stage of the dialog action under its shared deadline and cancellation:
    * model lookup, reference expansion and the request can none of them hold the
    * dialog open past the deadline or after a cancel. */
-  private async runBoundedCreateSkillStage<T>(deadlineAt: number, signal: AbortSignal,
+  private async runBoundedCreateSkillStage<T>(deadlineAt: number, controller: AbortController,
     work: () => Promise<T>): Promise<T> {
+    const signal = controller.signal;
     if (signal.aborted) throw new Error('create_skill_cancelled');
     const remaining = deadlineAt - Date.now();
     if (remaining <= 0) throw new Error(this.t('createSkillDraftTimeout'));
     let timer: ReturnType<typeof setTimeout> | undefined;
     let onAbort: (() => void) | undefined;
     const gate = new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(() => reject(new Error(this.t('createSkillDraftTimeout'))), remaining);
+      timer = setTimeout(() => {
+        // Settle the stage as a readable timeout first, then release the
+        // transport: the dialog must neither hang nor leave a request behind.
+        reject(new Error(this.t('createSkillDraftTimeout')));
+        controller.abort(new Error('create_skill_timeout'));
+      }, remaining);
       onAbort = () => reject(new Error('create_skill_cancelled'));
       signal.addEventListener('abort', onAbort, { once: true });
     });
+    // The abandoned stage may reject later (for example after the timeout aborts
+    // the transport). Observe it so it never becomes an unhandled rejection.
+    const workPromise = work();
+    workPromise.catch(() => undefined);
     try {
-      return await Promise.race([work(), gate]);
+      return await Promise.race([workPromise, gate]);
     } finally {
       if (timer) clearTimeout(timer);
       if (onAbort) signal.removeEventListener('abort', onAbort);
