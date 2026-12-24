@@ -127,7 +127,8 @@ export class StreamParser {
         const eventResult = this.consumeSseEvent(
           rawEvent, language, contentParts, reasoningParts, toolCallParts,
           contentDisplayFilter, reasoningDisplayFilter, callbacks, options, final,
-          stream.progress.semanticComplete, (observed) => { usage = mergeProviderStreamUsage(usage, observed); stream.publish(usage); }
+          stream.progress.semanticComplete, (observed) => { usage = mergeProviderStreamUsage(usage, observed); stream.publish(usage); },
+          () => stream.payload()
         );
         sawChunk = sawChunk || eventResult.sawChunk;
         finishReason = eventResult.finishReason ?? finishReason;
@@ -202,7 +203,8 @@ export class StreamParser {
     options: ProviderStreamParseOptions,
     final = false,
     semanticComplete = false,
-    onUsage?: (usage: NonNullable<DeepSeekStreamResult['usage']>) => void
+    onUsage?: (usage: NonNullable<DeepSeekStreamResult['usage']>) => void,
+    onPayload?: () => void
   ): { done: boolean; sawChunk: boolean; finishReason?: string | null; usage?: DeepSeekStreamResult['usage'] } {
     if (rawEvent.split('\n').some((line) => line.startsWith(':'))) callbacks.onActivity?.('event');
     const dataLines = rawEvent
@@ -225,6 +227,9 @@ export class StreamParser {
         continue;
       }
 
+      // Only a non-empty data payload proves model progress; the `[DONE]`
+      // sentinel is handled above and never extends the idle bound.
+      onPayload?.();
       this.recordRawSseData(data, options);
       const chunk = this.parseStreamChunk(data, language, final);
       callbacks.onActivity?.('event');

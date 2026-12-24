@@ -2036,7 +2036,7 @@ export interface AgentRunCallbacks {
   beforeModelRequest?: () => Promise<void>;
   beforeRetry?: () => Promise<void>;
   onCheckpoint?: (checkpoint: import('../agent/runCheckpoint').RunCheckpoint) => Promise<void>;
-  onActivity?: (kind: 'network' | 'event' | 'content' | 'request' | 'retry') => void;
+  onActivity?: (kind: 'network' | 'event' | 'content' | 'payload' | 'request' | 'retry') => void;
   onDelta?: (event: AgentProgressEvent) => void;
   /** Discard only the current uncommitted model attempt's displayed deltas. */
   onAttemptReset?: () => void;

@@ -62,6 +62,8 @@ export interface ProviderStreamProgress {
   lastActivityAt: number;
   httpComplete: boolean;
   tailInterrupted?: boolean;
+  /** A non-empty protocol payload arrived (not a comment/empty frame). */
+  sawPayload?: boolean;
 }
 
 export interface ProviderStreamParseOptions {
@@ -71,6 +73,8 @@ export interface ProviderStreamParseOptions {
   requestId?: string;
   attempt?: number;
   onStreamActivity?: () => void;
+  /** Real protocol payload: the only signal that may extend the idle bound. */
+  onStreamPayload?: () => void;
   onProgress?: (snapshot: ProviderStreamProgress) => void;
   signal?: AbortSignal;
 }

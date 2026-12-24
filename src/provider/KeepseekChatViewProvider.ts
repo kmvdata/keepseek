@@ -9728,7 +9728,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     };
   }
 
-  private observeRunActivity(message: ChatMessage, kind: 'network' | 'event' | 'content' | 'request' | 'retry'): void {
+  private observeRunActivity(message: ChatMessage, kind: 'network' | 'event' | 'content' | 'payload' | 'request' | 'retry'): void {
     const cp = message.runCheckpoint;
     if (!cp) return;
     const now = new Date().toISOString();

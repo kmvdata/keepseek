@@ -362,7 +362,10 @@ export async function runSkillCreationGeneration(
                 input.emit({ type: 'phaseChanged', phase });
               }
             },
-            onActivity: () => { armIdle(); },
+            // A heartbeat comment or an empty frame proves the socket is alive,
+            // not that the model advanced. Only a real payload or content delta
+            // re-arms the idle bound, so a silent model still fails on time.
+            onActivity: (kind) => { if (kind === 'payload' || kind === 'content') armIdle(); },
             onDelta: (event) => {
               armIdle();
               pushDelta(event.delta);

@@ -44,7 +44,8 @@ export class ResponsesStreamParser {
       const consume = (rawEvent: string, final = false) => {
         stream.event();
         const result = this.consumeEvent(rawEvent, language, callbacks, state, final,
-          stream.progress.semanticComplete, (observed) => { usage = mergeProviderStreamUsage(usage, observed); stream.publish(usage); });
+          stream.progress.semanticComplete, (observed) => { usage = mergeProviderStreamUsage(usage, observed); stream.publish(usage); },
+          () => stream.payload());
         sawEvent = sawEvent || result.sawEvent;
         terminalResponse = result.response ?? terminalResponse;
         if (terminalResponse) {
@@ -176,7 +177,8 @@ export class ResponsesStreamParser {
     },
     final = false,
     semanticComplete = false,
-    onUsage?: (usage: DeepSeekUsage) => void
+    onUsage?: (usage: DeepSeekUsage) => void,
+    onPayload?: () => void
   ): { sawEvent: boolean; done: boolean; response?: CompletedResponse } {
     if (rawEvent.split('\n').some((line) => line.startsWith(':'))) callbacks.onActivity?.('event');
     const data = rawEvent
@@ -191,6 +193,8 @@ export class ResponsesStreamParser {
     if (data.trim() === '[DONE]') {
       return { sawEvent: true, done: true };
     }
+    // Only a non-empty protocol event proves model progress.
+    onPayload?.();
 
     let event: Record<string, unknown>;
     try {

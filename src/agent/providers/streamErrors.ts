@@ -59,6 +59,14 @@ export class ProviderStreamReader {
     this.options.onProgress?.({ ...this.progress });
   }
 
+  /** A non-empty protocol payload arrived. A comment/heartbeat frame, an empty
+   * frame or a bare `event:`/`id:` line keeps the socket alive without proving
+   * the model advanced, so only this signal may extend the idle bound. */
+  public payload(): void {
+    this.progress.sawPayload = true;
+    this.options.onStreamPayload?.();
+  }
+
   public event(usage?: DeepSeekUsage | null): void {
     this.progress.eventCount += 1;
     this.publish(usage);

@@ -141,6 +141,10 @@ export class OpenAICompatibleClient implements ProviderClient {
     idleDeadline.catch(() => undefined);
     let abortedByRequestTimeout = false;
     let hadStreamActivity = false;
+    // Only a real protocol payload proves the model advanced. A heartbeat
+    // comment, an empty frame or a bare `event:`/`id:` line may keep the socket
+    // alive while the model is silent, so it must never extend the idle bound.
+    let payloadSeen = false;
     let hadPartialOutput = false;
     let httpComplete = false;
     let semanticComplete = false;
@@ -162,11 +166,19 @@ export class OpenAICompatibleClient implements ProviderClient {
     const language = request.language;
     const trace = request.trace;
     const diagnostics = () => ({ phase, status, providerRequestId, elapsedMs: performance.now() - monotonicStart, firstChunkMs, firstContentMs,
-      receivedBytes: responseBytes, eventCount, lastActivityAt: new Date(lastActivityAt).toISOString(),
+      receivedBytes: responseBytes, eventCount, payloadSeen, lastActivityAt: new Date(lastActivityAt).toISOString(),
       semanticComplete, httpComplete, attempt, reconnectCount: attempt });
     const abortByExternalSignal = () => { abortedByExternalSignal = true; controller.abort(); };
     const clearStreamIdleTimeout = () => { if (idleTimeout) clearTimeout(idleTimeout); idleTimeout = undefined; };
-    const resetStreamIdleTimeout = () => {
+    /**
+     * Arms the per-response idle deadline. Until the first real payload the
+     * deadline is absolute: the response-header wait, the first byte and any
+     * heartbeat comments share one window, so a connection kept open by
+     * keep-alive comments cannot postpone the first event forever. Each real
+     * payload restarts the same window, and a later stall fails at the same
+     * bound.
+     */
+    const armStreamIdleTimeout = () => {
       clearStreamIdleTimeout();
       if (config.streamIdleTimeoutMs <= 0 || semanticComplete) return;
       idleTimeout = setTimeout(() => {
@@ -174,6 +186,10 @@ export class OpenAICompatibleClient implements ProviderClient {
         controller.abort();
         rejectIdleDeadline?.(new Error('Stream idle timeout / 流式响应空闲超时'));
       }, config.streamIdleTimeoutMs);
+    };
+    const observeStreamPayload = () => {
+      payloadSeen = true;
+      armStreamIdleTimeout();
     };
     const setRunTimeout = () => {
       if (typeof request.runDeadlineAt !== 'number' || !Number.isFinite(request.runDeadlineAt)) return;
@@ -208,7 +224,7 @@ export class OpenAICompatibleClient implements ProviderClient {
         endpoint: this.safeEndpoint(frozen.url), transport: this.transportRuntime(frozen.timeoutMs) });
       if (request.signal?.aborted) abortByExternalSignal();
       else request.signal?.addEventListener('abort', abortByExternalSignal, { once: true });
-      resetStreamIdleTimeout();
+      armStreamIdleTimeout();
       setRunTimeout();
       // The same deadline covers headers and streaming for every protocol/lane.
       // Network activity must not extend this user-configured request budget.
@@ -239,7 +255,8 @@ export class OpenAICompatibleClient implements ProviderClient {
       }
       if (!response.body) return { ok: false, hadPartialOutput, hadStreamActivity, retryable: true, failureKind: 'empty_body',
         error: language === 'en' ? `${this.displayName} API returned no streaming body.` : `${this.displayName} API 未返回流式响应体。` };
-      resetStreamIdleTimeout();
+      // Response headers are not model progress, so the first-frame deadline
+      // keeps running from the request start.
       reader = response.body.getReader();
       observedBody = new ReadableStream<Uint8Array>({
         pull: async (target) => {
@@ -251,14 +268,21 @@ export class OpenAICompatibleClient implements ProviderClient {
             if (firstChunkMs === undefined) firstChunkMs = performance.now() - monotonicStart;
             hadStreamActivity = true; lastActivityAt = Date.now(); responseBytes += chunk.value.byteLength;
             if (responseBytes > 32 * 1024 * 1024) throw new Error('Streaming resource limit (32 MiB) / 流响应资源上限（32 MiB）');
-            request.callbacks?.onActivity?.('network'); resetStreamIdleTimeout(); target.enqueue(chunk.value);
+            // Bytes prove the socket is alive, not that the model advanced: only
+            // the SSE payload path may extend the idle bound.
+            request.callbacks?.onActivity?.('network'); target.enqueue(chunk.value);
           } catch (error) { target.error(error); }
         },
         cancel: async () => { controller.abort(); await reader!.cancel().catch(() => undefined); }
       });
       const result = await this.parseStream(observedBody, language, callbacks, {
         trace, requestId: request.requestId, attempt, signal: controller.signal,
-        onStreamActivity: () => { hadStreamActivity = true; resetStreamIdleTimeout(); },
+        onStreamActivity: () => { hadStreamActivity = true; },
+        onStreamPayload: () => {
+          hadStreamActivity = true;
+          request.callbacks?.onActivity?.('payload');
+          observeStreamPayload();
+        },
         onProgress: (progress) => {
           usage = progress.usage ?? usage; eventCount = progress.eventCount;
           if (progress.semanticComplete && !semanticComplete) {
@@ -290,16 +314,25 @@ export class OpenAICompatibleClient implements ProviderClient {
       } else if (abortedByRunTimeLimit) {
         failureKind = 'run_time_limit'; message = language === 'en' ? 'The agent reached the total run-time limit.' : 'Agent 本次执行达到总时长上限。';
       } else if (abortedByRequestTimeout) {
-        failureKind = 'request_timeout'; message = language === 'en'
+        // The whole request budget elapsed with no usable result. A fresh
+        // physical send is the only recovery left, bounded by maxRetries.
+        failureKind = 'request_timeout'; retryable = true; message = language === 'en'
           ? `${this.displayName} model request timed out after ${frozen.timeoutMs / 1000} seconds.`
           : `${this.displayName} 模型请求超过 ${frozen.timeoutMs / 1000} 秒，已停止本次请求。`;
       } else if (abortedByStreamIdleTimeout) {
-        // A silent connection is the one failure a reconnect can actually fix:
-        // the request was accepted but no bytes (not even a keep-alive comment)
-        // arrived before the idle bound. Retrying is bounded by maxRetries.
-        failureKind = 'stream_idle_timeout'; retryable = true; message = language === 'en'
-          ? `${this.displayName} connection or streaming response was idle for ${Math.round(config.streamIdleTimeoutMs / 1000)} seconds.`
-          : `${this.displayName} API 连接或流式响应连续 ${Math.round(config.streamIdleTimeoutMs / 1000)} 秒没有返回数据，已停止本次请求。`;
+        // A silent model is the one failure a reconnect can fix. Only a real
+        // payload extends the idle bound, so a connection kept open by keep-alive
+        // comments fails here instead of hanging the run. A missing first event
+        // and a mid-stream stall keep separate, explicit messages.
+        failureKind = 'stream_idle_timeout'; retryable = true;
+        const idleSeconds = Math.round(config.streamIdleTimeoutMs / 1000);
+        message = language === 'en'
+          ? (payloadSeen
+            ? `${this.displayName} streaming response stopped sending events for ${idleSeconds} seconds after its first event.`
+            : `${this.displayName} connection or streaming response was idle for ${idleSeconds} seconds and never delivered a first event.`)
+          : (payloadSeen
+            ? `${this.displayName} API 流式响应在收到首个事件后连续 ${idleSeconds} 秒没有新事件，已停止本次请求。`
+            : `${this.displayName} API 连接或流式响应连续 ${idleSeconds} 秒没有返回任何模型事件，已停止本次请求。`);
       } else {
         // A broken error body cannot turn a known authentication/configuration
         // rejection into a retryable POST.

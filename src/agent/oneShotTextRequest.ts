@@ -170,7 +170,7 @@ export interface OneShotTextRequestInput {
   onProgress?: (status: { base: 'thinking' | 'waiting'; phase: string; reconnectAttempt?: number;
     maxReconnectAttempts?: number; detail?: string }) => void;
   /** Real transport activity (bytes, SSE events, content) for a live status line. */
-  onActivity?: (kind: 'network' | 'event' | 'content' | 'request' | 'retry') => void;
+  onActivity?: (kind: 'network' | 'event' | 'content' | 'payload' | 'request' | 'retry') => void;
   onUsageLedgerRecord?: (record: ProviderUsageLedgerRecord) => Promise<void> | void;
   /** Persist shared reservations before dispatch and settled state after cleanup. */
   onBudgetChanged?: () => Promise<void> | void;

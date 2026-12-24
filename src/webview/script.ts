@@ -735,6 +735,9 @@ ${conversationsStateFragment.source}
     // The sidebar status line is one row; the tooltip carries the full text.
     const STATUS_MAX_BYTES = 160;
     const AGENT_STATUS_ROTATION_MS = 2600;
+    // Slightly longer than the host per-attempt idle bound (90 s) so the back-end
+    // watchdog reports first and this only renders a visible stall.
+    const WATCHDOG_STALL_MS = 120000;
     // Phases whose activity detail is a tool target, not a sentence.
     const AGENT_TOOL_TARGET_PHASES = [
       'executing_tool', 'reading_file', 'reading_file_range', 'searching_workspace',
@@ -2238,6 +2241,14 @@ ${conversationsSessionListFragment.source}
         var contentAt = Date.parse(current.runState.lastContentAt || '');
         if (!Number.isFinite(networkAt)) return t(Date.now() - Date.parse(current.runState.requestStartedAt || '') > 60000 ? 'runConnectionSilent' : 'runWaitingHeaders');
         if (Date.now() - networkAt > 60000) return t('runConnectionSilent');
+        // Front-end backstop: the host-owned idle bound is authoritative, but a
+        // silent model must never leave the composer spinning forever. Only real
+        // content proves model progress; a keep-alive heartbeat does not count.
+        if (Date.now() - (Number.isFinite(contentAt) ? contentAt
+          : Number.isFinite(networkAt) ? networkAt
+            : Date.parse(current.runState.requestStartedAt || '')) > WATCHDOG_STALL_MS) {
+          return t('runConnectionStalled');
+        }
         if (!Number.isFinite(contentAt) || Date.now() - contentAt > 30000) return t('runHeartbeatOnly');
       }
       var keys = getAgentActivityStatusKeys(activity);

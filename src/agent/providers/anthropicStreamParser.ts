@@ -58,6 +58,9 @@ export class AnthropicStreamParser {
         if (sawMessageStop && type !== 'ping' && type !== 'error') {
           throw new ProviderStreamProtocolError('Anthropic event arrived after message_stop.');
         }
+        // Only a real protocol event extends the idle bound; an SSE comment or a
+        // ping frame keeps the socket alive without proving model progress.
+        if (type !== 'ping') stream.payload();
         if (type === 'content_block_delta') callbacks.onActivity?.('content');
         switch (type) {
           case 'message_start':
