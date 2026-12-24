@@ -133,6 +133,12 @@ export class OpenAICompatibleClient implements ProviderClient {
     let abortedByStreamIdleTimeout = false;
     let abortedByRunTimeLimit = false;
     let abortedByExternalSignal = false;
+    // A host fetch may ignore AbortSignal while waiting for response headers, so
+    // abort alone cannot settle the awaited promise. Every awaited network step
+    // races this deadline, which rejects when the idle timer fires.
+    let rejectIdleDeadline: ((error: Error) => void) | undefined;
+    const idleDeadline = new Promise<never>((_resolve, reject) => { rejectIdleDeadline = reject; });
+    idleDeadline.catch(() => undefined);
     let abortedByRequestTimeout = false;
     let hadStreamActivity = false;
     let hadPartialOutput = false;
@@ -163,7 +169,11 @@ export class OpenAICompatibleClient implements ProviderClient {
     const resetStreamIdleTimeout = () => {
       clearStreamIdleTimeout();
       if (config.streamIdleTimeoutMs <= 0 || semanticComplete) return;
-      idleTimeout = setTimeout(() => { abortedByStreamIdleTimeout = true; controller.abort(); }, config.streamIdleTimeoutMs);
+      idleTimeout = setTimeout(() => {
+        abortedByStreamIdleTimeout = true;
+        controller.abort();
+        rejectIdleDeadline?.(new Error('Stream idle timeout / 流式响应空闲超时'));
+      }, config.streamIdleTimeoutMs);
     };
     const setRunTimeout = () => {
       if (typeof request.runDeadlineAt !== 'number' || !Number.isFinite(request.runDeadlineAt)) return;
@@ -205,8 +215,11 @@ export class OpenAICompatibleClient implements ProviderClient {
       requestTimeout = setTimeout(() => { abortedByRequestTimeout = true;
         controller.abort(new Error('Model request timed out.'));
       }, frozen.timeoutMs);
-      const response = await fetch(frozen.url, { method: 'POST', headers: frozen.headers,
+      const pendingFetch = fetch(frozen.url, { method: 'POST', headers: frozen.headers,
         body: frozen.body, signal: controller.signal });
+      // A losing race must never surface as an unhandled rejection.
+      pendingFetch.catch(() => undefined);
+      const response = await Promise.race([pendingFetch, idleDeadline]);
       status = response.status;
       rejectedHttpResponse = !response.ok;
       retryAfterMs = parseRetryAfter(response.headers.get('retry-after'));
@@ -231,7 +244,9 @@ export class OpenAICompatibleClient implements ProviderClient {
       observedBody = new ReadableStream<Uint8Array>({
         pull: async (target) => {
           try {
-            const chunk = await reader!.read();
+            const pendingRead = reader!.read();
+            pendingRead.catch(() => undefined);
+            const chunk = await Promise.race([pendingRead, idleDeadline]);
             if (chunk.done) { httpComplete = true; target.close(); return; }
             if (firstChunkMs === undefined) firstChunkMs = performance.now() - monotonicStart;
             hadStreamActivity = true; lastActivityAt = Date.now(); responseBytes += chunk.value.byteLength;

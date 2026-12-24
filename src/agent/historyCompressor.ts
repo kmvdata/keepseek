@@ -10,6 +10,7 @@ import { MissingModelSourceApiKeyError, resolveModelSourceConfig } from '../acco
 import type { ModelSourceConfigSnapshot, ModelSourceProvider } from '../accounts/types';
 import { MODEL_SOURCE_PROVIDERS } from '../accounts/types';
 import {
+  DEFAULT_STREAM_IDLE_TIMEOUT_MS,
   getAgentContextCompressionSettings,
   getAgentRuntimeProfile,
   type ContextCompressionSettings
@@ -1084,7 +1085,7 @@ async function getSummaryClientConfig(
     apiKey: resolvedSource.apiKey,
     baseUrl: resolvedSource.baseUrl,
     supportsBilling: resolvedSource.supportsBilling,
-    streamIdleTimeoutMs: 0,
+    streamIdleTimeoutMs: DEFAULT_STREAM_IDLE_TIMEOUT_MS,
     maxRequestRetries: 0,
     requestRetryBaseMs: getConfiguredRequestRetryBaseMs()
   };
