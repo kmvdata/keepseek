@@ -46,10 +46,15 @@ export const SKILL_CREATION_TOOL_NAMES: readonly string[] = [
 export const SKILL_CREATION_STEP_IDLE_TIMEOUT_MS = 180_000;
 export const SKILL_CREATION_TOTAL_TIMEOUT_MS = 900_000;
 
+/** Automatic retries after the first failed model attempt. Only an exhausted
+ * automatic retry budget hands the task back to a human. */
+export const SKILL_DRAFT_MAX_AUTO_RETRIES = 5;
+
 export interface SkillCreationEmit {
   (event: { type: SkillCreationTaskEventType; phase: SkillCreationPhase;
     toolName?: string; contentChars?: number; reasoningChars?: number; preview?: string;
-    attempt?: number; reason?: SkillCreationFailureReason; error?: string }): void;
+    attempt?: number; retryAttempt?: number; retryMax?: number; retryReason?: string;
+    reason?: SkillCreationFailureReason; error?: string }): void;
 }
 
 export interface SkillCreationGenerationInput {
@@ -71,6 +76,10 @@ export interface SkillCreationGenerationInput {
   stepIdleTimeoutMs?: number;
   totalTimeoutMs?: number;
   maxAttempts?: number;
+  /** Automatic retries after the first failure; defaults to 5. */
+  maxAutoRetries?: number;
+  /** Injected for tests; production uses the bounded jittered backoff. */
+  retryDelayMs?: (retry: number) => number;
   now?: () => number;
 }
 
@@ -116,6 +125,103 @@ class SkillCreationCancelledError extends Error {
   }
 }
 
+const RETRYABLE_DRAFT_ERROR = /(timeout|timed out|network|econnreset|econnrefused|socket|fetch failed|connection|stream[ _-]?idle|checkpoint|检查点|execution fragment|执行片段|approvalidentity|storage gate|busy|temporarily)/i;
+const NON_RETRYABLE_DRAFT_ERROR = /(cancel|aborted by user|user stop|permission|denied|readonly|read-only|api key|credential|凭据|unauthori[sz]ed|forbidden|invalid_skill_name)/i;
+
+/** Classifies a draft generation failure: recoverable transport/checkpoint/timeout
+ * faults retry automatically; cancellation, permission and credential refusals do not. */
+export function isRetryableSkillDraftError(error: unknown): boolean {
+  const message = errorMessage(error);
+  if (!message) return false;
+  if (NON_RETRYABLE_DRAFT_ERROR.test(message)) return false;
+  const reason = classifyRunFailure(error);
+  if (reason === 'cancelled' || reason === 'model_source_unavailable') return false;
+  if (reason === 'stream_idle_timeout') return true;
+  return RETRYABLE_DRAFT_ERROR.test(message);
+}
+
+/** Exponential backoff with bounded jitter so retries never storm the source. */
+export function skillDraftRetryDelay(retry: number): number {
+  const base = Math.min(8_000, 500 * 2 ** Math.max(0, retry - 1));
+  const jitter = Math.floor(Math.random() * Math.max(1, Math.floor(base * 0.25)));
+  return base + jitter;
+}
+
+/** One recorded automatic retry decision: the attempt index, the reason, whether
+ * the fault was recoverable and the backoff that follows. */
+export interface SkillDraftRetryRecord {
+  /** 1-based automatic retry this decision is about. */
+  attempt: number;
+  maxAutoRetries: number;
+  reason: string;
+  retryable: boolean;
+  willRetry: boolean;
+  nextDelayMs: number;
+}
+
+export interface SkillDraftRetryOptions<T> {
+  maxAutoRetries: number;
+  signal: AbortSignal;
+  isRetryable?: (error: unknown) => boolean;
+  retryDelayMs?: (retry: number) => number;
+  onRetry?: (record: SkillDraftRetryRecord) => void;
+  /** `retry` is the automatic retry index: 0 for the first attempt. */
+  run: (retry: number) => Promise<T>;
+}
+
+export type SkillDraftRetryOutcome<T> =
+  | { ok: true; value: T; retries: number }
+  | { ok: false; error: unknown; retries: number; retryable: boolean };
+
+/** Runs one recoverable operation with at most `maxAutoRetries` automatic
+ * retries. The decision never inspects an approval mode, and a cancelled task
+ * never retries. Every decision is reported through `onRetry`. */
+export async function withSkillDraftRetry<T>(options: SkillDraftRetryOptions<T>): Promise<SkillDraftRetryOutcome<T>> {
+  const retryableError = options.isRetryable ?? isRetryableSkillDraftError;
+  const delayFor = options.retryDelayMs ?? skillDraftRetryDelay;
+  const maxAutoRetries = Math.max(0, options.maxAutoRetries);
+  let retries = 0;
+  for (;;) {
+    if (options.signal.aborted) {
+      return { ok: false, error: new Error('skill_creation_cancelled'), retries, retryable: false };
+    }
+    try {
+      return { ok: true, value: await options.run(retries), retries };
+    } catch (error) {
+      const retryable = !options.signal.aborted && retryableError(error);
+      const willRetry = retryable && retries < maxAutoRetries;
+      options.onRetry?.({
+        attempt: retries + 1,
+        maxAutoRetries,
+        reason: errorMessage(error),
+        retryable,
+        willRetry,
+        nextDelayMs: willRetry ? delayFor(retries + 1) : 0
+      });
+      if (!willRetry) return { ok: false, error, retries, retryable };
+      const nextDelayMs = delayFor(retries + 1);
+      retries += 1;
+      await delayMs(nextDelayMs, options.signal);
+    }
+  }
+}
+
+function delayMs(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, Math.max(0, ms));
+    timer.unref?.();
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 /**
  * Runs the multi-round generation and returns the validated draft content.
  *
@@ -130,6 +236,7 @@ export async function runSkillCreationGeneration(
   const stepIdleTimeoutMs = input.stepIdleTimeoutMs ?? SKILL_CREATION_STEP_IDLE_TIMEOUT_MS;
   const totalTimeoutMs = input.totalTimeoutMs ?? SKILL_CREATION_TOTAL_TIMEOUT_MS;
   const maxAttempts = Math.max(1, input.maxAttempts ?? 2);
+  const maxAutoRetries = Math.max(0, input.maxAutoRetries ?? SKILL_DRAFT_MAX_AUTO_RETRIES);
   const log = (entry: Omit<SkillCreationLogEntry, 'taskId' | 'elapsedMs'>): void => {
     input.onLog?.({ ...entry, taskId: input.taskId, elapsedMs: now() - startedAt });
   };
@@ -143,6 +250,7 @@ export async function runSkillCreationGeneration(
   const history: ChatMessage[] = [];
   let lastOutput = '';
   let attempts = 0;
+  let autoRetries = 0;
 
   // The dialog shows one rolling line of the newest upstream text. Emission is
   // throttled and capped so a fast reasoning stream cannot flood IPC, and the
@@ -169,10 +277,20 @@ export async function runSkillCreationGeneration(
 
   // One internal controller per attempt set: the caller's signal cancels the
   // whole task, an idle/total bound cancels the same run for a readable reason.
-  const runController = new AbortController();
+  let runController = new AbortController();
   const forwardAbort = (): void => runController.abort();
-  if (input.signal.aborted) runController.abort();
-  else input.signal.addEventListener('abort', forwardAbort, { once: true });
+  const attachAbort = (): void => {
+    if (input.signal.aborted) runController.abort();
+    else input.signal.addEventListener('abort', forwardAbort, { once: true });
+  };
+  // A retry re-arms the idle bound: the aborted controller of the failed attempt
+  // must not poison the next one.
+  const resetRunController = (): void => {
+    input.signal.removeEventListener('abort', forwardAbort);
+    runController = new AbortController();
+    attachAbort();
+  };
+  attachAbort();
 
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   let failure: SkillCreationCancelledError | undefined;
@@ -197,7 +315,7 @@ export async function runSkillCreationGeneration(
   try {
     armIdle();
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-      attempts = attempt;
+      attempts = attempt + autoRetries;
       if (runController.signal.aborted) break;
       const prompt = attempt === 1
         ? buildSkillDraftUserPrompt({
@@ -211,34 +329,56 @@ export async function runSkillCreationGeneration(
         createdAt: new Date(now()).toISOString()
       });
       input.emit({ type: 'phaseChanged', phase: attempt === 1 ? 'generating' : 'repairing', attempt });
-      const request = buildRequest(input, prompt, history, runController.signal);
-      let response: AgentResponse | undefined;
-      let runError: unknown;
-      try {
-        response = await input.runAgent(request, {
-          onStatus: (status) => {
-            armIdle();
-            const phase = mapActivityToSkillPhase(status);
-            if (phase === 'reading_context' || phase === 'generating' || phase === 'validating') {
-              input.emit({ type: 'phaseChanged', phase });
-            }
-          },
-          onActivity: () => { armIdle(); },
-          onDelta: (event) => {
-            armIdle();
-            pushDelta(event.delta);
+      // One logical round: the prompt and its single user message stay stable
+      // across automatic retries, so history is never duplicated or polluted.
+      const outcome = await withSkillDraftRetry<AgentResponse>({
+        maxAutoRetries: Math.max(0, maxAutoRetries - autoRetries),
+        signal: input.signal,
+        ...(input.retryDelayMs ? { retryDelayMs: input.retryDelayMs } : {}),
+        isRetryable: (error) => failure?.failure === 'stream_idle_timeout'
+          ? true
+          : !failure && isRetryableSkillDraftError(error),
+        onRetry: (record) => {
+          log({ type: 'auto_retry', phase: attempt === 1 ? 'generating' : 'repairing',
+            reason: `retryable=${record.retryable} willRetry=${record.willRetry} reason=${record.reason}`,
+            attempt: record.attempt });
+          if (!record.willRetry) return;
+          if (failure?.failure === 'stream_idle_timeout') {
+            failure = undefined;
+            resetRunController();
           }
-        });
-      } catch (error) {
-        runError = error;
+          autoRetries += 1;
+          input.emit({ type: 'phaseChanged', phase: attempt === 1 ? 'generating' : 'repairing',
+            attempt: autoRetries, retryAttempt: record.attempt, retryMax: maxAutoRetries,
+            retryReason: record.reason });
+        },
+        run: () => {
+          armIdle();
+          return input.runAgent(buildRequest(input, prompt, history, runController.signal), {
+            onStatus: (status) => {
+              armIdle();
+              const phase = mapActivityToSkillPhase(status);
+              if (phase === 'reading_context' || phase === 'generating' || phase === 'validating') {
+                input.emit({ type: 'phaseChanged', phase });
+              }
+            },
+            onActivity: () => { armIdle(); },
+            onDelta: (event) => {
+              armIdle();
+              pushDelta(event.delta);
+            }
+          });
+        }
+      });
+      attempts = attempt + autoRetries;
+      if (!outcome.ok) {
+        if (runController.signal.aborted || failure) break;
+        const text = errorMessage(outcome.error);
+        log({ type: 'failure', phase: attempt === 1 ? 'generating' : 'repairing',
+          reason: classifyRunFailure(outcome.error), attempt });
+        return { ok: false, reason: classifyRunFailure(outcome.error), error: text, attempts };
       }
-      if (failure) break;
-      if (runController.signal.aborted) break;
-      if (runError || !response) {
-        const text = errorMessage(runError);
-        log({ type: 'failure', phase: attempt === 1 ? 'generating' : 'repairing', reason: 'unexpected' });
-        return { ok: false, reason: classifyRunFailure(runError), error: text, attempts };
-      }
+      const response = outcome.value;
       lastOutput = response.message ?? '';
       // The previous round becomes history so a repair round sees its own output.
       history.push({

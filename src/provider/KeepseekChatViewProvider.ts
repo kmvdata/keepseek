@@ -5752,6 +5752,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     snapshot: SkillCreationTaskSnapshot,
     event: { type: SkillCreationTaskEventType; toolName?: string; contentChars?: number;
       reasoningChars?: number; preview?: string; attempt?: number;
+      retryAttempt?: number; retryMax?: number; retryReason?: string;
       reason?: SkillCreationFailureReason; error?: string; label?: string }
   ): void {
     snapshot.sequence += 1;
@@ -5772,7 +5773,10 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       ...(event.reasoningChars !== undefined ? { reasoningChars: event.reasoningChars } : {}),
       ...(event.preview ? { preview: event.preview } : {}),
       ...(event.label ? { label: event.label } : {}),
-      ...(event.attempt !== undefined ? { attempt: event.attempt } : {})
+      ...(event.attempt !== undefined ? { attempt: event.attempt } : {}),
+      ...(event.retryAttempt !== undefined ? { retryAttempt: event.retryAttempt } : {}),
+      ...(event.retryMax !== undefined ? { retryMax: event.retryMax } : {}),
+      ...(event.retryReason ? { retryReason: event.retryReason } : {})
     };
     this.postToWebview({
       type: 'skillCreationEvent',
@@ -5942,7 +5946,10 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
             ...(event.contentChars !== undefined ? { contentChars: event.contentChars } : {}),
             ...(event.reasoningChars !== undefined ? { reasoningChars: event.reasoningChars } : {}),
             ...(event.preview ? { preview: event.preview } : {}),
-            ...(event.attempt !== undefined ? { attempt: event.attempt } : {})
+            ...(event.attempt !== undefined ? { attempt: event.attempt } : {}),
+            ...(event.retryAttempt !== undefined ? { retryAttempt: event.retryAttempt } : {}),
+            ...(event.retryMax !== undefined ? { retryMax: event.retryMax } : {}),
+            ...(event.retryReason ? { retryReason: event.retryReason } : {})
           });
         }
       });
@@ -9732,7 +9739,14 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private async saveAgentCheckpoint(session: ChatSession, message: ChatMessage, checkpoint: RunCheckpoint): Promise<void> {
-    if (!this.isCurrentHistoryMessage(session, message)) return;
+    if (!this.isCurrentHistoryMessage(session, message)) {
+      // A context rewrite can detach the message from live history at the tail of
+      // a long task. The execution identity still has to be readable by the
+      // finalization boundary, or a transient truncation turns into a false
+      // "draft execution identity missing" termination.
+      if (!executionSegmentId(message)) message.runCheckpoint = snapshotCheckpoint(checkpoint);
+      return;
+    }
     // A read-only session must never accept another mode's artifacts. The reverse
     // transition is the user aborting a read-only run by switching back to ask:
     // that run's own checkpoint is still persisted as history, and resume blocks
@@ -11044,6 +11058,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       this.postState();
 
       const agentHistory = [...activeSession.messages];
+      let draftSegmentFallback: string | undefined = noProgressRecovery?.taskId;
       assistantMessage = {
         id: randomUUID(),
         userTask: userMessage.userTask,
@@ -11130,6 +11145,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         onTaskBudgetSettled: () => titleBudgetChannel?.finish(),
         onCheckpoint: async (checkpoint) => {
           if (assistantMessage && this.abortControllerFor(admissionSessionId) === abortController) {
+            draftSegmentFallback = checkpoint.taskId;
             await this.saveAgentCheckpoint(activeSession, assistantMessage, checkpoint);
           }
         },
@@ -11268,12 +11284,21 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         this.repairLoopsBySession.set(activeSession.id, response.repairLoop);
         activeSession.repairLoop = response.repairLoop;
       }
+      let draftSegmentId = executionSegmentId(assistantMessage) ?? draftSegmentFallback;
+      if (!draftSegmentId && activeSession.pendingHistoryTruncation) {
+        // A pending rewrite may have detached the message. Rebind first instead of
+        // terminating scheduling; a real identity loss still fails closed below.
+        try { await this.recoverHistoryTruncation(activeSession); } catch { /* fall through to the explicit error */ }
+        draftSegmentId = executionSegmentId(assistantMessage) ?? draftSegmentFallback;
+      }
+      const needsDraftIdentity = Boolean(response.changeSet) || response.draftEdits.length > 0 || Boolean(response.draftRuns?.length);
+      if (needsDraftIdentity && !draftSegmentId) throw new Error(this.t('approvalIdentityMissing'));
       if (response.changeSet) {
-        this.changeSets.add({ ...response.changeSet, runId: executionSegmentId(assistantMessage) ?? (() => { throw new Error(this.t('approvalIdentityMissing')); })() });
+        this.changeSets.add({ ...response.changeSet, runId: draftSegmentId! });
       } else if (response.draftEdits.length) {
         this.changeSets.addDraftEdits({
           edits: response.draftEdits,
-          runId: executionSegmentId(assistantMessage) ?? (() => { throw new Error(this.t('approvalIdentityMissing')); })(),
+          runId: draftSegmentId!,
           sessionId: activeSession.id,
           messageId: assistantMessage?.id,
           traceLogUri
@@ -11282,12 +11307,12 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       if (response.draftRuns?.length) {
         this.draftRuns.addProposals({
           proposals: response.draftRuns,
-          agentRunId: executionSegmentId(assistantMessage) ?? (() => { throw new Error(this.t('approvalIdentityMissing')); })(),
+          agentRunId: draftSegmentId!,
           sessionId: activeSession.id,
           messageId: assistantMessage?.id,
           approvalMode,
           rootTaskRunIds: new Set(this.getRootTaskDraftRuns(activeSession, assistantMessage.userTask?.id
-            ?? executionSegmentId(assistantMessage) ?? '').map(run => run.id))
+            ?? draftSegmentId ?? '').map(run => run.id))
         });
       }
       if (!currentTurnUsage && response.usage) {

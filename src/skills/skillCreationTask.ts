@@ -116,12 +116,16 @@ export interface SkillCreationTaskEvent {
   preview?: string;
   label?: string;
   attempt?: number;
+  /** Automatic retry progress: the retry index and the retry budget. */
+  retryAttempt?: number;
+  retryMax?: number;
+  retryReason?: string;
 }
 
 /** Structured, content-free observability record. */
 export interface SkillCreationLogEntry {
   type: 'task_started' | 'phase_changed' | 'tool_call' | 'stream_idle' | 'cancel' | 'failure'
-    | 'draft_ready' | 'apply_started' | 'apply_finished';
+    | 'auto_retry' | 'draft_ready' | 'apply_started' | 'apply_finished';
   taskId: string;
   phase: SkillCreationPhase;
   elapsedMs: number;

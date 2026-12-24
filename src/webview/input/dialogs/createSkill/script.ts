@@ -367,6 +367,14 @@ export const createSkillImplementationFragment: WebviewFragment = {
         }
         if (event.type === 'phaseChanged') {
           createSkillTaskQueryPending = false;
+          if (typeof event.retryAttempt === 'number' && typeof event.retryMax === 'number') {
+            createSkillTaskPhase = String(event.phase || createSkillTaskPhase || 'queued');
+            setSkillDescriptionStatus(t('skillCreationAutoRetry', {
+              attempt: String(event.retryAttempt), max: String(event.retryMax),
+              reason: String(event.retryReason || '')
+            }));
+            return;
+          }
           paintCreateSkillPhase(event.phase);
           return;
         }
