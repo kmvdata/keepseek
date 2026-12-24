@@ -279,9 +279,12 @@ export class OpenAICompatibleClient implements ProviderClient {
           ? `${this.displayName} model request timed out after ${frozen.timeoutMs / 1000} seconds.`
           : `${this.displayName} 模型请求超过 ${frozen.timeoutMs / 1000} 秒，已停止本次请求。`;
       } else if (abortedByStreamIdleTimeout) {
-        failureKind = 'stream_idle_timeout'; message = language === 'en'
-          ? `${this.displayName} streaming response was idle for ${Math.round(config.streamIdleTimeoutMs / 1000)} seconds.`
-          : `${this.displayName} API 流式响应连续 ${Math.round(config.streamIdleTimeoutMs / 1000)} 秒没有返回数据，已停止本次请求。`;
+        // A silent connection is the one failure a reconnect can actually fix:
+        // the request was accepted but no bytes (not even a keep-alive comment)
+        // arrived before the idle bound. Retrying is bounded by maxRetries.
+        failureKind = 'stream_idle_timeout'; retryable = true; message = language === 'en'
+          ? `${this.displayName} connection or streaming response was idle for ${Math.round(config.streamIdleTimeoutMs / 1000)} seconds.`
+          : `${this.displayName} API 连接或流式响应连续 ${Math.round(config.streamIdleTimeoutMs / 1000)} 秒没有返回数据，已停止本次请求。`;
       } else {
         // A broken error body cannot turn a known authentication/configuration
         // rejection into a retryable POST.

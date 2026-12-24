@@ -23,6 +23,13 @@ export const DEFAULT_GENERIC_MAX_OUTPUT_TOKENS = 8_192;
 export const DEFAULT_GENERIC_SUMMARY_BUDGET_TOKENS = 4_000;
 export const MAX_MODEL_CONTEXT_WINDOW_TOKENS = 10_000_000;
 export const MAX_MODEL_OUTPUT_TOKENS = 1_048_576;
+/**
+ * Per-attempt idle bound for one model response: the response-header wait, the
+ * first byte and any later stall all share this bound. 0 would let a silent
+ * connection hang the run forever behind the hour-long total request budget,
+ * so every profile carries a concrete value.
+ */
+export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 90_000;
 
 export type DeepSeekV4ModelId =
   | typeof DEEPSEEK_V4_FLASH_MODEL_ID
@@ -124,7 +131,7 @@ const PRO_PROFILES = {
 } as const;
 
 const GENERIC_PROFILE = {
-  streamIdleTimeoutMs: 0,
+  streamIdleTimeoutMs: DEFAULT_STREAM_IDLE_TIMEOUT_MS,
   temperature: 1,
   topP: 1,
   contextCompression: {
@@ -188,7 +195,7 @@ export function getAgentRuntimeProfile(
       reasoningMode,
       contextWindowTokens,
       maxTokens,
-      streamIdleTimeoutMs: 0,
+      streamIdleTimeoutMs: DEFAULT_STREAM_IDLE_TIMEOUT_MS,
       temperature: 1,
       topP: 1,
       contextCompression: {
