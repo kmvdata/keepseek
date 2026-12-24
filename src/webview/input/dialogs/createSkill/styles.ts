@@ -3,6 +3,17 @@ import type { WebviewFragment } from '../../composition';
 export const createSkillStylesFragment: WebviewFragment = {
   id: 'styles.dialogs.create-skill',
   source: `
+    #createSkillDialogStatus.is-streaming {
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: clip;
+      min-height: 18px;
+    }
+
+    #createSkillDialogStatus.is-streaming.is-waiting {
+      animation: keepseek-status-breathe 2.6s ease-in-out infinite;
+    }
+
     .create-skill-scope {
       display: flex;
       flex-direction: column;

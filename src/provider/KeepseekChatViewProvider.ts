@@ -5751,8 +5751,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   private emitSkillCreationEvent(
     snapshot: SkillCreationTaskSnapshot,
     event: { type: SkillCreationTaskEventType; toolName?: string; contentChars?: number;
-      reasoningChars?: number; attempt?: number; reason?: SkillCreationFailureReason;
-      error?: string; label?: string }
+      reasoningChars?: number; preview?: string; attempt?: number;
+      reason?: SkillCreationFailureReason; error?: string; label?: string }
   ): void {
     snapshot.sequence += 1;
     snapshot.updatedAt = new Date().toISOString();
@@ -5770,6 +5770,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       ...(event.toolName ? { toolName: event.toolName } : {}),
       ...(event.contentChars !== undefined ? { contentChars: event.contentChars } : {}),
       ...(event.reasoningChars !== undefined ? { reasoningChars: event.reasoningChars } : {}),
+      ...(event.preview ? { preview: event.preview } : {}),
       ...(event.label ? { label: event.label } : {}),
       ...(event.attempt !== undefined ? { attempt: event.attempt } : {})
     };
@@ -5899,7 +5900,6 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       if (this.skillCreationTask?.snapshot.taskId === input.taskId) this.skillCreationTask = undefined;
     };
 
-    let tempSession: ChatSession | undefined;
     try {
       snapshot.status = 'running';
       // Model source resolution is a phase of this task, never a 20 second
@@ -5914,7 +5914,6 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         approvalMode: 'approve-all',
         agentSettings: input.settings
       });
-      tempSession = dialogSession;
       setPhase('reading_context');
       const result = await runSkillCreationGeneration({
         taskId: input.taskId,
@@ -5942,6 +5941,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
             ...(event.toolName ? { toolName: event.toolName } : {}),
             ...(event.contentChars !== undefined ? { contentChars: event.contentChars } : {}),
             ...(event.reasoningChars !== undefined ? { reasoningChars: event.reasoningChars } : {}),
+            ...(event.preview ? { preview: event.preview } : {}),
             ...(event.attempt !== undefined ? { attempt: event.attempt } : {})
           });
         }
@@ -6013,9 +6013,6 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       await settle(cancelled ? 'cancelled' : 'failed', cancelled ? 'taskCancelled' : 'taskFailed',
         cancelled ? { reason: 'cancelled', error: detail }
           : { reason: 'unexpected', error: detail });
-    } finally {
-      // One temporary session at a time: always release it, including failure.
-      tempSession = undefined;
     }
   }
 

@@ -48,7 +48,7 @@ export const SKILL_CREATION_TOTAL_TIMEOUT_MS = 900_000;
 
 export interface SkillCreationEmit {
   (event: { type: SkillCreationTaskEventType; phase: SkillCreationPhase;
-    toolName?: string; contentChars?: number; reasoningChars?: number;
+    toolName?: string; contentChars?: number; reasoningChars?: number; preview?: string;
     attempt?: number; reason?: SkillCreationFailureReason; error?: string }): void;
 }
 
@@ -144,6 +144,29 @@ export async function runSkillCreationGeneration(
   let lastOutput = '';
   let attempts = 0;
 
+  // The dialog shows one rolling line of the newest upstream text. Emission is
+  // throttled and capped so a fast reasoning stream cannot flood IPC, and the
+  // tail is what a user reads, never the whole model output.
+  let streamTail = '';
+  let streamLastEmitAt = 0;
+  let streamEmitTimer: ReturnType<typeof setTimeout> | undefined;
+  const flushStreamTail = (): void => {
+    streamLastEmitAt = now();
+    input.emit({ type: 'streamDelta', phase: 'generating', preview: streamTail });
+  };
+  const pushDelta = (delta: string): void => {
+    if (!delta) return;
+    streamTail = `${streamTail}${delta}`.slice(-240);
+    const elapsed = now() - streamLastEmitAt;
+    if (elapsed >= 120) { flushStreamTail(); return; }
+    if (streamEmitTimer) return;
+    streamEmitTimer = setTimeout(() => {
+      streamEmitTimer = undefined;
+      flushStreamTail();
+    }, Math.max(1, 120 - elapsed));
+    streamEmitTimer.unref?.();
+  };
+
   // One internal controller per attempt set: the caller's signal cancels the
   // whole task, an idle/total bound cancels the same run for a readable reason.
   const runController = new AbortController();
@@ -152,7 +175,6 @@ export async function runSkillCreationGeneration(
   else input.signal.addEventListener('abort', forwardAbort, { once: true });
 
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
-  let totalTimer: ReturnType<typeof setTimeout> | undefined;
   let failure: SkillCreationCancelledError | undefined;
   const fail = (reason: SkillCreationFailureReason, message: string): void => {
     if (failure) return;
@@ -167,7 +189,7 @@ export async function runSkillCreationGeneration(
     }, Math.max(1, stepIdleTimeoutMs));
     idleTimer.unref?.();
   };
-  totalTimer = setTimeout(() => {
+  const totalTimer = setTimeout(() => {
     fail('task_timeout', 'skill_creation_task_timeout');
   }, Math.max(1, totalTimeoutMs));
   totalTimer.unref?.();
@@ -204,9 +226,7 @@ export async function runSkillCreationGeneration(
           onActivity: () => { armIdle(); },
           onDelta: (event) => {
             armIdle();
-            input.emit(event.type === 'reasoning'
-              ? { type: 'streamDelta', phase: 'generating', reasoningChars: event.delta.length }
-              : { type: 'streamDelta', phase: 'generating', contentChars: event.delta.length });
+            pushDelta(event.delta);
           }
         });
       } catch (error) {
@@ -249,6 +269,7 @@ export async function runSkillCreationGeneration(
   } finally {
     if (idleTimer) clearTimeout(idleTimer);
     if (totalTimer) clearTimeout(totalTimer);
+    if (streamEmitTimer) clearTimeout(streamEmitTimer);
     input.signal.removeEventListener('abort', forwardAbort);
   }
 }

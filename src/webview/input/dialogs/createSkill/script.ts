@@ -30,6 +30,8 @@ export const createSkillButtonsFragment: WebviewFragment = {
       var createSkillTaskQueryPending = false;
       var createSkillTaskPhase = 'idle';
       var createSkillTaskWatchdogTimer = 0;
+      var createSkillStreamText = '';
+      var createSkillStreamStaleTimer = 0;
 `.slice(1)
 };
 
@@ -59,7 +61,9 @@ export const createSkillOpenFragment: WebviewFragment = {
 
       function setCreateSkillDialogStatus(message) {
         if (createSkillDialogStatus) {
+          createSkillDialogStatus.classList.remove('is-streaming', 'is-waiting');
           createSkillDialogStatus.textContent = message || t('createSkillDialogDesc');
+          createSkillDialogStatus.scrollLeft = 0;
         }
       }
 
@@ -77,6 +81,38 @@ export const createSkillImplementationFragment: WebviewFragment = {
         createSkillTaskQueryPending = false;
       }
 
+      function clearCreateSkillStream() {
+        if (createSkillStreamStaleTimer) {
+          clearTimeout(createSkillStreamStaleTimer);
+          createSkillStreamStaleTimer = 0;
+        }
+        createSkillStreamText = '';
+        if (createSkillDialogStatus) {
+          createSkillDialogStatus.classList.remove('is-streaming', 'is-waiting');
+        }
+      }
+
+      // One rolling line of the newest upstream data: the text is clipped to its
+      // tail and scrolled to the end, and the line breathes while nothing new has
+      // arrived, so a long reasoning wait never looks like a frozen task.
+      function paintCreateSkillStream(text) {
+        if (!createSkillDialogStatus) { return; }
+        createSkillStreamText = String(text || '');
+        createSkillDialogStatus.classList.add('is-streaming');
+        createSkillDialogStatus.textContent = createSkillStreamText || t('skillCreationStreamWaiting');
+        createSkillDialogStatus.scrollLeft = createSkillDialogStatus.scrollWidth;
+        if (createSkillStreamStaleTimer) { clearTimeout(createSkillStreamStaleTimer); }
+        createSkillDialogStatus.classList.remove('is-waiting');
+        createSkillStreamStaleTimer = setTimeout(function() {
+          createSkillStreamStaleTimer = 0;
+          if (!createSkillRunning || !createSkillDialogStatus) { return; }
+          createSkillDialogStatus.classList.add('is-waiting');
+          if (!createSkillStreamText) {
+            createSkillDialogStatus.textContent = t('skillCreationStreamWaiting');
+          }
+        }, 900);
+      }
+
       function hideCreateSkillDialog(shouldFocusPrompt) {
         if (!createSkillOverlay) { return; }
         if (createSkillRunning && createSkillPendingRequestId) {
@@ -89,6 +125,8 @@ export const createSkillImplementationFragment: WebviewFragment = {
         createSkillTaskStatus = '';
         createSkillTaskPhase = 'idle';
         clearCreateSkillTaskState();
+        clearCreateSkillStream();
+        setSkillDescriptionStatus('');
         setCreateSkillRunning(false);
         // Closing or cancelling always clears the dialog's own status line, so a
         // cancelled generation never leaves a stale activity line behind.
@@ -210,8 +248,11 @@ export const createSkillImplementationFragment: WebviewFragment = {
         createSkillTaskStatus = 'queued';
         createSkillTaskPhase = 'queued';
         setCreateSkillRunning(true);
-        setCreateSkillDialogStatus(getCreateSkillPhaseText('queued'));
-        setSkillDescriptionStatus('');
+        // Model state lives in the input's own status bar; the line above the
+        // fields carries the rolling upstream data.
+        setSkillDescriptionStatus(getCreateSkillPhaseText('queued'));
+        clearCreateSkillStream();
+        paintCreateSkillStream('');
         // The host returns a taskId immediately. The watchdog only asks for a
         // snapshot when no frame arrived: it never declares the task dead while
         // the host still has a live snapshot.
@@ -252,7 +293,8 @@ export const createSkillImplementationFragment: WebviewFragment = {
       function paintCreateSkillPhase(phase) {
         if (!createSkillRunning) { return; }
         createSkillTaskPhase = String(phase || createSkillTaskPhase || 'queued');
-        setCreateSkillDialogStatus(getCreateSkillPhaseText(createSkillTaskPhase));
+        setSkillDescriptionStatus(getCreateSkillPhaseText(createSkillTaskPhase));
+        if (!createSkillStreamText) { paintCreateSkillStream(''); }
       }
 
       function onSkillCreationTaskMessage(message) {
@@ -275,7 +317,32 @@ export const createSkillImplementationFragment: WebviewFragment = {
         }
         if (message.type === 'skillCreationSnapshot') {
           createSkillTaskQueryPending = false;
-          if (snapshot) { paintCreateSkillPhase(snapshot.phase); }
+          if (!snapshot) { return; }
+          paintCreateSkillPhase(snapshot.phase);
+          // The task may have settled while no frame reached this panel: a
+          // snapshot query is the authority, so a reconnected dialog ends here
+          // instead of waiting for an event it will never see.
+          if (snapshot.status === 'draft_ready' || snapshot.status === 'applied'
+            || snapshot.status === 'failed' || snapshot.status === 'cancelled') {
+            createSkillPendingRequestId = '';
+            clearCreateSkillTaskState();
+            clearCreateSkillStream();
+            setCreateSkillRunning(false);
+            applySkillDescriptionActivity({ base: 'idle', phase: 'idle' });
+            if (snapshot.status === 'draft_ready' || snapshot.status === 'applied') {
+              var snapLabel = typeof snapshot.label === 'string' ? snapshot.label : '';
+              hideCreateSkillDialog();
+              setComposerStatus(t(snapshot.status === 'applied'
+                ? 'skillCreationApplied' : 'createSkillDraftCreatedStatus', { label: snapLabel }));
+              return;
+            }
+            var snapReason = String(snapshot.reason || 'unexpected');
+            var snapKey = 'skillCreationReason_' + snapReason;
+            var snapText = t(snapKey, { detail: String(snapshot.error || '') });
+            setCreateSkillDialogStatus(snapText === snapKey
+              ? String(snapshot.error || t('createSkillAutoFillIncomplete'))
+              : snapText);
+          }
           return;
         }
         var event = message.event;
@@ -291,6 +358,13 @@ export const createSkillImplementationFragment: WebviewFragment = {
           paintCreateSkillPhase('queued');
           return;
         }
+        if (event.type === 'streamDelta') {
+          createSkillTaskQueryPending = false;
+          if (typeof event.preview === 'string' || event.preview === '') {
+            paintCreateSkillStream(String(event.preview || ''));
+          }
+          return;
+        }
         if (event.type === 'phaseChanged') {
           createSkillTaskQueryPending = false;
           paintCreateSkillPhase(event.phase);
@@ -299,6 +373,7 @@ export const createSkillImplementationFragment: WebviewFragment = {
         if (event.type === 'draftReady') {
           createSkillPendingRequestId = '';
           clearCreateSkillTaskState();
+          clearCreateSkillStream();
           setCreateSkillRunning(false);
           applySkillDescriptionActivity({ base: 'idle', phase: 'idle' });
           var label = typeof event.label === 'string' ? event.label : (snapshot && snapshot.label ? snapshot.label : '');
@@ -319,6 +394,7 @@ export const createSkillImplementationFragment: WebviewFragment = {
         if (event.type === 'taskFailed' || event.type === 'taskCancelled') {
           createSkillPendingRequestId = '';
           clearCreateSkillTaskState();
+          clearCreateSkillStream();
           setCreateSkillRunning(false);
           applySkillDescriptionActivity({ base: 'idle', phase: 'idle' });
           var reason = String(event.reason || 'unexpected');

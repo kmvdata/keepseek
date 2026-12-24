@@ -112,6 +112,8 @@ export interface SkillCreationTaskEvent {
   toolName?: string;
   contentChars?: number;
   reasoningChars?: number;
+  /** Tail of the latest upstream stream text, for the dialog's rolling line. */
+  preview?: string;
   label?: string;
   attempt?: number;
 }
