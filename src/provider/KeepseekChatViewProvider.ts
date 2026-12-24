@@ -227,17 +227,18 @@ import {
 import { SkillDiscovery } from '../skills/skillDiscovery';
 import { SkillStore, type PluginSkillToolContext } from '../skills/skillStore';
 import { normalizeSkillName, SkillCreator } from '../skills/skillCreator';
-import { SKILL_DRAFT_SYSTEM_PROMPT } from '../skills/skillCreateInstructions';
 import {
-  buildSkillDraftUserPrompt,
-  parseSkillDraftModelOutput,
-  SKILL_DRAFT_ACTIVITY_HEARTBEAT_MS,
-  SKILL_DRAFT_PRE_REQUEST_TIMEOUT_MS,
-  SKILL_DRAFT_REQUEST_TIMEOUT_CAP_MS,
-  SKILL_DRAFT_STREAM_IDLE_TIMEOUT_MS,
-  SKILL_DRAFT_TOTAL_TIMEOUT_MS
-} from '../skills/skillDraftGenerator';
-import { requestOneShotText } from '../agent/oneShotTextRequest';
+  SKILL_CREATION_SETTLED_STATUSES,
+  SkillCreationTaskStore,
+  type SkillCreationFailureReason,
+  type SkillCreationLogEntry,
+  type SkillCreationPhase,
+  type SkillCreationTaskEvent,
+  type SkillCreationTaskEventType,
+  type SkillCreationTaskSnapshot,
+  type SkillCreationTaskStatus
+} from '../skills/skillCreationTask';
+import { runSkillCreationGeneration } from '../skills/skillCreationRunner';
 import {
   copySelectionTextWithClipboardRestore,
   createTextReferenceFileName,
@@ -538,24 +539,12 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   private pluginSkillPreviewRegistration?: vscode.Disposable;
   private readonly skillCreator = new SkillCreator();
   private readonly sharedProjectSources = new SharedProjectSources();
-  private creatingSkill = false;
-  private creatingSkillRequestId = '';
-  private creatingSkillAbortController?: AbortController;
-  /** The dialog's own temporary, exclusive session; never persisted or listed. */
-  private creatingSkillTempSession?: ChatSession;
-  /** Identity of the invocation that currently owns the dialog. */
-  private creatingSkillRunKey = '';
-  /** Activity snapshot of the dialog's own run; also the heartbeat payload. */
-  private createSkillActivity?: { base: string; phase: string; detail?: string;
-    reconnectAttempt?: number; maxReconnectAttempts?: number;
-    phaseStartedAt: string; lastNetworkAt: string; lastContentAt: string };
-  private createSkillActivityHeartbeat?: ReturnType<typeof setInterval>;
-  private createSkillActivitySequence = 0;
-  private createSkillActivityLastPostAt = 0;
-  /** Timestamps of observed transport bytes/content: the panel derives the same
-   * stall wording as the main composer from these stamps. */
-  private createSkillNetworkAt = '';
-  private createSkillContentAt = '';
+  /** The one Create Skill task that currently owns the dialog, if any. */
+  private skillCreationTask?: { snapshot: SkillCreationTaskSnapshot; controller: AbortController };
+  /** Task snapshots that outlive a dialog: the store is the reconnect authority,
+   * this map is the live view of it. */
+  private readonly skillCreationTasks = new Map<string, SkillCreationTaskSnapshot>();
+  private skillCreationStore?: SkillCreationTaskStore;
   private readonly backgroundRunCoordinator: BackgroundRunCoordinator;
   private readonly backgroundRunStatusBar = new BackgroundRunStatusBar();
   private readonly sessionTraceLogUris = new Map<string, string>();
@@ -3370,6 +3359,12 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       case 'cancelCreateSkill':
         this.cancelCreateSkill(message.requestId);
         return;
+      case 'querySkillCreationTask':
+        await this.postSkillCreationSnapshot(message);
+        return;
+      case 'applySkillCreation':
+        await this.applySkillCreationTask(message);
+        return;
       case 'requestClipboardText':
         await this.postClipboardText(message.requestId);
         return;
@@ -5730,21 +5725,86 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     return message;
   }
 
+  /** True while one Create Skill task owns the dialog. */
+  private get creatingSkill(): boolean {
+    return Boolean(this.skillCreationTask);
+  }
+
+  private skillCreationTaskStore(): SkillCreationTaskStore {
+    if (!this.skillCreationStore) {
+      this.skillCreationStore = new SkillCreationTaskStore(
+        this.globalStorageUri,
+        vscode.workspace.workspaceFolders?.[0]?.uri.toString() ?? 'workspace'
+      );
+    }
+    return this.skillCreationStore;
+  }
+
+  /** Structured, content-free task logging: identity, phase, elapsed time and the
+   * reason only. Never the requirement text, model output or credentials. */
+  private logSkillCreation(entry: SkillCreationLogEntry): void {
+    console.info('[KeepSeek] skill-creation', JSON.stringify(entry));
+  }
+
+  /** Emits one task event. The sequence is monotonic per task so the dialog drops
+   * late frames from an older task or an older phase. */
+  private emitSkillCreationEvent(
+    snapshot: SkillCreationTaskSnapshot,
+    event: { type: SkillCreationTaskEventType; toolName?: string; contentChars?: number;
+      reasoningChars?: number; attempt?: number; reason?: SkillCreationFailureReason;
+      error?: string; label?: string }
+  ): void {
+    snapshot.sequence += 1;
+    snapshot.updatedAt = new Date().toISOString();
+    this.skillCreationTasks.set(snapshot.taskId, snapshot);
+    const payload: SkillCreationTaskEvent = {
+      taskId: snapshot.taskId,
+      requestId: snapshot.requestId,
+      sequence: snapshot.sequence,
+      type: event.type,
+      status: snapshot.status,
+      phase: snapshot.phase,
+      at: snapshot.updatedAt,
+      ...(event.reason ? { reason: event.reason } : {}),
+      ...(event.error ? { error: event.error } : {}),
+      ...(event.toolName ? { toolName: event.toolName } : {}),
+      ...(event.contentChars !== undefined ? { contentChars: event.contentChars } : {}),
+      ...(event.reasoningChars !== undefined ? { reasoningChars: event.reasoningChars } : {}),
+      ...(event.label ? { label: event.label } : {}),
+      ...(event.attempt !== undefined ? { attempt: event.attempt } : {})
+    };
+    this.postToWebview({
+      type: 'skillCreationEvent',
+      taskId: snapshot.taskId,
+      requestId: snapshot.requestId,
+      sequence: snapshot.sequence,
+      event: payload,
+      snapshot: { ...snapshot }
+    });
+  }
+
+  private async persistSkillCreationSnapshot(snapshot: SkillCreationTaskSnapshot): Promise<void> {
+    this.skillCreationTasks.set(snapshot.taskId, snapshot);
+    await this.skillCreationTaskStore().save({ ...snapshot });
+  }
+
   /**
-   * One Create Skill request: generate with the selected model, validate and
-   * prepare the two pending DraftEdits in a single step. Nothing is written on
-   * failure; `global` is limited to `~/.agents/skills/<name>/`.
+   * Create Skill is a background task, not a dialog request: the host accepts the
+   * submission, publishes a stable `taskId` and returns immediately. The dialog
+   * then follows `skillCreationEvent` frames and can query the snapshot at any
+   * time, so a slow model source resolution, a long stream or a reconnected
+   * Webview never turns into "the request has not returned yet".
    *
-   * Generation runs against a temporary, exclusive session owned by this
-   * dialog: it never enters history or the session list, ignores the viewed
-   * conversation's context, model and approval mode (this flow is always
-   * approve-all), and is released on close, cancel, completion or failure. Its
-   * real runtime activity drives the dialog's own status line.
+   * Generation reuses the conversation Agent runtime (`AgentLoop`): streaming,
+   * the tool loop, retries, cancellation and model-source resolution are the same
+   * code the main composer runs. Nothing is written here; the two draft files go
+   * through the ordinary pending ChangeSet and are applied only when the user
+   * asks for it.
    */
   private async createSkillFromPrompt(message: Extract<WebviewMessage, { type: 'createSkillFromPrompt' }>): Promise<void> {
     const requestId = message.requestId;
     const scope = message.scope === 'global' ? 'global' : 'workspace';
-    if (this.creatingSkill) {
+    if (this.skillCreationTask) {
       this.postToWebview({ type: 'createSkillFailed', requestId, error: this.t('createSkillAutoFillRunning') });
       return;
     }
@@ -5752,117 +5812,166 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       this.postToWebview({ type: 'createSkillFailed', requestId, error: this.t('readonlyModeBlocked') });
       return;
     }
-    // One identity per invocation: a cancelled action and the next submit never
-    // share activity, results or the temporary session.
-    const runKey = randomUUID();
-    // One deadline for the whole dialog action; every stage below runs against it.
-    const deadlineAt = Date.now() + SKILL_DRAFT_TOTAL_TIMEOUT_MS;
+    const description = String(message.description ?? '').trim();
+    if (!description) {
+      this.postToWebview({ type: 'createSkillFailed', requestId, error: this.t('createSkillDescriptionRequired') });
+      return;
+    }
+    const model = findModelBySelection(this.availableModels, { sourceId: message.sourceId, modelId: message.modelId });
+    if (!model || model.agentCompatible === false) {
+      this.postToWebview({ type: 'createSkillFailed', requestId, error: this.t('createSkillAutoFillNoModel') });
+      return;
+    }
+    // Effort of this one generation: the dialog owns the choice, and neither the
+    // host nor this task ever reads or writes the conversation's agent settings.
+    const settings = normalizeSessionAgentSettings({
+      thinkingEnabled: message.thinkingEnabled === true,
+      reasoningEffort: message.reasoningEffort === 'max' ? 'max' : 'high'
+    });
+    const requestedName = normalizeSkillName(String(message.name ?? ''), this.language);
+    const now = new Date().toISOString();
+    const taskId = `skill-task-${randomUUID()}`;
+    const snapshot: SkillCreationTaskSnapshot = {
+      version: 1,
+      taskId,
+      requestId,
+      status: 'queued',
+      phase: 'queued',
+      sequence: 0,
+      name: requestedName,
+      scope,
+      attempts: 0,
+      createdAt: now,
+      updatedAt: now
+    };
     const controller = new AbortController();
-    // Local stages get their own cap, still bounded by the shared deadline.
-    const preRequestDeadlineAt = Math.min(deadlineAt, Date.now() + SKILL_DRAFT_PRE_REQUEST_TIMEOUT_MS);
-    this.creatingSkill = true;
-    this.creatingSkillRequestId = requestId;
-    this.creatingSkillRunKey = runKey;
-    this.creatingSkillAbortController = controller;
-    this.createSkillActivity = undefined;
-    this.createSkillNetworkAt = '';
-    this.createSkillContentAt = '';
-    this.createSkillActivityLastPostAt = 0;
-    const heartbeat = setInterval(() => {
-      if (this.creatingSkillRunKey !== runKey) return;
-      if (Date.now() - this.createSkillActivityLastPostAt < SKILL_DRAFT_ACTIVITY_HEARTBEAT_MS) return;
-      this.flushCreateSkillActivity(runKey, requestId);
-    }, SKILL_DRAFT_ACTIVITY_HEARTBEAT_MS);
-    heartbeat.unref?.();
-    this.createSkillActivityHeartbeat = heartbeat;
-    // Ownership is only the invocation identity: a timeout aborts the transport
-    // but still owes the dialog a readable failure, while cancel clears the key.
-    const owned = (): boolean => this.creatingSkillRunKey === runKey;
+    this.skillCreationTask = { snapshot, controller };
+    // A brand-new task never inherits the previous task's terminal snapshot.
+    for (const [id, stored] of this.skillCreationTasks) {
+      if (SKILL_CREATION_SETTLED_STATUSES.includes(stored.status)) this.skillCreationTasks.delete(id);
+    }
+    this.logSkillCreation({ type: 'task_started', taskId, phase: 'queued', elapsedMs: 0 });
+    this.emitSkillCreationEvent(snapshot, { type: 'taskStarted' });
+    void this.persistSkillCreationSnapshot(snapshot);
+    // The task outlives this handler: the dialog already has its taskId.
+    void this.runSkillCreationTask({ taskId, requestId, snapshot, controller, model, settings, description, requestedName, scope });
+  }
+
+  private async runSkillCreationTask(input: {
+    taskId: string; requestId: string; snapshot: SkillCreationTaskSnapshot;
+    controller: AbortController; model: KeepseekModel; settings: AgentSettings;
+    description: string; requestedName: string; scope: 'workspace' | 'global';
+  }): Promise<void> {
+    const snapshot = input.snapshot;
+    const task = this.skillCreationTask;
+    if (!task || task.snapshot.taskId !== input.taskId) return;
+    // Ownership is the task identity: a cancelled and replaced task must never
+    // receive this run's later events.
+    const owned = (): boolean => this.skillCreationTask?.snapshot.taskId === input.taskId;
+    const startedAt = Date.now();
+    const setPhase = (phase: SkillCreationPhase): void => {
+      if (!owned() || snapshot.phase === phase) return;
+      snapshot.phase = phase;
+      this.logSkillCreation({ type: 'phase_changed', taskId: input.taskId, phase,
+        elapsedMs: Date.now() - startedAt });
+      this.emitSkillCreationEvent(snapshot, { type: 'phaseChanged' });
+    };
+    const settle = async (
+      status: SkillCreationTaskStatus,
+      eventType: SkillCreationTaskEventType,
+      extra: { reason?: SkillCreationFailureReason; error?: string } = {}
+    ): Promise<void> => {
+      snapshot.status = status;
+      snapshot.endedAt = new Date().toISOString();
+      if (extra.reason) snapshot.reason = extra.reason;
+      if (extra.error) snapshot.error = extra.error;
+      if (owned()) {
+        snapshot.phase = status === 'draft_ready' ? 'draft_ready'
+          : status === 'failed' ? 'failed' : status === 'cancelled' ? 'cancelled' : snapshot.phase;
+        this.logSkillCreation({
+          type: status === 'failed' ? 'failure' : status === 'cancelled' ? 'cancel' : 'draft_ready',
+          taskId: input.taskId, phase: snapshot.phase, elapsedMs: Date.now() - startedAt,
+          ...(extra.reason ? { reason: extra.reason } : {}), terminal: true
+        });
+        this.emitSkillCreationEvent(snapshot, { type: eventType, ...extra });
+      }
+      await this.persistSkillCreationSnapshot(snapshot);
+      if (this.skillCreationTask?.snapshot.taskId === input.taskId) this.skillCreationTask = undefined;
+    };
+
     let tempSession: ChatSession | undefined;
     try {
-      const session = this.sessionStore.getActiveSession();
-      const description = String(message.description ?? '').trim();
-      if (!description) throw new Error(this.t('createSkillDescriptionRequired'));
-      const model = findModelBySelection(this.availableModels, { sourceId: message.sourceId, modelId: message.modelId });
-      if (!model || model.agentCompatible === false) throw new Error(this.t('createSkillAutoFillNoModel'));
-      // Effort of this one generation: the dialog owns the choice, and neither the
-      // host nor this request ever reads or writes the conversation's agent settings.
-      const requestedEffort = normalizeSessionAgentSettings({
-        thinkingEnabled: message.thinkingEnabled === true,
-        reasoningEffort: message.reasoningEffort === 'max' ? 'max' : 'high'
-      });
-      const dialogSession = createEmptySession(this.language, getCurrentWorkspaceSessionScope(), {
-        approvalMode: 'approve-all',
-        agentSettings: requestedEffort
-      });
-      tempSession = dialogSession;
-      this.creatingSkillTempSession = dialogSession;
-      this.postCreateSkillActivity({ base: 'thinking', phase: 'preparing' });
-      const sourceConfig = await this.runBoundedCreateSkillStage(preRequestDeadlineAt, controller,
-        () => this.resolveModelSelectionSource(model));
+      snapshot.status = 'running';
+      // Model source resolution is a phase of this task, never a 20 second
+      // pre-flight that kills the whole dialog action.
+      setPhase('resolving_model_source');
+      const sourceConfig = await this.resolveModelSelectionSource(input.model);
       if (!sourceConfig.apiKey.trim() && requiresModelSourceApiKey(sourceConfig)) {
         throw new MissingModelSourceApiKeyError(this.language);
       }
-      // File references keep the existing syntax and authorization: only
-      // workspace paths inline here, and no new external grant is created.
-      const referenceInlineLimits = resolveReferenceInlineLimits({ model });
-      this.postCreateSkillActivity({ base: 'thinking', phase: 'expanding_references' });
-      const expandedDescription = await this.runBoundedCreateSkillStage(preRequestDeadlineAt, controller,
-        () => expandPromptReferencesInPrompt(description, {
-          referenceInlineLimits: {
-            smallFileChars: referenceInlineLimits.smallFileChars,
-            perReferenceChars: referenceInlineLimits.perReferenceChars,
-            perMessageChars: referenceInlineLimits.perMessageChars
-          },
-          skillManifests: this.skillStore.getManifests(),
-          expandSkillContents: false,
-          language: this.language
-        }));
-      // The name is normalized before it constrains the model, so the generated
-      // frontmatter name agrees with the directory the host will create.
-      const requestedName = normalizeSkillName(String(message.name ?? ''), this.language);
       if (!owned()) return;
-      this.postCreateSkillActivity({ base: 'thinking', phase: 'requesting_model' });
-      // The physical request shares the dialog's own deadline and cancellation.
-      const text = await this.runBoundedCreateSkillStage(deadlineAt, controller, () => requestOneShotText({
-        model, sourceConfig, language: this.language,
-        purpose: 'skill_draft', requestId: `skill_draft_${requestId}`,
-        systemPrompt: SKILL_DRAFT_SYSTEM_PROMPT,
-        userPrompt: buildSkillDraftUserPrompt({ name: requestedName, description: expandedDescription, language: this.language, scope }),
-        // Bounded so a stalled response surfaces as a dialog error instead of
-        // an unbounded wait: the main-request timeout may be an hour.
-        maxOutputTokens: 3072,
-        timeoutMs: Math.min(getConfiguredModelRequestTimeoutMs(), SKILL_DRAFT_REQUEST_TIMEOUT_CAP_MS),
-        streamIdleTimeoutMs: SKILL_DRAFT_STREAM_IDLE_TIMEOUT_MS,
-        // The same instant the whole dialog action already runs against.
-        deadlineAt,
-        signal: controller.signal,
-        settings: {
-          thinkingEnabled: requestedEffort.thinkingEnabled,
-          reasoningEffort: requestedEffort.reasoningEffort
-        },
-        onProgress: (status) => this.postCreateSkillActivity(status),
-        onActivity: (kind) => this.noteCreateSkillTransportActivity(runKey, requestId, kind),
-        globalStorageUri: this.globalStorageUri,
-        sessionId: dialogSession.id
-      }));
+      const dialogSession = createEmptySession(this.language, getCurrentWorkspaceSessionScope(), {
+        approvalMode: 'approve-all',
+        agentSettings: input.settings
+      });
+      tempSession = dialogSession;
+      setPhase('reading_context');
+      const result = await runSkillCreationGeneration({
+        taskId: input.taskId,
+        requestId: input.requestId,
+        name: input.requestedName,
+        description: input.description,
+        scope: input.scope,
+        language: this.language,
+        model: input.model,
+        settings: input.settings,
+        sourceConfig,
+        sessionId: dialogSession.id,
+        signal: input.controller.signal,
+        runAgent: (request, callbacks) => this.createAgentRunner().run(request, callbacks),
+        onLog: (entry) => this.logSkillCreation(entry),
+        emit: (event) => {
+          if (!owned()) return;
+          if (event.type === 'phaseChanged' && event.phase) setPhase(event.phase);
+          if (event.type === 'toolCall' && event.toolName) {
+            this.logSkillCreation({ type: 'tool_call', taskId: input.taskId, phase: snapshot.phase,
+              elapsedMs: Date.now() - startedAt, toolName: event.toolName });
+          }
+          this.emitSkillCreationEvent(snapshot, {
+            type: event.type,
+            ...(event.toolName ? { toolName: event.toolName } : {}),
+            ...(event.contentChars !== undefined ? { contentChars: event.contentChars } : {}),
+            ...(event.reasoningChars !== undefined ? { reasoningChars: event.reasoningChars } : {}),
+            ...(event.attempt !== undefined ? { attempt: event.attempt } : {})
+          });
+        }
+      });
+      snapshot.attempts = result.attempts;
       if (!owned()) return;
-      this.postCreateSkillActivity({ base: 'thinking', phase: 'finalizing' });
-      const parsed = parseSkillDraftModelOutput(text, { name: requestedName, language: this.language });
-      if (parsed.warning || !parsed.skillMarkdown.trim() || !parsed.openaiYaml.trim()) {
-        throw new Error(this.t('createSkillAutoFillIncomplete'));
+      if (!result.ok) {
+        await settle(result.reason === 'cancelled' ? 'cancelled' : 'failed',
+          result.reason === 'cancelled' ? 'taskCancelled' : 'taskFailed',
+          { reason: result.reason, error: this.skillCreationFailureMessage(result.reason, result.error) });
+        return;
       }
-      if (parsed.name !== requestedName) throw new Error(this.t('skillDraftNameMismatch'));
+      // The draft only becomes a pending ChangeSet: nothing is written until the
+      // user applies it.
+      setPhase('draft_ready');
       let workspaceFolder: vscode.WorkspaceFolder | undefined;
-      if (scope === 'workspace') {
+      if (input.scope === 'workspace') {
+        const session = this.sessionStore.getActiveSession();
         const shared = await resolveSharedScope({ cwd: session.projectScopeUri ? vscode.Uri.parse(session.projectScopeUri) : undefined });
         workspaceFolder = shared ? { uri: shared.cwd, name: shared.cwd.path.split('/').at(-1) ?? 'project', index: 0 } : undefined;
         if (!workspaceFolder) throw new Error(this.t('createSkillWorkspaceRequired'));
       }
+      const session = this.sessionStore.getActiveSession();
       const draft = this.skillCreator.createDraft({
-        workspaceFolder, scope,
-        rawName: requestedName, description, language: this.language,
-        draftContent: { skillMarkdown: parsed.skillMarkdown, openaiYaml: parsed.openaiYaml }
+        workspaceFolder,
+        scope: input.scope,
+        rawName: result.name,
+        description: input.description,
+        language: this.language,
+        draftContent: { skillMarkdown: result.skillMarkdown, openaiYaml: result.openaiYaml }
       });
       for (const file of draft.files) {
         if (this.changeSets.toWebviewState(session.id).some(set => set.files.some(item => item.uri === file.targetUri.toString() && !['discarded', 'reverted'].includes(item.status))) || await this.uriExists(file.targetUri)) {
@@ -5873,7 +5982,6 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         || session.approvalMode === 'readonly') {
         throw new Error(this.t('readonlyModeBlocked'));
       }
-      // A cancelled dialog never creates drafts after the fact.
       if (!owned()) return;
       const edits = draft.files.map(file => createFullTextDraftEdit({
         id: randomUUID(), uri: file.targetUri.toString(), label: file.label, action: 'create', content: file.content, reason: draft.reason
@@ -5881,144 +5989,142 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       const timelineMessage = this.appendChangeSetTimelineMessage(
         this.t('createSkillDraftCreated', { label: draft.label })
       );
-      this.changeSets.addDraftEdits({
+      const changeSet = this.changeSets.addDraftEdits({
         edits,
         sessionId: session.id,
         messageId: timelineMessage.id,
         operationSummary: draft.reason
       });
+      snapshot.label = draft.label;
+      if (changeSet?.id) snapshot.changeSetId = changeSet.id;
+      snapshot.files = draft.files.map(file => ({
+        uri: file.targetUri.toString(),
+        label: file.label,
+        sha256: createHash('sha256').update(file.content).digest('hex'),
+        chars: file.content.length
+      }));
       await this.persistMainState(() => this.sessionStore.persist());
       this.postState();
       if (!owned()) return;
-      this.postToWebview({ type: 'createSkillCreated', requestId, label: draft.label });
+      await settle('draft_ready', 'draftReady');
     } catch (error) {
-      // A cancelled dialog neither succeeds nor fails afterwards: its cancel
-      // already reset the status line and released the session.
-      if (owned()) {
-        this.postToWebview({ type: 'createSkillFailed', requestId, error: getErrorMessage(error) });
-      }
+      const detail = getErrorMessage(error);
+      const cancelled = input.controller.signal.aborted;
+      await settle(cancelled ? 'cancelled' : 'failed', cancelled ? 'taskCancelled' : 'taskFailed',
+        cancelled ? { reason: 'cancelled', error: detail }
+          : { reason: 'unexpected', error: detail });
     } finally {
-      if (this.createSkillActivityHeartbeat === heartbeat) {
-        clearInterval(heartbeat);
-        this.createSkillActivityHeartbeat = undefined;
-      }
-      if (this.creatingSkillAbortController === controller && this.creatingSkillRunKey === runKey) {
-        this.creatingSkill = false;
-        this.creatingSkillRequestId = '';
-        this.creatingSkillRunKey = '';
-        this.creatingSkillAbortController = undefined;
-        this.createSkillActivity = undefined;
-        this.createSkillNetworkAt = '';
-        this.createSkillContentAt = '';
-        // One temporary session at a time: always release it, including failure.
-        if (this.creatingSkillTempSession === tempSession) this.creatingSkillTempSession = undefined;
-      }
+      // One temporary session at a time: always release it, including failure.
+      tempSession = undefined;
     }
   }
 
-  /** Real runtime activity of the dialog's own run, never the viewed session's.
-   * Every snapshot carries a strictly increasing sequence, the phase start and
-   * the last observed network/content stamps, so the panel tells a silent
-   * connection from a heartbeat with the main composer's own thresholds. */
-  private postCreateSkillActivity(activity: { base: string; phase: string;
-    reconnectAttempt?: number; maxReconnectAttempts?: number; detail?: string }): void {
-    const requestId = this.creatingSkillRequestId;
-    const runKey = this.creatingSkillRunKey;
-    if (!requestId || !runKey) return;
-    const now = new Date().toISOString();
-    const previous = this.createSkillActivity;
-    const phaseChanged = !previous || previous.base !== activity.base || previous.phase !== activity.phase;
-    this.createSkillActivity = {
-      base: activity.base,
-      phase: activity.phase,
-      ...(activity.detail ? { detail: activity.detail } : {}),
-      ...(activity.reconnectAttempt === undefined ? {} : { reconnectAttempt: activity.reconnectAttempt }),
-      ...(activity.maxReconnectAttempts === undefined ? {} : { maxReconnectAttempts: activity.maxReconnectAttempts }),
-      phaseStartedAt: phaseChanged ? now : previous!.phaseStartedAt,
-      lastNetworkAt: this.createSkillNetworkAt,
-      lastContentAt: this.createSkillContentAt
-    };
-    this.flushCreateSkillActivity(runKey, requestId);
+  private skillCreationFailureMessage(reason: SkillCreationFailureReason, detail: string): string {
+    const localized = this.t(`skillCreationReason_${reason}`, { detail });
+    return localized === `skillCreationReason_${reason}` ? detail : localized;
   }
 
-  private flushCreateSkillActivity(runKey: string, requestId: string): void {
-    const activity = this.createSkillActivity;
-    if (!activity || this.creatingSkillRunKey !== runKey || this.creatingSkillRequestId !== requestId) return;
-    // Every emission reports the stamps observed right now. A real stall stays
-    // visible only because nothing refreshed them; a live stream must never
-    // inherit an old timestamp from an earlier phase.
-    const fresh = { ...activity,
-      lastNetworkAt: this.createSkillNetworkAt, lastContentAt: this.createSkillContentAt };
-    this.createSkillActivity = fresh;
-    this.createSkillActivityLastPostAt = Date.now();
+  /** One retryable task snapshot: the dialog asks on reconnect instead of waiting. */
+  private async postSkillCreationSnapshot(message: Extract<WebviewMessage, { type: 'querySkillCreationTask' }>): Promise<void> {
+    const live = this.skillCreationTask?.snapshot;
+    const stored = live && (!message.taskId || live.taskId === message.taskId)
+      ? live
+      : (await this.skillCreationTaskStore().read(message.taskId ?? '')) ?? undefined;
+    if (!stored && !message.taskId) {
+      const latest = (await this.skillCreationTaskStore().readAll())[0];
+      this.postToWebview({ type: 'skillCreationSnapshot', requestId: message.requestId,
+        ...(latest ? { snapshot: latest } : {}) });
+      return;
+    }
     this.postToWebview({
-      type: 'skillDescriptionActivity',
-      requestId,
-      activity: { ...fresh, sequence: ++this.createSkillActivitySequence, updatedAt: new Date().toISOString() }
+      type: 'skillCreationSnapshot',
+      requestId: message.requestId,
+      ...(stored ? { snapshot: { ...stored } } : { missing: true })
     });
   }
 
-  /** Transport bytes only refresh the observed stamps; the heartbeat republishes
-   * them, so a fast stream cannot flood the panel with identical phase lines. */
-  private noteCreateSkillTransportActivity(runKey: string, requestId: string, kind: string): void {
-    if (this.creatingSkillRunKey !== runKey || this.creatingSkillRequestId !== requestId) return;
-    const now = new Date().toISOString();
-    if (kind === 'network') this.createSkillNetworkAt = now;
-    else if (kind === 'content') this.createSkillContentAt = now;
-  }
-
-  /** One stage of the dialog action under its shared deadline and cancellation:
-   * model lookup, reference expansion and the request can none of them hold the
-   * dialog open past the deadline or after a cancel. */
-  private async runBoundedCreateSkillStage<T>(deadlineAt: number, controller: AbortController,
-    work: () => Promise<T>): Promise<T> {
-    const signal = controller.signal;
-    if (signal.aborted) throw new Error('create_skill_cancelled');
-    const remaining = deadlineAt - Date.now();
-    if (remaining <= 0) throw new Error(this.t('createSkillDraftTimeout'));
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let onAbort: (() => void) | undefined;
-    const gate = new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(() => {
-        // Settle the stage as a readable timeout first, then release the
-        // transport: the dialog must neither hang nor leave a request behind.
-        reject(new Error(this.t('createSkillDraftTimeout')));
-        controller.abort(new Error('create_skill_timeout'));
-      }, remaining);
-      onAbort = () => reject(new Error('create_skill_cancelled'));
-      signal.addEventListener('abort', onAbort, { once: true });
-    });
-    // The abandoned stage may reject later (for example after the timeout aborts
-    // the transport). Observe it so it never becomes an unhandled rejection.
-    const workPromise = work();
-    workPromise.catch(() => undefined);
+  /**
+   * Apply the two drafted Skill files as one transaction.
+   *
+   * Each file goes through the ordinary pending draft preflight and atomic
+   * replace; when a later file fails, the already applied ones are reverted so no
+   * half-written Skill is left behind and an existing Skill is never damaged.
+   */
+  private async applySkillCreationTask(message: Extract<WebviewMessage, { type: 'applySkillCreation' }>): Promise<void> {
+    const snapshot = this.skillCreationTasks.get(message.taskId)
+      ?? await this.skillCreationTaskStore().read(message.taskId);
+    const fail = (error: string, reason: SkillCreationFailureReason = 'apply_failed'): void => {
+      this.postToWebview({ type: 'skillCreationEvent', taskId: message.taskId, requestId: message.requestId,
+        sequence: (snapshot?.sequence ?? 0) + 1,
+        event: { taskId: message.taskId, requestId: message.requestId, sequence: (snapshot?.sequence ?? 0) + 1,
+          type: 'taskFailed', status: 'failed', phase: 'failed', at: new Date().toISOString(), reason, error },
+        ...(snapshot ? { snapshot: { ...snapshot, status: 'failed' as const, phase: 'failed' as const,
+          reason, error, updatedAt: new Date().toISOString(), endedAt: new Date().toISOString() } } : {}) });
+    };
+    if (!snapshot) { fail(this.t('changeActionNotFound')); return; }
+    if (snapshot.status !== 'draft_ready' || !snapshot.changeSetId) {
+      fail(this.t('changeActionNotFound'));
+      return;
+    }
+    const changeSetId = snapshot.changeSetId;
+    const session = this.sessionStore.getActiveSession();
+    const set = this.changeSets.toWebviewState(session.id).find(item => item.id === changeSetId);
+    if (!set) { fail(this.t('changeActionNotFound')); return; }
+    this.logSkillCreation({ type: 'apply_started', taskId: message.taskId, phase: 'applying', elapsedMs: 0 });
+    snapshot.status = 'applying';
+    snapshot.phase = 'applying';
+    this.emitSkillCreationEvent(snapshot, { type: 'phaseChanged' });
+    const controller = new AbortController();
+    let appliedEditIds: string[] = [];
     try {
-      return await Promise.race([workPromise, gate]);
-    } finally {
-      if (timer) clearTimeout(timer);
-      if (onAbort) signal.removeEventListener('abort', onAbort);
+      const approvalForEdit = await this.prepareManualApply(set.files.map(file => file.id), controller, [], undefined);
+      if (!approvalForEdit) { fail(this.t('changeActionNotFound'), 'cancelled'); return; }
+      const result = await this.changeSets.applyAll(changeSetId, { approvalForEdit });
+      if (!result) { fail(this.t('changeActionNotFound')); return; }
+      appliedEditIds = result.appliedEditIds;
+      const failedFiles = result.failed.filter(failure => !appliedEditIds.includes(failure.editId));
+      if (failedFiles.length) {
+        // Roll the already written files back: a Skill is two files or nothing.
+        for (const editId of appliedEditIds) {
+          await this.changeSets.revertEdit(editId).catch(() => undefined);
+        }
+        this.postState({ immediate: true, omitMessages: true });
+        fail(failedFiles[0]?.error ?? this.t('changeActionNotFound'));
+        return;
+      }
+      this.postState({ immediate: true, omitMessages: true });
+      snapshot.status = 'applied';
+      snapshot.phase = 'applied';
+      snapshot.endedAt = new Date().toISOString();
+      this.logSkillCreation({ type: 'apply_finished', taskId: message.taskId, phase: 'applied', elapsedMs: 0, terminal: true });
+      this.emitSkillCreationEvent(snapshot, { type: 'taskApplied', ...(snapshot.label ? { label: snapshot.label } : {}) });
+      await this.persistSkillCreationSnapshot(snapshot);
+    } catch (error) {
+      for (const editId of appliedEditIds) {
+        await this.changeSets.revertEdit(editId).catch(() => undefined);
+      }
+      fail(getErrorMessage(error));
     }
   }
 
-  /** Closing the dialog aborts its own run and releases the temporary session:
-   * no later activity, success or failure may reach the dialog. */
+  /** Closing the dialog cancels its own task: the run aborts, the timers and the
+   * temporary session are released, and one terminal frame is published. */
   private cancelCreateSkill(requestId: string): void {
-    if (!this.creatingSkill) return;
-    if (requestId && this.creatingSkillRequestId && requestId !== this.creatingSkillRequestId) return;
-    this.creatingSkillAbortController?.abort();
-    this.postCreateSkillActivity({ base: 'idle', phase: 'idle' });
-    if (this.createSkillActivityHeartbeat) {
-      clearInterval(this.createSkillActivityHeartbeat);
-      this.createSkillActivityHeartbeat = undefined;
-    }
-    this.creatingSkill = false;
-    this.creatingSkillRequestId = '';
-    this.creatingSkillRunKey = '';
-    this.creatingSkillAbortController = undefined;
-    this.creatingSkillTempSession = undefined;
-    this.createSkillActivity = undefined;
-    this.createSkillNetworkAt = '';
-    this.createSkillContentAt = '';
+    const task = this.skillCreationTask;
+    if (!task) return;
+    if (requestId && task.snapshot.requestId && requestId !== task.snapshot.requestId) return;
+    const snapshot = task.snapshot;
+    task.controller.abort();
+    snapshot.status = 'cancelled';
+    snapshot.phase = 'cancelled';
+    snapshot.reason = 'cancelled';
+    snapshot.error = 'skill_creation_cancelled';
+    snapshot.endedAt = new Date().toISOString();
+    this.logSkillCreation({ type: 'cancel', taskId: snapshot.taskId, phase: 'cancelled',
+      elapsedMs: Date.parse(snapshot.endedAt) - Date.parse(snapshot.createdAt), reason: 'cancelled', terminal: true });
+    this.emitSkillCreationEvent(snapshot, { type: 'taskCancelled', reason: 'cancelled' });
+    void this.persistSkillCreationSnapshot(snapshot);
+    this.skillCreationTask = undefined;
   }
 
   private async uriExists(uri: vscode.Uri): Promise<boolean> {

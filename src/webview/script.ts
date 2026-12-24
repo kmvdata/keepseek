@@ -1621,6 +1621,10 @@ ${conversationsMenuBindingsFragment.source}
         if (window.keepseekInputControls && window.keepseekInputControls.onSkillDraftFailed) {
           window.keepseekInputControls.onSkillDraftFailed(message);
         }
+      } else if (message.type === 'skillCreationEvent' || message.type === 'skillCreationSnapshot') {
+        if (window.keepseekInputControls && window.keepseekInputControls.onSkillCreationTaskMessage) {
+          window.keepseekInputControls.onSkillCreationTaskMessage(message);
+        }
       } else if (message.type === 'referenceResources') {
         otherWorkspacesError = message.error || '';
         if (!otherWorkspacesError) {

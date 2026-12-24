@@ -20,6 +20,16 @@ export const createSkillButtonsFragment: WebviewFragment = {
       var createSkillRequestSequence = 0;
       var createSkillPendingRequestId = '';
       var createSkillRunning = false;
+      // A Create Skill submission creates a background task and returns a stable
+      // taskId. The dialog follows that task's events instead of waiting for one
+      // blocking request to return, so a reconnected panel can ask for the
+      // snapshot again and a late frame from an older task is ignored.
+      var createSkillTaskId = '';
+      var createSkillTaskSequence = 0;
+      var createSkillTaskStatus = '';
+      var createSkillTaskQueryPending = false;
+      var createSkillTaskPhase = 'idle';
+      var createSkillTaskWatchdogTimer = 0;
 `.slice(1)
 };
 
@@ -59,13 +69,26 @@ export const createSkillOpenFragment: WebviewFragment = {
 export const createSkillImplementationFragment: WebviewFragment = {
   id: 'dialogs.create-skill.implementation',
   source: `
+      function clearCreateSkillTaskState() {
+        if (createSkillTaskWatchdogTimer) {
+          clearTimeout(createSkillTaskWatchdogTimer);
+          createSkillTaskWatchdogTimer = 0;
+        }
+        createSkillTaskQueryPending = false;
+      }
+
       function hideCreateSkillDialog(shouldFocusPrompt) {
         if (!createSkillOverlay) { return; }
         if (createSkillRunning && createSkillPendingRequestId) {
-          // Closing the dialog releases the temporary session that owns the run.
+          // Closing the dialog cancels the task that owns it.
           vscode.postMessage({ type: 'cancelCreateSkill', requestId: createSkillPendingRequestId });
         }
         createSkillPendingRequestId = '';
+        createSkillTaskId = '';
+        createSkillTaskSequence = 0;
+        createSkillTaskStatus = '';
+        createSkillTaskPhase = 'idle';
+        clearCreateSkillTaskState();
         setCreateSkillRunning(false);
         // Closing or cancelling always clears the dialog's own status line, so a
         // cancelled generation never leaves a stale activity line behind.
@@ -182,9 +205,29 @@ export const createSkillImplementationFragment: WebviewFragment = {
         }
         createSkillRequestSequence += 1;
         createSkillPendingRequestId = 'skill-create-' + String(createSkillRequestSequence);
+        createSkillTaskId = '';
+        createSkillTaskSequence = 0;
+        createSkillTaskStatus = 'queued';
+        createSkillTaskPhase = 'queued';
         setCreateSkillRunning(true);
-        setCreateSkillDialogStatus(t('createSkillDialogDesc'));
+        setCreateSkillDialogStatus(getCreateSkillPhaseText('queued'));
         setSkillDescriptionStatus('');
+        // The host returns a taskId immediately. The watchdog only asks for a
+        // snapshot when no frame arrived: it never declares the task dead while
+        // the host still has a live snapshot.
+        clearCreateSkillTaskState();
+        createSkillTaskWatchdogTimer = setTimeout(function() {
+          createSkillTaskWatchdogTimer = 0;
+          if (!createSkillRunning || !createSkillPendingRequestId) { return; }
+          if (createSkillTaskQueryPending) { return; }
+          createSkillTaskQueryPending = true;
+          setCreateSkillDialogStatus(t('skillCreationQuerying'));
+          vscode.postMessage({
+            type: 'querySkillCreationTask',
+            requestId: createSkillPendingRequestId,
+            taskId: createSkillTaskId
+          });
+        }, 45000);
         var effort = getSkillDescriptionEffort();
         vscode.postMessage({
           type: 'createSkillFromPrompt',
@@ -197,6 +240,115 @@ export const createSkillImplementationFragment: WebviewFragment = {
           scope: getCreateSkillScope(),
           thinkingEnabled: effort.thinkingEnabled,
           reasoningEffort: effort.reasoningEffort,
+        });
+      }
+
+      function getCreateSkillPhaseText(phase) {
+        var key = 'skillCreationPhase_' + String(phase || 'queued');
+        var text = t(key);
+        return text === key ? t('createSkillDialogDesc') : text;
+      }
+
+      function paintCreateSkillPhase(phase) {
+        if (!createSkillRunning) { return; }
+        createSkillTaskPhase = String(phase || createSkillTaskPhase || 'queued');
+        setCreateSkillDialogStatus(getCreateSkillPhaseText(createSkillTaskPhase));
+      }
+
+      function onSkillCreationTaskMessage(message) {
+        if (!message) { return; }
+        if (!createSkillRunning && message.type === 'skillCreationEvent') { return; }
+        var snapshot = message.snapshot || null;
+        if (message.requestId && createSkillPendingRequestId && message.requestId !== createSkillPendingRequestId) { return; }
+        if (snapshot) { applySkillCreationSnapshot(snapshot); }
+        if (message.type === 'skillCreationSnapshot' && !snapshot && !message.missing) { return; }
+        if (message.type === 'skillCreationSnapshot' && message.missing) {
+          createSkillTaskQueryPending = false;
+          createSkillTaskId = '';
+          createSkillTaskStatus = 'failed';
+          createSkillTaskPhase = 'failed';
+          createSkillPendingRequestId = '';
+          clearCreateSkillTaskState();
+          setCreateSkillRunning(false);
+          setCreateSkillDialogStatus(t('skillCreationQueryMissing'));
+          return;
+        }
+        if (message.type === 'skillCreationSnapshot') {
+          createSkillTaskQueryPending = false;
+          if (snapshot) { paintCreateSkillPhase(snapshot.phase); }
+          return;
+        }
+        var event = message.event;
+        if (!event || typeof event !== 'object') { return; }
+        if (createSkillTaskId && event.taskId && event.taskId !== createSkillTaskId) { return; }
+        if (event.requestId && createSkillPendingRequestId && event.requestId !== createSkillPendingRequestId) { return; }
+        if (typeof event.sequence !== 'number') { return; }
+        if (event.sequence <= createSkillTaskSequence) { return; }
+        createSkillTaskId = String(event.taskId || createSkillTaskId || '');
+        createSkillTaskSequence = event.sequence;
+        createSkillTaskStatus = String(event.status || createSkillTaskStatus || '');
+        if (event.type === 'taskStarted') {
+          paintCreateSkillPhase('queued');
+          return;
+        }
+        if (event.type === 'phaseChanged') {
+          createSkillTaskQueryPending = false;
+          paintCreateSkillPhase(event.phase);
+          return;
+        }
+        if (event.type === 'draftReady') {
+          createSkillPendingRequestId = '';
+          clearCreateSkillTaskState();
+          setCreateSkillRunning(false);
+          applySkillDescriptionActivity({ base: 'idle', phase: 'idle' });
+          var label = typeof event.label === 'string' ? event.label : (snapshot && snapshot.label ? snapshot.label : '');
+          hideCreateSkillDialog();
+          setComposerStatus(t('createSkillDraftCreatedStatus', { label: label }));
+          return;
+        }
+        if (event.type === 'taskApplied') {
+          createSkillPendingRequestId = '';
+          createSkillTaskStatus = 'applied';
+          clearCreateSkillTaskState();
+          setCreateSkillRunning(false);
+          var appliedLabel = typeof event.label === 'string' ? event.label : (snapshot && snapshot.label ? snapshot.label : '');
+          hideCreateSkillDialog();
+          setComposerStatus(t('skillCreationApplied', { label: appliedLabel }));
+          return;
+        }
+        if (event.type === 'taskFailed' || event.type === 'taskCancelled') {
+          createSkillPendingRequestId = '';
+          clearCreateSkillTaskState();
+          setCreateSkillRunning(false);
+          applySkillDescriptionActivity({ base: 'idle', phase: 'idle' });
+          var reason = String(event.reason || 'unexpected');
+          var reasonKey = 'skillCreationReason_' + reason;
+          var text = t(reasonKey, { detail: String(event.error || '') });
+          setCreateSkillDialogStatus(text === reasonKey
+            ? String(event.error || t('createSkillAutoFillIncomplete'))
+            : text);
+          return;
+        }
+      }
+
+      function applySkillCreationSnapshot(snapshot) {
+        if (!snapshot || typeof snapshot !== 'object') { return; }
+        if (createSkillTaskId && snapshot.taskId && snapshot.taskId !== createSkillTaskId) { return; }
+        if (snapshot.requestId && createSkillPendingRequestId && snapshot.requestId !== createSkillPendingRequestId) { return; }
+        if (typeof snapshot.sequence === 'number' && snapshot.sequence < createSkillTaskSequence) { return; }
+        if (snapshot.taskId) { createSkillTaskId = String(snapshot.taskId); }
+        if (typeof snapshot.sequence === 'number') { createSkillTaskSequence = snapshot.sequence; }
+        createSkillTaskStatus = String(snapshot.status || createSkillTaskStatus || '');
+        createSkillTaskPhase = String(snapshot.phase || createSkillTaskPhase || 'queued');
+      }
+
+      function applyCreateSkillTask() {
+        if (!createSkillTaskId || createSkillTaskStatus !== 'draft_ready') { return; }
+        createSkillRequestSequence += 1;
+        vscode.postMessage({
+          type: 'applySkillCreation',
+          taskId: createSkillTaskId,
+          requestId: 'skill-apply-' + String(createSkillRequestSequence)
         });
       }
 

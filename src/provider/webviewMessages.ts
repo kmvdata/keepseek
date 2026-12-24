@@ -145,6 +145,11 @@ export type WebviewMessage =
       reasoningEffort?: 'high' | 'max';
     }
   | { type: 'cancelCreateSkill'; requestId: string }
+  /** Ask the host for the current snapshot of one Skill creation task. Used on
+   * reconnect and by the UI watchdog instead of inferring liveness from silence. */
+  | { type: 'querySkillCreationTask'; requestId: string; taskId?: string }
+  /** Apply the two drafted Skill files as one transaction. */
+  | { type: 'applySkillCreation'; taskId: string; requestId: string }
   | { type: 'requestClipboardText'; requestId: string }
   | { type: 'writeClipboardText'; text: string; requestId?: string }
   | { type: 'readPath'; path: string }
