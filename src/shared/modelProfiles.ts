@@ -25,9 +25,13 @@ export const MAX_MODEL_CONTEXT_WINDOW_TOKENS = 10_000_000;
 export const MAX_MODEL_OUTPUT_TOKENS = 1_048_576;
 /**
  * Per-attempt idle bound for one model response: the response-header wait, the
- * first byte and any later stall all share this bound. 0 would let a silent
- * connection hang the run forever behind the hour-long total request budget,
- * so every profile carries a concrete value.
+ * first byte and any later stall all share this bound.
+ *
+ * A silent connection is the one failure a reconnect can fix: with 0 the run
+ * waits behind the hour-long total request budget and the UI spins forever,
+ * which is exactly how a gateway that never answers a bad request behaves.
+ * Every profile and the summary request read this constant, so one value here
+ * bounds every model response.
  */
 export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 90_000;
 

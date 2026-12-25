@@ -139,6 +139,14 @@ export class OpenAICompatibleClient implements ProviderClient {
     let rejectIdleDeadline: ((error: Error) => void) | undefined;
     const idleDeadline = new Promise<never>((_resolve, reject) => { rejectIdleDeadline = reject; });
     idleDeadline.catch(() => undefined);
+    // The same host fetch ignores AbortSignal while it waits for response
+    // headers, so a Stop or a spent run deadline cannot settle the awaited
+    // promise either. Without its own deadline that stop would only surface
+    // when the idle timer fires, and the attempt would then be reported as a
+    // stream stall instead of the cancellation the user asked for.
+    let rejectAbortDeadline: ((error: Error) => void) | undefined;
+    const abortDeadline = new Promise<never>((_resolve, reject) => { rejectAbortDeadline = reject; });
+    abortDeadline.catch(() => undefined);
     let abortedByRequestTimeout = false;
     let hadStreamActivity = false;
     // Only a real protocol payload proves the model advanced. A heartbeat
@@ -168,7 +176,11 @@ export class OpenAICompatibleClient implements ProviderClient {
     const diagnostics = () => ({ phase, status, providerRequestId, elapsedMs: performance.now() - monotonicStart, firstChunkMs, firstContentMs,
       receivedBytes: responseBytes, eventCount, payloadSeen, lastActivityAt: new Date(lastActivityAt).toISOString(),
       semanticComplete, httpComplete, attempt, reconnectCount: attempt });
-    const abortByExternalSignal = () => { abortedByExternalSignal = true; controller.abort(); };
+    const abortByExternalSignal = () => {
+      abortedByExternalSignal = true;
+      controller.abort();
+      rejectAbortDeadline?.(new DOMException('Aborted', 'AbortError'));
+    };
     const clearStreamIdleTimeout = () => { if (idleTimeout) clearTimeout(idleTimeout); idleTimeout = undefined; };
     /**
      * Arms the per-response idle deadline. Until the first real payload the
@@ -194,7 +206,12 @@ export class OpenAICompatibleClient implements ProviderClient {
     const setRunTimeout = () => {
       if (typeof request.runDeadlineAt !== 'number' || !Number.isFinite(request.runDeadlineAt)) return;
       const remainingMs = request.runDeadlineAt - Date.now();
-      if (remainingMs <= 0) { abortedByRunTimeLimit = true; controller.abort(); return; }
+      if (remainingMs <= 0) {
+        abortedByRunTimeLimit = true;
+        controller.abort();
+        rejectAbortDeadline?.(new DOMException('Aborted', 'AbortError'));
+        return;
+      }
       runTimeout = setTimeout(setRunTimeout, Math.min(remainingMs, 2_147_483_647));
     };
     const callbacks: AgentRunCallbacks = {
@@ -235,7 +252,7 @@ export class OpenAICompatibleClient implements ProviderClient {
         body: frozen.body, signal: controller.signal });
       // A losing race must never surface as an unhandled rejection.
       pendingFetch.catch(() => undefined);
-      const response = await Promise.race([pendingFetch, idleDeadline]);
+      const response = await Promise.race([pendingFetch, idleDeadline, abortDeadline]);
       status = response.status;
       rejectedHttpResponse = !response.ok;
       retryAfterMs = parseRetryAfter(response.headers.get('retry-after'));
@@ -263,7 +280,7 @@ export class OpenAICompatibleClient implements ProviderClient {
           try {
             const pendingRead = reader!.read();
             pendingRead.catch(() => undefined);
-            const chunk = await Promise.race([pendingRead, idleDeadline]);
+            const chunk = await Promise.race([pendingRead, idleDeadline, abortDeadline]);
             if (chunk.done) { httpComplete = true; target.close(); return; }
             if (firstChunkMs === undefined) firstChunkMs = performance.now() - monotonicStart;
             hadStreamActivity = true; lastActivityAt = Date.now(); responseBytes += chunk.value.byteLength;
