@@ -34,19 +34,6 @@ export const composerTemplateFragment: WebviewFragment = {
           <div class="composer-toolbar" aria-label="Chat input toolbar" data-i18n-aria-label="chatInputToolbar">
             <div class="composer-toolbar-left">
               <button
-                id="referenceMenuButton"
-                type="button"
-                class="composer-icon-btn composer-reference-btn"
-                title="引用文件 @"
-                aria-label="引用文件"
-                data-i18n-title="referenceFileTitle"
-                data-i18n-aria-label="referenceFile"
-                aria-haspopup="listbox"
-                aria-expanded="false"
-              >
-                <span class="composer-trigger-glyph" aria-hidden="true">+</span>
-              </button>
-              <button
                 id="commandMenuButton"
                 type="button"
                 class="composer-icon-btn composer-command-btn"

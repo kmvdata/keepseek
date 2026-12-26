@@ -56,7 +56,6 @@ export interface WebviewFragment {
 export const INPUT_SCRIPT_FRAGMENTS = [
   composerScript.composerOpenFragment,
   dragDrop.dragDropDeclarationFragment,
-  referenceChips.referenceButtonDeclarationFragment,
   commandMenuScript.commandMenuDeclarationFragment,
   commandModels.modelSelectorsDeclarationFragment,
   composerApprovalMode.approvalModeDeclarationFragment,
@@ -77,7 +76,6 @@ export const INPUT_SCRIPT_FRAGMENTS = [
   usageScript.usageBindingsFragment,
   composerScript.composerSubmitBindingsFragment,
   editorScript.editorBindingsFragment,
-  referenceMenu.referenceMenuButtonBindingsFragment,
   commandMenuScript.commandMenuTriggerBindingsFragment,
   commandModels.modelSelectorBindingsFragment,
   composerApprovalMode.approvalModeBindingsFragment,

@@ -30,6 +30,21 @@ export const commandSkillsStateFragment: WebviewFragment = {
 export const commandSkillsBindingsFragment: WebviewFragment = {
   id: 'command-menu.skills.bindings',
   source: `
+      if (commandReferenceFileButton) {
+        commandReferenceFileButton.addEventListener('mousedown', function(event) {
+          event.preventDefault();
+          savePromptSelection();
+        });
+
+        commandReferenceFileButton.addEventListener('click', function(event) {
+          event.preventDefault();
+          event.stopPropagation();
+          if (!canChangeContext()) { return; }
+          closeCommandMenu();
+          insertPlainText('@');
+        });
+      }
+
       [commandSkillsMainButton, commandSkillsButton].forEach(function(toggleButton) {
         if (!toggleButton) { return; }
         toggleButton.addEventListener('click', function(event) {
@@ -193,6 +208,13 @@ export const commandSkillsImplementationFragment: WebviewFragment = {
         commandCreateSkillButton.title = !canChangeContext()
           ? t('commandMenuReadonlyWhileBusy')
           : (disabledReason || t('createSkill'));
+      }
+
+      function renderCommandReferenceFile() {
+        if (!commandReferenceFileButton) { return; }
+        var busy = !canChangeContext();
+        commandReferenceFileButton.disabled = busy;
+        commandReferenceFileButton.title = busy ? t('commandMenuReadonlyWhileBusy') : t('referenceFileTitle');
       }
 
       function createCommandSkillItem(skill) {

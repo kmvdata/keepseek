@@ -8,8 +8,19 @@ export const commandMenuTemplateFragment: WebviewFragment = {
             <span class="command-menu-title" data-i18n="commandMenu">命令菜单</span>
           </div>
 
-          <section class="command-section" aria-label="Skills">
-            <div class="command-section-label">Skills</div>
+          <section class="command-section" aria-label="文件与 Skills" data-i18n-aria-label="commandFilesAndSkillsSection">
+            <div class="command-section-label" data-i18n="commandFilesAndSkillsSection">文件与 Skills</div>
+            <button
+              id="commandReferenceFileButton"
+              type="button"
+              class="command-row"
+              role="menuitem"
+            >
+              <span class="command-row-main">
+                <span class="command-row-title" data-i18n="addReferenceCommandTitle">添文件或目录</span>
+                <span class="command-row-description" data-i18n="addReferenceCommandDescription">在输入框光标处输入 @ 打开引用菜单</span>
+              </span>
+            </button>
             <div class="command-skills-row">
               <button
                 id="commandSkillsMainButton"

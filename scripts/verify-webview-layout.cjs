@@ -159,7 +159,7 @@ function client(hostDefaults) {
     const promptCopyRect = rect(promptMessage + ' button[data-message-action="copy"]');
     check(promptCopyRect.width / scale >= 24 && promptCopyRect.height / scale >= 24,
       'frozen prompt copy action keeps its click target');
-    for (const selector of ['#referenceMenuButton', '#commandMenuButton', '#composerApprovalModeButton', '#executionModeButton', '#sendButton']) {
+    for (const selector of ['#commandMenuButton', '#composerApprovalModeButton', '#executionModeButton', '#sendButton']) {
       const button = element(selector);
       const bounds = button.getBoundingClientRect();
       check(bounds.width / scale >= 24 && bounds.height / scale >= 24, selector + ' retains click target');
@@ -175,7 +175,7 @@ function client(hostDefaults) {
     const composer = rect('.composer-input-inner');
     close(toolbar.height, 30, label + ': toolbar retains 30px');
     check(input.bottom <= toolbar.top + 0.5, label + ': text does not overlap toolbar');
-    for (const selector of ['#referenceMenuButton', '#commandMenuButton', '#composerApprovalModeButton', '#executionModeButton', '#sendButton']) {
+    for (const selector of ['#commandMenuButton', '#composerApprovalModeButton', '#executionModeButton', '#sendButton']) {
       const button = rect(selector);
       check(button.top >= input.bottom - 0.5 && button.bottom <= composer.bottom - 0.5,
         label + ': ' + selector + ' stays below text and inside input border');
@@ -189,7 +189,7 @@ function client(hostDefaults) {
     check(menu.top >= 2 && menu.bottom <= doc().documentElement.clientHeight - 2,
       label + ': command menu stays inside vertical viewport');
     check(gap >= 0 && gap <= 8, label + ': command menu clears toolbar with a small gap: ' + gap);
-    for (const selector of ['#referenceMenuButton', '#commandMenuButton', '#composerApprovalModeButton', '#executionModeButton', '#sendButton']) {
+    for (const selector of ['#commandMenuButton', '#composerApprovalModeButton', '#executionModeButton', '#sendButton']) {
       check(menu.bottom <= rect(selector).top, label + ': command menu does not cover ' + selector);
     }
     return gap;
@@ -286,9 +286,10 @@ function client(hostDefaults) {
     close(menu.left, input.left, 'command menu has no second gutter');
     close(menu.right, input.right, 'command menu aligns input right');
     results.commandMenuToolbarGap = assertCommandMenuAnchor('compact prompt');
-    element('#commandMenuButton').click();
-    element('#referenceMenuButton').click();
+    element('#commandReferenceFileButton').click();
     await paint();
+    check(element('#commandMenu').classList.contains('hidden'), 'reference command row closes the command menu');
+    check(!element('#referenceMenu').classList.contains('hidden'), 'reference command row opens the reference menu');
     results.referenceMenu = inside('#referenceMenu', width, scale);
     const reference = rect('#referenceMenu');
     close(reference.left, input.left, 'reference menu has no second gutter');
@@ -297,7 +298,10 @@ function client(hostDefaults) {
     check(referenceGap >= 2 && referenceGap <= 8, 'reference menu clears complete input with a small gap: ' + referenceGap);
     check(reference.top >= 2, 'reference menu stays inside vertical viewport');
     results.referenceMenuInputGap = referenceGap;
-    element('#referenceMenuButton').click();
+    element('#promptInput').dispatchEvent(new frame.contentWindow.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await paint();
+    check(element('#referenceMenu').classList.contains('hidden'), 'Escape closes the reference menu');
+    await enterPrompt('');
     element('#executionModeButton').click();
     await paint();
     results.executionModeMenu = inside('#executionModeMenu', width, scale);

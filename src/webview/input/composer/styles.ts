@@ -180,13 +180,10 @@ export const composerControlsStylesFragment: WebviewFragment = {
       color: var(--vscode-button-foreground, var(--vscode-editor-background));
     }
 
-    .composer-reference-btn,
     .composer-command-btn {
       font-weight: 700;
     }
 
-    .composer-reference-btn[aria-expanded="true"],
-    .composer-reference-btn.is-active,
     .composer-command-btn[aria-expanded="true"],
     .composer-command-btn.is-active {
       color: var(--vscode-foreground);

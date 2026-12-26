@@ -96,7 +96,7 @@ export const composerRenderFragment: WebviewFragment = {
         renderCreateSkillDialog();
         renderSkillRequirement();
         renderComposerApprovalMode();
-        renderReferenceMenuButton();
+        renderCommandReferenceFile();
         if (referenceMenuOpen && referenceMenuSource === 'skill') {
           renderReferenceMenu();
         }
@@ -132,15 +132,6 @@ export const composerRenderFragment: WebviewFragment = {
           hint.classList.add('hidden');
           vscode.postMessage({ type: 'dismissImageDropHint' });
         };
-      }
-
-      function renderReferenceMenuButton() {
-        if (!referenceMenuButton) { return; }
-        var busy = !canChangeContext();
-        referenceMenuButton.disabled = busy;
-        referenceMenuButton.title = busy ? t('referenceFileDisabledWhileBusy') : t('referenceFileTitle');
-        referenceMenuButton.setAttribute('aria-disabled', busy ? 'true' : 'false');
-        referenceMenuButton.setAttribute('aria-label', busy ? t('referenceFileDisabledWhileBusy') : t('referenceFile'));
       }
 
       function renderSendButton(isEmpty) {

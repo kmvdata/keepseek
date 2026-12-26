@@ -266,6 +266,7 @@ export const commandMenuRenderFragment: WebviewFragment = {
         renderCommandSkillFilter();
         renderCommandSkills();
         renderCreateSkillCommand();
+        renderCommandReferenceFile();
         renderBackgroundRunCommand();
         renderEffort();
       }

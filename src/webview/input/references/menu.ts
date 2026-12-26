@@ -24,29 +24,6 @@ export const referenceMenuStateFragment: WebviewFragment = {
 `.slice(1)
 };
 
-export const referenceMenuButtonBindingsFragment: WebviewFragment = {
-  id: 'references.menu.button-bindings',
-  source: `
-      if (referenceMenuButton) {
-        referenceMenuButton.addEventListener('mousedown', function(event) {
-          event.preventDefault();
-          savePromptSelection();
-        });
-
-        referenceMenuButton.addEventListener('click', function(event) {
-          event.preventDefault();
-          event.stopPropagation();
-          if (referenceMenuOpen) {
-            closeReferenceMenu(true);
-            return;
-          }
-          openReferenceMenuFromButton();
-        });
-      }
-
-`.slice(1)
-};
-
 export const referenceMenuBindingsFragment: WebviewFragment = {
   id: 'references.menu.bindings',
   source: `
@@ -96,7 +73,7 @@ export const referenceMenuDismissBindingFragment: WebviewFragment = {
         if (!referenceMenuOpen) { return; }
         var target = event.target instanceof Element ? event.target : null;
         if (!target) { return; }
-        if ((referenceMenu && referenceMenu.contains(target)) || (referenceMenuButton && referenceMenuButton.contains(target)) || promptInput.contains(target)) {
+        if ((referenceMenu && referenceMenu.contains(target)) || promptInput.contains(target)) {
           return;
         }
         closeReferenceMenu(false);
@@ -162,10 +139,6 @@ export const referenceMenuImplementationFragment: WebviewFragment = {
         referenceMenuOpen = true;
         referenceMenuSource = source || referenceMenuSource || 'mention';
         referenceMenu.classList.remove('hidden');
-        if (referenceMenuButton) {
-          referenceMenuButton.classList.toggle('is-active', referenceMenuSource !== 'skill');
-          referenceMenuButton.setAttribute('aria-expanded', 'true');
-        }
         promptInput.setAttribute('aria-controls', 'referenceMenu');
         if (referenceMenuSource === 'skill') {
           vscode.postMessage({ type: 'requestSkills' });
@@ -173,14 +146,6 @@ export const referenceMenuImplementationFragment: WebviewFragment = {
           requestReferenceResources();
         }
         renderReferenceMenu();
-      }
-
-      function openReferenceMenuFromButton() {
-        activeMentionRange = null;
-        activeMentionQuery = '';
-        activeReferenceIndex = 0;
-        openReferenceMenu('button');
-        restorePromptSelection();
       }
 
       function closeReferenceMenu(restoreFocus) {
@@ -192,10 +157,6 @@ export const referenceMenuImplementationFragment: WebviewFragment = {
         activeReferenceIndex = 0;
         referenceMenu.classList.add('hidden');
         referenceMenu.innerHTML = '';
-        if (referenceMenuButton) {
-          referenceMenuButton.classList.remove('is-active');
-          referenceMenuButton.setAttribute('aria-expanded', 'false');
-        }
         promptInput.removeAttribute('aria-controls');
         promptInput.removeAttribute('aria-activedescendant');
         if (restoreFocus) {
@@ -288,7 +249,7 @@ export const referenceMenuImplementationFragment: WebviewFragment = {
           }
         }
         referenceMenu.append(list);
-        // 推理期间引用菜单保持可见但只读，与 "+" 按钮禁用保持一致。
+        // 推理期间引用菜单保持可见但只读，与命令行菜单只读表现保持一致。
         var isBusy = !canChangeContext();
         list.querySelectorAll('button[data-reference-index]').forEach(function(button) {
           button.disabled = isBusy;
