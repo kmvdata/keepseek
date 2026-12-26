@@ -7,7 +7,7 @@ import { getConfiguredPatchSettings } from '../shared/config';
 import { formatBytes } from '../shared/format';
 import { decodeRollbackSafeUtf8Text } from '../shared/safeTextSnapshot';
 import { findSensitiveEvidence } from '../approvals/sensitiveText';
-import { assertOperationPath } from '../approvals/authorization/protectedTargets';
+import { assertHardProtectedPath, assertOperationPath } from '../approvals/authorization/protectedTargets';
 import { assertCleanDraftEditTarget, findDraftEditTargetTabs, inspectDraftEditTarget } from '../approvals/authorization/editTargets';
 import { fileIdentity } from '../approvals/authorization/projectLaunchIdentity';
 import { shouldSkipTextUri } from '../shared/textFileGuards';
@@ -660,9 +660,13 @@ export class SafeFileEditor {
   }
 
   private assertWorkspaceTarget(uri: vscode.Uri, label: string, authorizedUri?: string, skillScaffold = false): void {
-    assertOperationPath(uri.fsPath, true, skillScaffold);
+    const folder = vscode.workspace.getWorkspaceFolder(uri);
+    // 工作区内只保留 L2 权力载体硬边界，与 inspectDraftEditTarget 一致；
+    // .agents/skills 等项目内容不是共享资源配置。工作区外仍走精确路径保护。
+    if (folder && uri.scheme === 'file') assertHardProtectedPath(uri.fsPath);
+    else assertOperationPath(uri.fsPath, true, skillScaffold);
     if (authorizedUri === uri.toString() && vscode.workspace.isTrusted) return;
-    if (vscode.workspace.getWorkspaceFolder(uri)) return;
+    if (folder) return;
     throw new Error(this.t('cannotApplyOutsideWorkspace', { label }));
   }
 
