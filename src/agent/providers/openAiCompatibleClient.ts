@@ -32,6 +32,13 @@ interface ClientAttemptResult extends ProviderClientResult {
   retryAfterMs?: number;
 }
 
+/** A request that never returns response headers is a connection failure, not
+ * slow reasoning: it fails fast with a retryable code instead of holding the
+ * whole user-configured request budget. The value covers the observed tail of
+ * real first-byte latency (up to 32.7 s in the interaction logs) so a slow but
+ * healthy model is not cut off mid-queue. */
+const RESPONSE_HEADERS_TIMEOUT_MS = 120_000;
+
 /**
  * 通用 OpenAI 兼容传输客户端：负责 HTTP 请求、重试、流式空闲超时、
  * 运行时限与 SSE 生命周期。Chat Completions 使用默认端点/解析器；
@@ -128,12 +135,14 @@ export class OpenAICompatibleClient implements ProviderClient {
     let idleTimeout: ReturnType<typeof setTimeout> | undefined;
     let runTimeout: ReturnType<typeof setTimeout> | undefined;
     let requestTimeout: ReturnType<typeof setTimeout> | undefined;
+    let headersTimeout: ReturnType<typeof setTimeout> | undefined;
     let observedBody: ReadableStream<Uint8Array> | undefined;
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     let abortedByStreamIdleTimeout = false;
     let abortedByRunTimeLimit = false;
     let abortedByExternalSignal = false;
     let abortedByRequestTimeout = false;
+    let abortedByHeadersTimeout = false;
     let hadStreamActivity = false;
     let hadPartialOutput = false;
     let httpComplete = false;
@@ -149,6 +158,7 @@ export class OpenAICompatibleClient implements ProviderClient {
     let providerRequestId: string | undefined;
     const startedAt = Date.now();
     const monotonicStart = performance.now();
+    const headersTimeoutMs = Math.min(RESPONSE_HEADERS_TIMEOUT_MS, frozen.timeoutMs);
     let firstChunkMs: number | undefined;
     let firstContentMs: number | undefined;
     const partialContentParts: string[] = [];
@@ -158,17 +168,26 @@ export class OpenAICompatibleClient implements ProviderClient {
     const diagnostics = () => ({ phase, status, providerRequestId, elapsedMs: performance.now() - monotonicStart, firstChunkMs, firstContentMs,
       receivedBytes: responseBytes, eventCount, lastActivityAt: new Date(lastActivityAt).toISOString(),
       semanticComplete, httpComplete, attempt, reconnectCount: attempt });
-    const abortByExternalSignal = () => { abortedByExternalSignal = true; controller.abort(); };
+    // A host fetch wrapper that ignores AbortSignal must not hold this attempt
+    // open forever: every deadline also settles the pending wait explicitly.
+    let attemptWaitSettled = false;
+    let rejectAttemptWait: ((reason: unknown) => void) | undefined;
+    const attemptWait = new Promise<never>((_, reject) => { rejectAttemptWait = reject; });
+    const settleWait = (error: Error) => { controller.abort(error); rejectAttemptWait?.(error); };
+    const abortByExternalSignal = () => { abortedByExternalSignal = true; controller.abort();
+      rejectAttemptWait?.(new DOMException('Aborted', 'AbortError')); };
     const clearStreamIdleTimeout = () => { if (idleTimeout) clearTimeout(idleTimeout); idleTimeout = undefined; };
     const resetStreamIdleTimeout = () => {
       clearStreamIdleTimeout();
       if (config.streamIdleTimeoutMs <= 0 || semanticComplete) return;
-      idleTimeout = setTimeout(() => { abortedByStreamIdleTimeout = true; controller.abort(); }, config.streamIdleTimeoutMs);
+      idleTimeout = setTimeout(() => { abortedByStreamIdleTimeout = true;
+        settleWait(new Error('Streaming response idle timeout.')); }, config.streamIdleTimeoutMs);
     };
     const setRunTimeout = () => {
       if (typeof request.runDeadlineAt !== 'number' || !Number.isFinite(request.runDeadlineAt)) return;
       const remainingMs = request.runDeadlineAt - Date.now();
-      if (remainingMs <= 0) { abortedByRunTimeLimit = true; controller.abort(); return; }
+      if (remainingMs <= 0) { abortedByRunTimeLimit = true;
+        settleWait(new Error('Agent run time limit reached.')); return; }
       runTimeout = setTimeout(setRunTimeout, Math.min(remainingMs, 2_147_483_647));
     };
     const callbacks: AgentRunCallbacks = {
@@ -195,7 +214,8 @@ export class OpenAICompatibleClient implements ProviderClient {
       request.callbacks?.onStatus?.({ base: 'thinking', phase: 'requesting_model' });
       trace?.record({ type: 'upstream_attempt_start', requestId: request.requestId, attempt,
         // Query parameters and URL userinfo may contain credentials.
-        endpoint: this.safeEndpoint(frozen.url), transport: this.transportRuntime(frozen.timeoutMs) });
+        endpoint: this.safeEndpoint(frozen.url),
+        transport: this.transportRuntime(frozen.timeoutMs, headersTimeoutMs, config.streamIdleTimeoutMs) });
       if (request.signal?.aborted) abortByExternalSignal();
       else request.signal?.addEventListener('abort', abortByExternalSignal, { once: true });
       resetStreamIdleTimeout();
@@ -203,10 +223,27 @@ export class OpenAICompatibleClient implements ProviderClient {
       // The same deadline covers headers and streaming for every protocol/lane.
       // Network activity must not extend this user-configured request budget.
       requestTimeout = setTimeout(() => { abortedByRequestTimeout = true;
-        controller.abort(new Error('Model request timed out.'));
+        settleWait(new Error('Model request timed out.'));
       }, frozen.timeoutMs);
-      const response = await fetch(frozen.url, { method: 'POST', headers: frozen.headers,
+      // Waiting for response headers is an explicit, short, retryable boundary:
+      // a silent connection must not consume the whole request budget.
+      headersTimeout = setTimeout(() => { abortedByHeadersTimeout = true;
+        settleWait(Object.assign(new Error('Response headers timed out.'), { code: 'KEEPSEEK_HEADERS_TIMEOUT' }));
+      }, headersTimeoutMs);
+      // Race the header wait against the deadlines above so a transport that
+      // ignores AbortSignal cannot leave this attempt pending forever.
+      const fetchPromise = this.resolveFetchImplementation()(frozen.url, { method: 'POST', headers: frozen.headers,
         body: frozen.body, signal: controller.signal });
+      // A response that arrives after a deadline must be released, not leaked.
+      void fetchPromise.then((lateResponse) => {
+        if (attemptWaitSettled) void lateResponse.body?.cancel().catch(() => undefined);
+      }, () => undefined);
+      const response = await Promise.race([fetchPromise, attemptWait]);
+      if (headersTimeout) clearTimeout(headersTimeout);
+      headersTimeout = undefined;
+      // Headers arrived, so the connection itself is confirmed even before the
+      // first content byte; the host activity clock can say so.
+      request.callbacks?.onActivity?.('network');
       status = response.status;
       rejectedHttpResponse = !response.ok;
       retryAfterMs = parseRetryAfter(response.headers.get('retry-after'));
@@ -253,7 +290,7 @@ export class OpenAICompatibleClient implements ProviderClient {
         }
       });
       // Cancellation and budgets remain hard boundaries even if a terminal was seen.
-      if (abortedByExternalSignal || request.signal?.aborted || abortedByRunTimeLimit || abortedByStreamIdleTimeout || abortedByRequestTimeout) throw new DOMException('Aborted', 'AbortError');
+      if (abortedByExternalSignal || request.signal?.aborted || abortedByRunTimeLimit || abortedByStreamIdleTimeout || abortedByRequestTimeout || abortedByHeadersTimeout) throw new DOMException('Aborted', 'AbortError');
       phase = 'finishing';
       trace?.record({ type: 'upstream_attempt_finish', requestId: request.requestId, ok: true,
         finishReason: result.finishReason, usage: result.usage ?? usage, ...diagnostics(),
@@ -278,8 +315,12 @@ export class OpenAICompatibleClient implements ProviderClient {
         failureKind = 'request_timeout'; message = language === 'en'
           ? `${this.displayName} model request timed out after ${frozen.timeoutMs / 1000} seconds.`
           : `${this.displayName} 模型请求超过 ${frozen.timeoutMs / 1000} 秒，已停止本次请求。`;
+      } else if (abortedByHeadersTimeout) {
+        failureKind = 'network'; retryable = true; message = language === 'en'
+          ? `${this.displayName} did not return response headers within ${Math.round(headersTimeoutMs / 1000)} seconds.`
+          : `${this.displayName} 超过 ${Math.round(headersTimeoutMs / 1000)} 秒未返回响应头。`;
       } else if (abortedByStreamIdleTimeout) {
-        failureKind = 'stream_idle_timeout'; message = language === 'en'
+        failureKind = 'stream_idle_timeout'; retryable = true; message = language === 'en'
           ? `${this.displayName} streaming response was idle for ${Math.round(config.streamIdleTimeoutMs / 1000)} seconds.`
           : `${this.displayName} API 流式响应连续 ${Math.round(config.streamIdleTimeoutMs / 1000)} 秒没有返回数据，已停止本次请求。`;
       } else {
@@ -306,10 +347,12 @@ export class OpenAICompatibleClient implements ProviderClient {
         finishReason: error instanceof ProviderToolOutputTruncatedError ? error.finishReason : undefined,
         toolIntegrity: error instanceof ProviderToolOutputTruncatedError ? 'incomplete' : undefined };
     } finally {
+      attemptWaitSettled = true;
       request.signal?.removeEventListener('abort', abortByExternalSignal);
       clearStreamIdleTimeout();
       if (runTimeout) clearTimeout(runTimeout);
       if (requestTimeout) clearTimeout(requestTimeout);
+      if (headersTimeout) clearTimeout(headersTimeout);
       // Natural EOF keeps the healthy socket reusable. Incomplete/failed reads
       // must be aborted and fully cancelled before the next request is dispatched.
       if (!httpComplete) controller.abort();
@@ -388,11 +431,25 @@ export class OpenAICompatibleClient implements ProviderClient {
     return url.toString();
   }
 
-  private transportRuntime(requestTimeoutMs: number): Record<string, unknown> {
+  /** The Extension Host replaces globalThis.fetch with a proxy-aware wrapper
+   * that has been observed to leave requests pending without honouring
+   * AbortSignal. Prefer the runtime's own fetch (undici) when present so the
+   * request bytes still come from this process and every deadline stays real. */
+  private resolveFetchImplementation(): typeof fetch {
+    const runtime = globalThis as typeof globalThis & { __vscodeOriginalFetch?: typeof fetch };
+    if (typeof runtime.__vscodeOriginalFetch === 'function') {
+      return runtime.__vscodeOriginalFetch.bind(globalThis);
+    }
+    return globalThis.fetch.bind(globalThis);
+  }
+
+  private transportRuntime(requestTimeoutMs: number, headersTimeoutMs: number, streamIdleTimeoutMs: number): Record<string, unknown> {
     const runtime = globalThis as typeof globalThis & { __vscodeOriginalFetch?: unknown; __vscodePatchedFetch?: unknown };
-    return { implementation: runtime.__vscodeOriginalFetch ? 'vscode_fetch' : 'runtime_fetch',
+    // `implementation` names the transport this attempt actually used: the
+    // Extension Host wrapper is bypassed whenever the runtime fetch is available.
+    return { implementation: 'runtime_fetch', vscodeFetchPatched: Boolean(runtime.__vscodeOriginalFetch),
       nodeVersion: process.version, undiciVersion: (process.versions as Record<string, string | undefined>).undici,
-      requestTimeoutMs, errorBodyTimeoutMs: 2_000, bodyIdleTimeoutManagedByRuntime: true };
+      requestTimeoutMs, headersTimeoutMs, streamIdleTimeoutMs, errorBodyTimeoutMs: 2_000, bodyIdleTimeoutManagedByRuntime: true };
   }
 
   private formatStreamingError(error: unknown, language: KeepseekLanguage, phase: string): string {

@@ -93,6 +93,8 @@ export const composerRenderFragment: WebviewFragment = {
         renderActiveSkillsBar();
         renderContextProgress();
         renderCommandMenu();
+        renderCreateSkillDialog();
+        renderSkillRequirement();
         renderComposerApprovalMode();
         renderReferenceMenuButton();
         if (referenceMenuOpen && referenceMenuSource === 'skill') {
@@ -193,6 +195,7 @@ export const composerPublicApiFragment: WebviewFragment = {
         onHistoryCleanupMessage: onHistoryCleanupMessage,
         showAboutDialog: showAboutDialog,
         onSkillDraftCreated: onSkillDraftCreated,
+        onSkillSubmissionResult: onCreateSkillSubmissionResult,
         showStatus: setComposerStatus,
         isPromptSubmittableEmpty: isPromptSubmittableEmpty,
         clearPrompt: clearPrompt

@@ -223,6 +223,9 @@ export function getScript(): string {
 
     function applySubmissionResult(message) {
       if (message.status !== 'accepted' && message.status !== 'rejected' && message.status !== 'failed') return;
+      if (window.keepseekInputControls && window.keepseekInputControls.onSkillSubmissionResult) {
+        window.keepseekInputControls.onSkillSubmissionResult(message);
+      }
       // Latch and echo are resolved separately: a snapshot can retire the latch
       // before the receipt lands, and the echo still owns the rendered row.
       var pending = pendingSubmission && message.requestId === pendingSubmission.requestId
@@ -2246,7 +2249,10 @@ ${conversationsSessionListFragment.source}
       if (current && ['requesting_model', 'reasoning', 'generating', 'planning_tool', 'finalizing', 'saving_result'].includes(activity.phase)) {
         var networkAt = Date.parse(current.runState.lastNetworkAt || '');
         var contentAt = Date.parse(current.runState.lastContentAt || '');
-        if (!Number.isFinite(networkAt)) return t(Date.now() - Date.parse(current.runState.requestStartedAt || '') > 60000 ? 'runConnectionSilent' : 'runWaitingHeaders');
+        if (!Number.isFinite(networkAt)) {
+          var requestStartedAt = Date.parse(current.runState.requestStartedAt || '');
+          return t(Number.isFinite(requestStartedAt) && Date.now() - requestStartedAt <= 60000 ? 'runWaitingHeaders' : 'runConnectionSilent');
+        }
         if (Date.now() - networkAt > 60000) return t('runConnectionSilent');
         if (!Number.isFinite(contentAt) || Date.now() - contentAt > 30000) return t('runHeartbeatOnly');
       }

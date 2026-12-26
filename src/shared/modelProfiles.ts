@@ -123,8 +123,12 @@ const PRO_PROFILES = {
   }
 } as const;
 
+/** Silence on an established stream is a stall, not slow thinking: bound the
+ * gap between bytes so a dead connection cannot hold the whole request budget. */
+export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 180_000;
+
 const GENERIC_PROFILE = {
-  streamIdleTimeoutMs: 0,
+  streamIdleTimeoutMs: DEFAULT_STREAM_IDLE_TIMEOUT_MS,
   temperature: 1,
   topP: 1,
   contextCompression: {
@@ -188,7 +192,7 @@ export function getAgentRuntimeProfile(
       reasoningMode,
       contextWindowTokens,
       maxTokens,
-      streamIdleTimeoutMs: 0,
+      streamIdleTimeoutMs: DEFAULT_STREAM_IDLE_TIMEOUT_MS,
       temperature: 1,
       topP: 1,
       contextCompression: {

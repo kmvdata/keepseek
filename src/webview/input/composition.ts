@@ -23,6 +23,7 @@ import * as accountSettingsRender from './dialogs/accountSettings/render';
 import * as historySettingsScript from './dialogs/historySettings/script';
 import * as aboutScript from './dialogs/about/script';
 import * as createSkillScript from './dialogs/createSkill/script';
+import * as skillRequirementScript from './skillRequirement/script';
 import * as composerTemplate from './composer/template';
 import * as commandMenuTemplate from './commandMenu/template';
 import * as referenceTemplate from './references/template';
@@ -42,6 +43,8 @@ import * as subagentProgressStyles from './usage/subagentProgressStyles';
 import * as dialogStyles from './dialogs/sharedStyles';
 import * as accountSettingsStyles from './dialogs/accountSettings/styles';
 import * as aboutStyles from './dialogs/about/styles';
+import * as createSkillStyles from './dialogs/createSkill/styles';
+import * as skillRequirementStyles from './skillRequirement/styles';
 
 export interface WebviewFragment {
   readonly id: string;
@@ -125,6 +128,7 @@ export const INPUT_SCRIPT_FRAGMENTS = [
   historySettingsScript.historySettingsDeclarationFragment,
   aboutScript.aboutDeclarationFragment,
   createSkillScript.createSkillDeclarationFragment,
+  skillRequirementScript.skillRequirementDeclarationFragment,
   accountSettingsScript.accountSettingsButtonsFragment,
   historySettingsScript.historySettingsButtonsFragment,
   aboutScript.aboutButtonFragment,
@@ -148,10 +152,12 @@ export const INPUT_SCRIPT_FRAGMENTS = [
   historySettingsScript.historySettingsCancelBindingFragment,
   aboutScript.aboutCloseBindingFragment,
   createSkillScript.createSkillBindingsFragment,
+  skillRequirementScript.skillRequirementBindingsFragment,
   accountSettingsScript.accountSettingsOverlayBindingsFragment,
   historySettingsScript.historySettingsOverlayBindingsFragment,
   aboutScript.aboutOverlayBindingsFragment,
   createSkillScript.createSkillOverlayBindingsFragment,
+  skillRequirementScript.skillRequirementImplementationFragment,
   dragDrop.dragDropBindingsFragment,
   referenceChips.referenceHostMessageFragment,
   composerScript.composerPublicApiFragment
@@ -179,6 +185,8 @@ export const INPUT_STYLE_FRAGMENTS = [
   dialogStyles.dialogFieldStylesFragment,
   accountSettingsStyles.accountSettingsSecretStylesFragment,
   dialogStyles.dialogFooterStylesFragment,
+  createSkillStyles.createSkillStylesFragment,
+  skillRequirementStyles.skillRequirementStylesFragment,
   accountSettingsStyles.accountSettingsResponsiveStylesFragment
 ] as const satisfies readonly WebviewFragment[];
 

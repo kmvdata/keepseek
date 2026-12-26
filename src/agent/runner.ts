@@ -5605,7 +5605,7 @@ export class AgentLoop {
       maxToolCalls: logicalLimits.maxToolCalls,
       maxRunMs: request.checkpoint?.maxExecutionMs ?? mergeDurations(getConfiguredAgentMaxExecutionMs(), request.executionLimits?.maxRunMs),
       maxCost,
-      streamIdleTimeoutMs: 0,
+      streamIdleTimeoutMs: profile.streamIdleTimeoutMs,
       temperature: profile.temperature,
       topP: profile.topP,
       contextCompression: profile.contextCompression,
