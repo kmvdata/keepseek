@@ -191,6 +191,19 @@ export const createSkillImplementationFragment: WebviewFragment = {
           if (createSkillRequirementInput) { createSkillRequirementInput.focus(); }
           return;
         }
+        if (getCreateSkillSelectedScope() === 'global') {
+          // 全局 skill 位于工作区之外，模型的文件工具写不到；交给宿主直接生成待确认 DraftEdit。
+          setComposerStatus(t('createSkillDraftRequested'));
+          vscode.postMessage({
+            type: 'createSkillDraft',
+            name: normalizeCreateSkillName(name),
+            description: requirement.split(String.fromCharCode(10))[0].slice(0, 200),
+            allowImplicit: false,
+            scope: 'global',
+            requirement: requirement
+          });
+          return;
+        }
         var prompt = buildCreateSkillRequestPrompt(normalizeCreateSkillName(name), getCreateSkillSelectedScope(), requirement);
         var requestId = beginPromptSubmission('skill', prompt);
         if (!requestId) {

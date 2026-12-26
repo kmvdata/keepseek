@@ -6,7 +6,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { assertWriteAuthorized } from '../sessions/queue/writeGate';
 import { withWriteLease, type AcquireFailReason } from '../sessions/queue/writeLeaseRegistry';
 import { conflictOf } from './safeFileEditor';
-import { isWorkspaceSkillScaffoldPath } from '../approvals/authorization/protectedTargets';
+import { isUserSkillScaffoldPath, isWorkspaceSkillScaffoldPath } from '../approvals/authorization/protectedTargets';
 import { canonicalPath, isPathInside, resolveSelectedProjectRoot } from '../approvals/authorization/pathScope';
 import { assertCleanDraftEditTarget, inspectDraftEditTarget } from '../approvals/authorization/editTargets';
 import type { ApprovalDependency } from '../approvals/approvalProcessing';
@@ -505,7 +505,8 @@ export class ChangeSetStore {
   private isUserSkillScaffold(set: ChangeSet, edit: DraftEdit): boolean {
     if (edit.kind !== 'full_text_v1' || edit.action !== 'create') return false;
     const uri = vscode.Uri.parse(edit.uri);
-    if (uri.scheme !== 'file' || !vscode.workspace.getWorkspaceFolder(uri) || !isWorkspaceSkillScaffoldPath(uri.fsPath)) return false;
+    if (uri.scheme !== 'file' || !isWorkspaceSkillScaffoldPath(uri.fsPath)) return false;
+    if (!vscode.workspace.getWorkspaceFolder(uri) && !isUserSkillScaffoldPath(uri.fsPath)) return false;
     const session = this.sessionStore.getActiveSession();
     const origin = session.id === set.sessionId ? session.messages?.find(message => message.id === set.messageId) : undefined;
     // The explicit Create Skill dialog has a host-authored timeline message,

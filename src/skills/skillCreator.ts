@@ -1,14 +1,18 @@
 import * as vscode from 'vscode';
 import { localize, type KeepseekLanguage } from '../shared/i18n';
 import { stringify } from 'yaml';
-import { projectSkillsUri } from '../context/sharedConfigPaths';
+import { projectSkillsUri, userSkillsUri } from '../context/sharedConfigPaths';
 import { SKILL_FILE_NAME } from './skillTypes';
 
 export interface CreateSkillDraftInput {
-  workspaceFolder: vscode.WorkspaceFolder;
+  workspaceFolder?: vscode.WorkspaceFolder;
+  /** Missing means the workspace scaffold inside a workspace folder. */
+  scope?: 'workspace' | 'global';
   rawName: string;
   description: string;
   allowImplicit: boolean;
+  /** Requirement text from the Create Skill dialog, embedded into SKILL.md. */
+  requirement?: string;
   language: KeepseekLanguage;
 }
 
@@ -28,19 +32,24 @@ export class SkillCreator {
     if (typeof input.allowImplicit !== 'boolean') throw new Error('Implicit invocation policy must be boolean / 隐式调用策略必须是布尔值');
     const normalizedName = normalizeSkillName(input.rawName, input.language);
     const description = normalizeDescription(input.description, input.language);
-    const skillsRootUri = projectSkillsUri(input.workspaceFolder.uri);
+    const globalScope = input.scope === 'global';
+    if (!globalScope && !input.workspaceFolder) {
+      throw new Error(localize(input.language, 'createSkillWorkspaceRequired'));
+    }
+    const skillsRootUri = globalScope ? userSkillsUri() : projectSkillsUri(input.workspaceFolder!.uri);
+    const labelRoot = globalScope ? '~/.agents/skills' : '.agents/skills';
     const targetUri = vscode.Uri.joinPath(skillsRootUri, normalizedName, SKILL_FILE_NAME);
 
     if (!isUriInside(skillsRootUri, targetUri)) {
       throw new Error(localize(input.language, 'createSkillInvalidPath'));
     }
 
-    const label = `.agents/skills/${normalizedName}/${SKILL_FILE_NAME}`;
-    const content = renderSkillMarkdown({ name: normalizedName, description });
+    const label = `${labelRoot}/${normalizedName}/${SKILL_FILE_NAME}`;
+    const content = renderSkillMarkdown({ name: normalizedName, description, requirement: normalizeRequirement(input.requirement) });
     const files = [{ targetUri, content, label }, {
       targetUri: vscode.Uri.joinPath(skillsRootUri, normalizedName, 'agents', 'openai.yaml'),
       content: stringify({ policy: { allow_implicit_invocation: input.allowImplicit } }),
-      label: `.agents/skills/${normalizedName}/agents/openai.yaml`
+      label: `${labelRoot}/${normalizedName}/agents/openai.yaml`
     }];
     return { normalizedName, targetUri, label, reason: localize(input.language, 'createSkillDraftReason'), content, files };
 
@@ -80,13 +89,25 @@ function normalizeDescription(description: string, language: KeepseekLanguage): 
   return normalized;
 }
 
-function renderSkillMarkdown(input: { name: string; description: string }): string {
-  return [
+function normalizeRequirement(value: string | undefined): string {
+  const normalized = String(value ?? '').replace(/\r\n?/gu, '\n').split('').filter(character => {
+    const code = character.charCodeAt(0);
+    return code === 10 || code === 9 || (code >= 32 && code !== 127);
+  }).join('').trim();
+  return normalized.slice(0, 4_000);
+}
+
+function renderSkillMarkdown(input: { name: string; description: string; requirement?: string }): string {
+  const lines = [
     '---', stringify({ name: input.name, description: input.description }).trimEnd(), '---', '',
-    `# ${input.name}`, '', '## When To Use', input.description, '', '## Instructions',
+    `# ${input.name}`, '', '## When To Use', input.description, '', '## Instructions'
+  ];
+  if (input.requirement) lines.push(input.requirement, '');
+  lines.push(
     '- Describe the repeatable workflow, required inputs and expected output.',
     '- Check relevant evidence and report results, limitations and unresolved questions.', ''
-  ].join('\n');
+  );
+  return lines.join('\n');
 }
 
 function isUriInside(rootUri: vscode.Uri, targetUri: vscode.Uri): boolean {

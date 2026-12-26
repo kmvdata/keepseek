@@ -5717,17 +5717,25 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     this.creatingSkill = true;
     try {
       const session = this.sessionStore.getActiveSession();
-      const scope = await resolveSharedScope({ cwd: session.projectScopeUri ? vscode.Uri.parse(session.projectScopeUri) : undefined });
-      const workspaceFolder = scope ? { uri: scope.cwd, name: scope.cwd.path.split('/').at(-1) ?? 'project', index: 0 } : undefined;
-      if (!workspaceFolder) {
+      const globalScope = message.scope === 'global';
+      const scope = globalScope ? undefined
+        : await resolveSharedScope({ cwd: session.projectScopeUri ? vscode.Uri.parse(session.projectScopeUri) : undefined });
+      const workspaceFolder = scope ? { uri: scope.cwd, name: scope.cwd.path.at(-1) ?? 'project', index: 0 } : undefined;
+      if (!globalScope && !workspaceFolder) {
         vscode.window.showErrorMessage(this.t('createSkillWorkspaceRequired'));
         return;
       }
+      const requirement = typeof message.requirement === 'string' ? message.requirement : '';
+      const description = String(message.description ?? '').trim()
+        || requirement.split(/\r?\n/u).map(line => line.trim()).find(Boolean)?.slice(0, 200)
+        || message.name;
       const draft = this.skillCreator.createDraft({
         workspaceFolder,
+        scope: globalScope ? 'global' : 'workspace',
         rawName: message.name,
-        description: message.description,
+        description,
         allowImplicit: message.allowImplicit,
+        requirement,
         language: this.language
       });
 

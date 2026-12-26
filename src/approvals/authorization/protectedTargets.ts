@@ -1,8 +1,19 @@
+import * as os from 'node:os';
 import * as path from 'node:path';
 
 /** Host targets that cannot be authorized through a draft or reference grant. */
 export function isWorkspaceSkillScaffoldPath(value: string): boolean {
   return /(?:^|\/)\.agents\/skills\/[a-z0-9-]+\/(?:SKILL\.md|agents\/openai\.yaml)$/u.test(value.replace(/\\/gu, '/'));
+}
+
+/** Global (~/.agents/skills) scaffold files of the same shape. Only the host's
+ * Create Skill dialog builds these drafts; a model DraftEdit still needs the
+ * workspace scaffold marker, so the L3 external guard is unchanged. */
+export function isUserSkillScaffoldPath(value: string, home = os.homedir()): boolean {
+  const normalized = value.replace(/\\/gu, '/');
+  const root = home.replace(/\\/gu, '/').replace(/\/+$/u, '');
+  if (!root || !normalized.startsWith(`${root}/`)) return false;
+  return isWorkspaceSkillScaffoldPath(normalized);
 }
 
 /** Git may version project skills as repository content. Direct edits and
