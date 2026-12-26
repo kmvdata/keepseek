@@ -4,7 +4,6 @@ export const commandSkillsDeclarationFragment: WebviewFragment = {
   id: 'command-menu.skills.declaration',
   source: `
       var commandSkillsMainButton = document.getElementById('commandSkillsMainButton');
-      var commandSkillsButton = document.getElementById('commandSkillsButton');
       var commandSkillList = document.getElementById('commandSkillList');
       var commandSkillFilterControl = document.getElementById('commandSkillFilterControl');
       var commandSkillFilterButton = document.getElementById('commandSkillFilterButton');
@@ -45,20 +44,20 @@ export const commandSkillsBindingsFragment: WebviewFragment = {
         });
       }
 
-      [commandSkillsMainButton, commandSkillsButton].forEach(function(toggleButton) {
-        if (!toggleButton) { return; }
-        toggleButton.addEventListener('click', function(event) {
+      if (commandSkillsMainButton) {
+        commandSkillsMainButton.addEventListener('mousedown', function(event) {
+          event.preventDefault();
+          savePromptSelection();
+        });
+
+        commandSkillsMainButton.addEventListener('click', function(event) {
           event.preventDefault();
           event.stopPropagation();
           if (!canChangeContext()) { return; }
-          commandSkillListOpen = !commandSkillListOpen;
-          if (commandSkillListOpen) {
-            commandModelListOpen = false;
-            vscode.postMessage({ type: 'requestSkills' });
-          }
-          renderCommandMenu();
+          closeCommandMenu();
+          insertPlainText('$');
         });
-      });
+      }
 
       if (commandSkillFilterButton) {
         commandSkillFilterButton.addEventListener('click', function(event) {
@@ -166,16 +165,12 @@ export const commandSkillsImplementationFragment: WebviewFragment = {
 
       function renderCommandSkills() {
         var skills = getCommandSkillItems();
-        var toggleLabel = t(commandSkillListOpen ? 'skillsCollapse' : 'skillsExpand');
-        [commandSkillsMainButton, commandSkillsButton].forEach(function(toggleButton) {
-          if (!toggleButton) { return; }
-          toggleButton.disabled = !canChangeContext();
-          toggleButton.setAttribute('aria-expanded', commandSkillListOpen ? 'true' : 'false');
-          toggleButton.setAttribute('aria-label', toggleButton === commandSkillsMainButton
-            ? t('skillsCommandToggle', { action: toggleLabel })
-            : toggleLabel);
-          toggleButton.title = !canChangeContext() ? t('commandMenuReadonlyWhileBusy') : toggleLabel;
-        });
+        var busy = !canChangeContext();
+        if (commandSkillsMainButton) {
+          commandSkillsMainButton.disabled = busy;
+          commandSkillsMainButton.setAttribute('aria-label', t('skillsCommandTitle'));
+          commandSkillsMainButton.title = busy ? t('commandMenuReadonlyWhileBusy') : t('skillsCommandTitle');
+        }
         if (!commandSkillList) { return; }
 
         commandSkillList.classList.toggle('hidden', !commandSkillListOpen);

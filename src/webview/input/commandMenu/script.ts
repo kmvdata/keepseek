@@ -120,11 +120,6 @@ export const commandMenuImplementationFragment: WebviewFragment = {
             openCommandModelListAndFocus();
             return;
           }
-          if (target === commandSkillsMainButton || target === commandSkillsButton) {
-            event.preventDefault();
-            openCommandSkillListAndFocus();
-            return;
-          }
         }
 
         if (event.key === 'ArrowLeft') {
@@ -133,17 +128,6 @@ export const commandMenuImplementationFragment: WebviewFragment = {
             commandModelListOpen = false;
             renderCommandMenu();
             if (commandModelSwitch) { commandModelSwitch.focus(); }
-            return;
-          }
-          if (commandSkillListOpen && commandSkillList && (commandSkillList.contains(target) || target === commandSkillsMainButton || target === commandSkillsButton || target === commandCreateSkillButton)) {
-            event.preventDefault();
-            commandSkillListOpen = false;
-            renderCommandMenu();
-            if (commandSkillsMainButton) {
-              commandSkillsMainButton.focus();
-            } else if (commandSkillsButton) {
-              commandSkillsButton.focus();
-            }
             return;
           }
         }
@@ -179,15 +163,6 @@ export const commandMenuImplementationFragment: WebviewFragment = {
         commandSkillListOpen = false;
         renderCommandMenu();
         focusFirstCommandMenuControl(commandModelList);
-      }
-
-      function openCommandSkillListAndFocus() {
-        if ((!commandSkillsMainButton && !commandSkillsButton) || !canChangeContext()) { return; }
-        commandSkillListOpen = true;
-        commandModelListOpen = false;
-        vscode.postMessage({ type: 'requestSkills' });
-        renderCommandMenu();
-        focusFirstCommandMenuControl(commandSkillList);
       }
 
       function isCommandMenuNativeNavigationTarget(target) {

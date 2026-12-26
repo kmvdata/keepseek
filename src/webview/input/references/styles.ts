@@ -122,6 +122,43 @@ export const referenceMenuStylesFragment: WebviewFragment = {
       font-variant-numeric: tabular-nums;
     }
 
+    .reference-menu-create-skill {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex: 0 0 auto;
+      width: 18px;
+      min-width: 18px;
+      height: 18px;
+      min-height: 18px;
+      padding: 0;
+      border: none;
+      border-radius: 4px;
+      background: transparent;
+      color: inherit;
+      font-size: 14px;
+      line-height: 1;
+      cursor: pointer;
+    }
+
+    .reference-menu-create-skill:hover,
+    .reference-menu-create-skill:focus-visible {
+      color: var(--vscode-foreground);
+      background: var(--vscode-toolbar-hoverBackground);
+      outline: none;
+    }
+
+    .reference-menu-create-skill:disabled {
+      opacity: 0.5;
+      cursor: default;
+    }
+
+    .reference-menu-create-skill:disabled:hover,
+    .reference-menu-create-skill:disabled:focus-visible {
+      color: inherit;
+      background: transparent;
+    }
+
     .reference-menu-list {
       display: grid;
       gap: 2px;

@@ -30,13 +30,19 @@ export const referenceMenuBindingsFragment: WebviewFragment = {
       if (referenceMenu) {
         referenceMenu.addEventListener('mousedown', function(event) {
           var target = event.target instanceof Element ? event.target : null;
-          if (target?.closest('button[data-reference-index]')) {
+          if (target?.closest('button[data-reference-index]') || target?.closest('#referenceMenuCreateSkillButton')) {
             event.preventDefault();
           }
         });
 
         referenceMenu.addEventListener('click', function(event) {
           var target = event.target instanceof Element ? event.target : null;
+          if (target?.closest('#referenceMenuCreateSkillButton')) {
+            event.preventDefault();
+            event.stopPropagation();
+            openCreateSkillFromReferenceMenu();
+            return;
+          }
           var button = target?.closest('button[data-reference-index]');
           if (!button) { return; }
           event.preventDefault();
@@ -193,13 +199,22 @@ export const referenceMenuImplementationFragment: WebviewFragment = {
         var title = document.createElement('span');
         title.className = 'reference-menu-title';
         title.textContent = referenceMenuSource === 'skill' ? t('skillsTitle') : t('referenceFilesTitle');
-        var count = document.createElement('span');
-        count.className = 'reference-menu-count';
-        header.append(title, count);
+        header.append(title);
+        // Skill 菜单头部不再显示条目计数，改为最右侧的“+”创建 Skill 入口。
+        var count = null;
+        if (referenceMenuSource === 'skill') {
+          header.append(createReferenceMenuCreateSkillButton());
+        } else {
+          count = document.createElement('span');
+          count.className = 'reference-menu-count';
+          header.append(count);
+        }
         referenceMenu.append(header);
 
         if (referenceResourcesLoading && !referenceResourcesLoaded) {
-          count.textContent = t('loading');
+          if (count) {
+            count.textContent = t('loading');
+          }
           var loadingEntries = shouldShowExternalPickerReferenceEntry() ? getReferenceMenuActionEntries() : [];
           if (loadingEntries.length) {
             appendReferenceMenuEntries(loadingEntries);
@@ -210,7 +225,9 @@ export const referenceMenuImplementationFragment: WebviewFragment = {
 
         if (referenceResourcesError) {
           var errorEntries = shouldShowExternalPickerReferenceEntry() ? getReferenceMenuActionEntries() : [];
-          count.textContent = String(errorEntries.length);
+          if (count) {
+            count.textContent = String(errorEntries.length);
+          }
           if (errorEntries.length) {
             appendReferenceMenuEntries(errorEntries);
           }
@@ -219,7 +236,9 @@ export const referenceMenuImplementationFragment: WebviewFragment = {
         }
 
         var entries = getReferenceMenuEntries();
-        count.textContent = String(entries.length);
+        if (count) {
+          count.textContent = String(entries.length);
+        }
         if (!entries.length) {
           appendReferenceMenuNotice(referenceMenuSource === 'skill'
             ? (activeMentionQuery ? t('noMatchingSkills') : t('skillsNone'))
@@ -254,7 +273,35 @@ export const referenceMenuImplementationFragment: WebviewFragment = {
         list.querySelectorAll('button[data-reference-index]').forEach(function(button) {
           button.disabled = isBusy;
         });
+        syncReferenceMenuCreateSkillButton(referenceMenu.querySelector('#referenceMenuCreateSkillButton'));
         syncReferenceMenuActiveOption();
+      }
+
+      function createReferenceMenuCreateSkillButton() {
+        var button = document.createElement('button');
+        button.type = 'button';
+        button.id = 'referenceMenuCreateSkillButton';
+        button.className = 'reference-menu-create-skill';
+        button.textContent = '+';
+        syncReferenceMenuCreateSkillButton(button);
+        return button;
+      }
+
+      function syncReferenceMenuCreateSkillButton(button) {
+        if (!button) { return; }
+        var busy = !canChangeContext();
+        var disabledReason = getCreateSkillDisabledReason();
+        var label = busy ? t('commandMenuReadonlyWhileBusy') : (disabledReason || t('createSkill'));
+        button.disabled = busy || Boolean(disabledReason);
+        button.title = label;
+        button.setAttribute('aria-label', label);
+      }
+
+      function openCreateSkillFromReferenceMenu() {
+        if (!canChangeContext() || getCreateSkillDisabledReason()) { return; }
+        consumeActiveMentionRangeForPicker();
+        closeReferenceMenu(false);
+        showCreateSkillDialog();
       }
 
       function appendSkillReferenceMenuEntries(list, entries) {

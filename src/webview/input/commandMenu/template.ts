@@ -17,8 +17,8 @@ export const commandMenuTemplateFragment: WebviewFragment = {
               role="menuitem"
             >
               <span class="command-row-main">
-                <span class="command-row-title" data-i18n="addReferenceCommandTitle">添文件或目录</span>
-                <span class="command-row-description" data-i18n="addReferenceCommandDescription">在输入框光标处输入 @ 打开引用菜单</span>
+                <span class="command-row-title" data-i18n="addReferenceCommandTitle">添加文件或目录</span>
+                <span class="command-row-description" data-i18n="addReferenceCommandDescription">在输入框光标处输入 @ 打开文件与目录菜单</span>
               </span>
             </button>
             <div class="command-skills-row">
@@ -27,12 +27,10 @@ export const commandMenuTemplateFragment: WebviewFragment = {
                 type="button"
                 class="command-skills-main-button"
                 role="menuitem"
-                aria-expanded="false"
-                aria-controls="commandSkillList"
               >
                 <span class="command-row-main">
                   <span class="command-row-title" data-i18n="skillsCommandTitle">使用 Skills</span>
-                  <span class="command-row-description" data-i18n="skillsDescription">输入 $ 快捷调出 Skills 选择器</span>
+                  <span class="command-row-description" data-i18n="skillsDescription">在输入框光标处输入 $ 打开 Skills 菜单</span>
                 </span>
               </button>
               <span class="command-skills-actions">
@@ -79,24 +77,6 @@ export const commandMenuTemplateFragment: WebviewFragment = {
                   <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
                     <path d="M8 3.25v9.5M3.25 8h9.5" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/>
                   </svg>
-                </button>
-                <button
-                  id="commandSkillsButton"
-                  type="button"
-                  class="command-skill-icon-button command-skills-toggle-button"
-                  role="menuitem"
-                  aria-expanded="false"
-                  aria-controls="commandSkillList"
-                  aria-label="展开 Skills 列表"
-                  data-i18n-aria-label="skillsExpand"
-                  title="展开 Skills 列表"
-                  data-i18n-title="skillsExpand"
-                >
-                  <span class="command-skills-chevron" aria-hidden="true">
-                    <svg width="14" height="14" viewBox="0 0 16 16">
-                      <path d="m6 3.75 4.25 4.25L6 12.25" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
-                    </svg>
-                  </span>
                 </button>
               </span>
             </div>
