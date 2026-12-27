@@ -3,6 +3,7 @@ import { localize, type KeepseekLanguage } from '../shared/i18n';
 import { stringify } from 'yaml';
 import { projectSkillsUri, userSkillsUri } from '../context/sharedConfigPaths';
 import { SKILL_FILE_NAME } from './skillTypes';
+import type { SkillDescriptionHints } from './skillMetadata';
 
 export interface CreateSkillDraftInput {
   workspaceFolder?: vscode.WorkspaceFolder;
@@ -13,6 +14,8 @@ export interface CreateSkillDraftInput {
   allowImplicit: boolean;
   /** Requirement text from the Create Skill dialog, embedded into SKILL.md. */
   requirement?: string;
+  /** Optional localized display hints; omitted from SKILL.md when absent. */
+  descriptions?: SkillDescriptionHints;
   language: KeepseekLanguage;
 }
 
@@ -45,7 +48,7 @@ export class SkillCreator {
     }
 
     const label = `${labelRoot}/${normalizedName}/${SKILL_FILE_NAME}`;
-    const content = renderSkillMarkdown({ name: normalizedName, description, requirement: normalizeRequirement(input.requirement) });
+    const content = renderSkillMarkdown({ name: normalizedName, description, requirement: normalizeRequirement(input.requirement), descriptions: input.descriptions });
     const files = [{ targetUri, content, label }, {
       targetUri: vscode.Uri.joinPath(skillsRootUri, normalizedName, 'agents', 'openai.yaml'),
       content: stringify({ policy: { allow_implicit_invocation: input.allowImplicit } }),
@@ -97,9 +100,34 @@ function normalizeRequirement(value: string | undefined): string {
   return normalized.slice(0, 4_000);
 }
 
-function renderSkillMarkdown(input: { name: string; description: string; requirement?: string }): string {
+function normalizeDescriptionHints(value: unknown): SkillDescriptionHints | undefined {
+  if (value === undefined) return undefined;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('metadata.keepseek.descriptions: expected a mapping / 应为映射');
+  }
+  const hints: SkillDescriptionHints = {};
+  for (const [language, raw] of Object.entries(value as Record<string, unknown>)) {
+    if (language !== 'zh-CN' && language !== 'en') {
+      throw new Error('metadata.keepseek.descriptions: unsupported language / 不支持的语言');
+    }
+    if (typeof raw !== 'string') {
+      throw new Error('metadata.keepseek.descriptions: expected text / 应为文本');
+    }
+    const normalized = raw.replace(/\r\n?/gu, '\n').trim();
+    if (!normalized || normalized.length > 1024 || hasControlCharacters(normalized.replace(/\n/gu, ''))) {
+      throw new Error('metadata.keepseek.descriptions: invalid hint / 提示文本无效');
+    }
+    hints[language] = normalized;
+  }
+  return Object.keys(hints).length ? hints : undefined;
+}
+
+function renderSkillMarkdown(input: { name: string; description: string; requirement?: string; descriptions?: SkillDescriptionHints }): string {
+  const frontmatter: Record<string, unknown> = { name: input.name, description: input.description };
+  const descriptions = normalizeDescriptionHints(input.descriptions);
+  if (descriptions) frontmatter.metadata = { keepseek: { descriptions } };
   const lines = [
-    '---', stringify({ name: input.name, description: input.description }).trimEnd(), '---', '',
+    '---', stringify(frontmatter).trimEnd(), '---', '',
     `# ${input.name}`, '', '## When To Use', input.description, '', '## Instructions'
   ];
   if (input.requirement) lines.push(input.requirement, '');

@@ -468,6 +468,19 @@ export const skillsImplementationFragment: WebviewFragment = {
         }));
       }
 
+      // Skill 列表第二行 hint：优先取 frontmatter 的 metadata.keepseek.descriptions 里当前
+      // 界面语言的精简描述，缺失时回退到标准 description。
+      function getSkillHint(skill) {
+        var descriptions = skill && skill.descriptions && typeof skill.descriptions === 'object' ? skill.descriptions : null;
+        if (descriptions) {
+          var localized = descriptions[getLanguage()];
+          if (typeof localized === 'string' && localized.trim()) {
+            return localized.trim();
+          }
+        }
+        return String(skill && skill.description || '');
+      }
+
       function getSkillDirectoryName(skill) {
         var rootUri = String(skill && skill.rootUri || '');
         var rootPath = rootUri;

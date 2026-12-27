@@ -173,7 +173,8 @@ export class SkillDiscovery {
       if (base.source === 'builtin' && (parsed.name !== 'gen-prompt' || parsed.runAs || metadata.allowImplicit)) {
         throw new Error('Invalid built-in Skill identity or policy / 内置 Skill 身份或策略无效');
       }
-      Object.assign(manifest, { name: parsed.name, description: parsed.description, enabled: true, allowImplicit: metadata.allowImplicit,
+      Object.assign(manifest, { name: parsed.name, description: parsed.description,
+        ...(parsed.descriptions ? { descriptions: parsed.descriptions } : {}), enabled: true, allowImplicit: metadata.allowImplicit,
         interface: metadata.interface, dependencies: metadata.dependencies,
         documentHash: createHash('sha256').update(content).digest('hex'),
         metadataHash: createHash('sha256').update(metadataText ?? '').digest('hex'),

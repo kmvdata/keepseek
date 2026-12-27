@@ -1,8 +1,10 @@
 import { parseDocument, visit } from 'yaml';
 
+export type SkillDescriptionHints = { 'zh-CN'?: string; en?: string };
 export interface ParsedSkillFrontmatter {
   name: string;
   description: string;
+  descriptions?: SkillDescriptionHints;
   runAs?: 'subagent';
   profile?: string;
   tools?: string[];
@@ -36,6 +38,17 @@ function requiredText(value: unknown, field: string, max: number): string {
   if (typeof value !== 'string' || !value.trim() || value.length > max) throw new Error(`${field}: required text, max ${max} / 必填文本超限或类型错误`);
   return value.trim();
 }
+/** Display hints reuse the description length, newline and control-character rules. */
+function hintText(value: unknown, field: string, max: number): string {
+  if (typeof value !== 'string') throw new Error(`${field}: required text, max ${max} / 必填文本超限或类型错误`);
+  const normalized = value.replace(/\r\n?/gu, '\n').trim();
+  if (!normalized || normalized.length > max) throw new Error(`${field}: required text, max ${max} / 必填文本超限或类型错误`);
+  for (let index = 0; index < normalized.length; index += 1) {
+    const code = normalized.charCodeAt(index);
+    if ((code < 32 && code !== 10) || code === 127) throw new Error(`${field}: control characters are not allowed / 不允许控制字符`);
+  }
+  return normalized;
+}
 export function parseSkillFrontmatter(content: string): ParsedSkillFrontmatter {
   const match = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/u.exec(content);
   if (!match) throw new Error('SKILL.md requires YAML name and description / SKILL.md 需 YAML name 和 description');
@@ -60,6 +73,15 @@ export function parseSkillFrontmatter(content: string): ParsedSkillFrontmatter {
     if (value.canDelegate !== undefined) {
       if (typeof value.canDelegate !== 'boolean') throw new Error('metadata.keepseek.canDelegate: expected boolean');
       result.canDelegate = value.canDelegate;
+    }
+    if (value.descriptions !== undefined) {
+      const entries = object(value.descriptions, 'metadata.keepseek.descriptions');
+      const hints: SkillDescriptionHints = {};
+      for (const [language, hint] of Object.entries(entries)) {
+        if (language !== 'zh-CN' && language !== 'en') throw new Error(`metadata.keepseek.descriptions.${language}: unsupported language / 不支持的语言`);
+        hints[language] = hintText(hint, `metadata.keepseek.descriptions.${language}`, 1024);
+      }
+      result.descriptions = hints;
     }
   }
   return result;

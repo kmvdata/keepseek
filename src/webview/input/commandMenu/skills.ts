@@ -232,7 +232,7 @@ export const commandSkillsImplementationFragment: WebviewFragment = {
 
         var description = document.createElement('span');
         description.className = 'command-skill-description';
-        description.textContent = skill.description || skill.sourceLabel || skill.source || '';
+        description.textContent = getSkillHint(skill) || skill.sourceLabel || skill.source || '';
         description.title = description.textContent;
 
         var meta = document.createElement('span');

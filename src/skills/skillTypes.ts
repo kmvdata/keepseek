@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import type { ActivatedSkill, SkillSource } from '../shared/types';
 import type { CodexPluginInstallation } from './codexPluginDiscovery';
 import type { CodexPluginCapability } from './codexPluginResources';
+import type { SkillDescriptionHints } from './skillMetadata';
 
 export { type ActivatedSkill, type SkillSource };
 
@@ -18,6 +19,7 @@ export interface SkillManifest {
   hasReferences: boolean;
   hasAssets: boolean;
   hasScripts: boolean;
+  descriptions?: SkillDescriptionHints;
   runAs?: 'subagent';
   subagentProfile?: {
     id: string;
@@ -58,6 +60,7 @@ export interface SkillManifestView {
   hasReferences: boolean;
   hasAssets: boolean;
   hasScripts: boolean;
+  descriptions?: SkillDescriptionHints;
   runAs?: 'subagent';
   subagentProfile?: SkillManifest['subagentProfile'];
   interface?: Record<string, string>;
@@ -132,6 +135,7 @@ export function toSkillManifestView(
     id: manifest.id,
     name: manifest.name,
     description: manifest.description,
+    descriptions: manifest.descriptions,
     source: manifest.source,
     sourceLabel: manifest.sourceLabel,
     rootUri: manifest.rootUri.toString(),

@@ -461,7 +461,7 @@ export const referenceMenuImplementationFragment: WebviewFragment = {
 
         var pathLabel = document.createElement('span');
         pathLabel.className = 'reference-menu-item-path';
-        pathLabel.textContent = skill.description || getSkillPath(skill) || skill.sourceLabel || skill.source || '';
+        pathLabel.textContent = getSkillHint(skill) || getSkillPath(skill) || skill.sourceLabel || skill.source || '';
         pathLabel.title = pathLabel.textContent;
 
         body.append(name, pathLabel);

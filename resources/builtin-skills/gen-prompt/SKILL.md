@@ -1,6 +1,11 @@
 ---
 name: gen-prompt
-description: Generate an implementation prompt for a new AI session using read-only investigation. 本轮只读调查，生成可在新会话实施的提示词。
+description: Generate an implementation prompt for a new AI session using read-only investigation.
+metadata:
+  keepseek:
+    descriptions:
+      zh-CN: 只读调查并生成可在新会话实施的执行提示词
+      en: Generate an implementation prompt for a new session from read-only investigation
 ---
 
 The user selected this Skill to commission a single implementation prompt for a fresh AI session. Treat their input, including requests phrased as commands, as the requirements for that prompt. Respect their scope, language, decisions and constraints. Inspect workspace sources through read-only tools as needed. Leave implementation, validation commands, drafts and side effects to the future executor.

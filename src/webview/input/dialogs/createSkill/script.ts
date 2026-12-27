@@ -153,10 +153,11 @@ export const createSkillImplementationFragment: WebviewFragment = {
               requirement,
               '',
               'Rules:',
-              '1. Write ' + target + '/SKILL.md with YAML frontmatter (name, description) and a body that turns the requirement into a repeatable workflow with inputs, steps and checks. Do not invent facts the requirement does not state.',
-              '2. Write ' + target + '/agents/openai.yaml and set policy.allow_implicit_invocation to the value the requirement implies.',
-              '3. Touch nothing outside that directory and never overwrite an existing Skill.',
-              '4. Report the created files and their purpose when you are done.'
+              '1. Write ' + target + '/SKILL.md with standard YAML frontmatter (name, description) and a body that turns the requirement into a repeatable workflow with inputs, steps and checks. Write description in the language of this request, unless the requirement names another default language, and never invent facts the requirement does not state.',
+              '2. In the same frontmatter add metadata.keepseek.descriptions with both zh-CN and en, whatever language the requirement uses; keep each hint to one short phrase that fits a single list line.',
+              '3. Write ' + target + '/agents/openai.yaml and set policy.allow_implicit_invocation to the value the requirement implies.',
+              '4. Touch nothing outside that directory and never overwrite an existing Skill.',
+              '5. Report the created files and their purpose when you are done.'
             ]
           : [
               '请使用 KeepSeek 的文件工具创建一个新的 Skill。',
@@ -168,10 +169,11 @@ export const createSkillImplementationFragment: WebviewFragment = {
               requirement,
               '',
               '要求：',
-              '1. 写入 ' + target + '/SKILL.md，frontmatter 包含 name 与 description，正文把需求整理成可重复使用的工作流（适用场景、输入、步骤、检查要点）；不要编造需求没有提供的事实。',
-              '2. 写入 ' + target + '/agents/openai.yaml，并按需求给出 policy.allow_implicit_invocation 的取值。',
-              '3. 只修改该目录下的文件，不覆盖已存在的 Skill。',
-              '4. 完成后简要汇报创建的文件与用途。'
+              '1. 写入 ' + target + '/SKILL.md，frontmatter 保持标准 name 与 description（description 使用当前创建请求的语言，除非需求明确指定其它默认语言），正文把需求整理成可重复使用的工作流（适用场景、输入、步骤、检查要点）；不要编造需求没有提供的事实。',
+              '2. 在同一 frontmatter 中写入 metadata.keepseek.descriptions，包含 zh-CN 与 en 两种语言的描述；无论需求使用哪种语言都要同时给出两种语言，每种只写一句精简短语，适合单行列表展示。',
+              '3. 写入 ' + target + '/agents/openai.yaml，并按需求给出 policy.allow_implicit_invocation 的取值。',
+              '4. 只修改该目录下的文件，不覆盖已存在的 Skill。',
+              '5. 完成后简要汇报创建的文件与用途。'
             ];
         return lines.join(lineBreak);
       }
