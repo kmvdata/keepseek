@@ -216,9 +216,9 @@ export const referenceMenuStylesFragment: WebviewFragment = {
       min-width: 0;
     }
 
-    .reference-menu-item:hover,
-    .reference-menu-item:focus-visible,
-    .reference-menu-item.is-active {
+    .reference-menu-item:hover:not(:disabled),
+    .reference-menu-item:focus-visible:not(:disabled),
+    .reference-menu-item.is-active:not(:disabled) {
       color: var(--vscode-quickInputList-focusForeground, var(--vscode-foreground));
       background: var(--vscode-quickInputList-focusBackground, var(--vscode-list-hoverBackground));
       outline: none;

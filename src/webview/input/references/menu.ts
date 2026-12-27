@@ -15,6 +15,7 @@ export const referenceMenuStateFragment: WebviewFragment = {
       var activeMentionRange = null;
       var activeMentionQuery = '';
       var activeReferenceIndex = 0;
+      var referenceMenuPointerActive = false;
       var referenceResources = [];
       var referenceResourcesLoading = false;
       var referenceResourcesLoaded = false;
@@ -55,12 +56,26 @@ export const referenceMenuBindingsFragment: WebviewFragment = {
           insertReferenceResourceAtIndex(index);
         });
 
+        referenceMenu.addEventListener('mousemove', function(event) {
+          var target = event.target instanceof Element ? event.target : null;
+          if (!target || !referenceMenu.contains(target)) { return; }
+          referenceMenuPointerActive = true;
+          syncReferenceMenuActiveOption();
+        });
+
+        referenceMenu.addEventListener('mouseleave', function() {
+          if (!referenceMenuPointerActive) { return; }
+          referenceMenuPointerActive = false;
+          syncReferenceMenuActiveOption();
+        });
+
         referenceMenu.addEventListener('focusin', function(event) {
           var target = event.target instanceof Element ? event.target : null;
           var button = target?.closest('button[data-reference-index]');
           if (!button || !referenceMenu.contains(button)) { return; }
           var index = readPositiveInteger(button.dataset.referenceIndex, 1) - 1;
           if (index >= 0) {
+            referenceMenuPointerActive = false;
             activeReferenceIndex = index;
             syncReferenceMenuActiveOption();
           }
@@ -161,6 +176,7 @@ export const referenceMenuImplementationFragment: WebviewFragment = {
         activeMentionRange = null;
         activeMentionQuery = '';
         activeReferenceIndex = 0;
+        referenceMenuPointerActive = false;
         referenceMenu.classList.add('hidden');
         referenceMenu.innerHTML = '';
         promptInput.removeAttribute('aria-controls');
@@ -193,6 +209,7 @@ export const referenceMenuImplementationFragment: WebviewFragment = {
       function renderReferenceMenu() {
         if (!referenceMenu || !referenceMenuOpen) { return; }
         referenceMenu.innerHTML = '';
+        referenceMenuPointerActive = false;
 
         var header = document.createElement('div');
         header.className = 'reference-menu-header';
@@ -565,6 +582,43 @@ export const referenceMenuImplementationFragment: WebviewFragment = {
             activeId = button.id || getReferenceMenuOptionId(index);
           }
         });
+        if (activeId) {
+          referenceMenu.setAttribute('aria-activedescendant', activeId);
+          promptInput.setAttribute('aria-activedescendant', activeId);
+        } else {
+          referenceMenu.removeAttribute('aria-activedescendant');
+          promptInput.removeAttribute('aria-activedescendant');
+        }
+      }
+
+      function syncReferenceMenuActiveOption() {
+        if (!referenceMenu) { return; }
+        var activeId = '';
+        var hovered = null;
+        var buttons = referenceMenu.querySelectorAll('button[data-reference-index]');
+        buttons.forEach(function(button) {
+          button.classList.remove('is-active');
+          button.setAttribute('aria-selected', 'false');
+        });
+        if (referenceMenuPointerActive) {
+          buttons.forEach(function(button) {
+            if (button.matches(':hover')) { hovered = button; }
+          });
+          if (hovered) {
+            hovered.classList.add('is-active');
+            hovered.setAttribute('aria-selected', 'true');
+            activeId = hovered.id || '';
+            var hoveredIndex = readPositiveInteger(hovered.dataset.referenceIndex, 1) - 1;
+            if (hoveredIndex >= 0) { activeReferenceIndex = hoveredIndex; }
+          }
+        } else {
+          var active = referenceMenu.querySelector('button[data-reference-index="' + String(activeReferenceIndex + 1) + '"]');
+          if (active instanceof HTMLElement) {
+            active.classList.add('is-active');
+            active.setAttribute('aria-selected', 'true');
+            activeId = active.id || '';
+          }
+        }
         if (activeId) {
           referenceMenu.setAttribute('aria-activedescendant', activeId);
           promptInput.setAttribute('aria-activedescendant', activeId);
