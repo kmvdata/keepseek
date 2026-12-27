@@ -322,15 +322,26 @@ export const referenceMenuImplementationFragment: WebviewFragment = {
       }
 
       function appendSkillReferenceMenuEntries(list, entries) {
+        // 先按内置 / 工作区 / 全局稳定排序，再按类别插入分组标题。
+        var scopeRank = { builtin: 0, workspace: 1, global: 2 };
+        var ordered = entries.map(function(entry, index) {
+          return { entry: entry, index: index,
+            key: entry.kind === 'skill' ? getSkillScopeGroupKey(entry.skill) : '' };
+        }).sort(function(left, right) {
+          var leftRank = left.key ? scopeRank[left.key] : 3;
+          var rightRank = right.key ? scopeRank[right.key] : 3;
+          if (leftRank !== rightRank) { return leftRank - rightRank; }
+          return left.index - right.index;
+        });
         var previousGroup = '';
-        for (var i = 0; i < entries.length; i++) {
-          var entry = entries[i];
-          var group = entry.kind === 'skill' ? getSkillSourceGroupLabel(entry.skill) : '';
+        for (var i = 0; i < ordered.length; i++) {
+          var item = ordered[i];
+          var group = item.key ? getSkillScopeGroupLabel(item.entry.skill) : '';
           if (group && group !== previousGroup) {
             previousGroup = group;
             list.append(createReferenceMenuGroupLabel(group));
           }
-          list.append(createReferenceMenuEntryButton(entry, i));
+          list.append(createReferenceMenuEntryButton(item.entry, item.index));
         }
       }
 

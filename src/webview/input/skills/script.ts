@@ -423,6 +423,22 @@ export const skillsImplementationFragment: WebviewFragment = {
         return String(skill && skill.sourceLabel || skill && skill.source || t('skillsTitle')).trim() || t('skillsTitle');
       }
 
+      // Skills 只分三类：内置、工作区、全局。分组标题用类别，不用具体路径。
+      function getSkillScopeGroupKey(skill) {
+        if (isGenPromptSkill(skill)) { return 'builtin'; }
+        var source = String(skill && skill.source || '');
+        if (source === 'builtin') { return 'builtin'; }
+        if (source === 'workspace' || source === 'agentsWorkspace') { return 'workspace'; }
+        return 'global';
+      }
+
+      function getSkillScopeGroupLabel(skill) {
+        var key = getSkillScopeGroupKey(skill);
+        if (key === 'builtin') { return t('skillScopeBuiltin'); }
+        if (key === 'workspace') { return t('skillScopeWorkspace'); }
+        return t('skillScopeGlobal');
+      }
+
       function formatPluginSkillOrigin(plugin) {
         var sourceLabel = plugin.source === 'local'
           ? 'pluginSkillSourceLocal'

@@ -127,16 +127,16 @@ export const referenceMenuStylesFragment: WebviewFragment = {
       align-items: center;
       justify-content: center;
       flex: 0 0 auto;
-      width: 18px;
-      min-width: 18px;
-      height: 18px;
-      min-height: 18px;
+      width: 36px;
+      min-width: 36px;
+      height: 36px;
+      min-height: 36px;
       padding: 0;
       border: none;
-      border-radius: 4px;
+      border-radius: 6px;
       background: transparent;
       color: inherit;
-      font-size: 14px;
+      font-size: 28px;
       line-height: 1;
       cursor: pointer;
     }
