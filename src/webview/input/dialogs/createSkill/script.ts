@@ -6,6 +6,7 @@ export const createSkillDeclarationFragment: WebviewFragment = {
       var createSkillOverlay = document.getElementById('createSkillDialogOverlay');
       var createSkillDialog = document.getElementById('createSkillDialog');
       var createSkillNameInput = document.getElementById('createSkillNameInput');
+      var createSkillNameError = document.getElementById('createSkillNameError');
       var createSkillScopeOptions = document.getElementById('createSkillScopeOptions');
       var createSkillScopeWorkspaceInput = document.getElementById('createSkillScopeWorkspace');
       var createSkillScopeGlobalInput = document.getElementById('createSkillScopeGlobal');
@@ -33,6 +34,7 @@ export const createSkillOpenFragment: WebviewFragment = {
         if (!createSkillOverlay) { return; }
         createSkillActiveRequest = null;
         if (createSkillNameInput) { createSkillNameInput.value = ''; }
+        setCreateSkillNameError('');
         if (createSkillScopeWorkspaceInput) { createSkillScopeWorkspaceInput.checked = true; }
         if (createSkillScopeGlobalInput) { createSkillScopeGlobalInput.checked = false; }
         clearCreateSkillRequirement();
@@ -113,6 +115,29 @@ export const createSkillImplementationFragment: WebviewFragment = {
         return hasLetterOrDigit;
       }
 
+      function setCreateSkillNameError(message) {
+        var text = typeof message === 'string' ? message : '';
+        if (createSkillNameError) {
+          createSkillNameError.textContent = text;
+          createSkillNameError.classList.toggle('hidden', !text);
+        }
+        if (createSkillNameInput) {
+          createSkillNameInput.classList.toggle('is-invalid', Boolean(text));
+          createSkillNameInput.setAttribute('aria-invalid', text ? 'true' : 'false');
+        }
+      }
+
+      function describeCreateSkillNameError(name) {
+        if (!name) { return t('createSkillNameRequired'); }
+        if (hasCreateSkillControlCharacter(name)) { return t('createSkillNameInvalidCharacters'); }
+        if (name.indexOf('..') >= 0 || name.indexOf('/') >= 0 || name.indexOf(String.fromCharCode(92)) >= 0) {
+          return t('createSkillNameInvalidPath');
+        }
+        if (normalizeCreateSkillName(name).length > 64) { return t('createSkillNameTooLong'); }
+        if (!isValidCreateSkillName(name)) { return t('createSkillNameInvalid'); }
+        return '';
+      }
+
       function buildCreateSkillRequestPrompt(name, scope, requirement) {
         var lineBreak = String.fromCharCode(10);
         var isGlobal = scope === 'global';
@@ -175,16 +200,14 @@ export const createSkillImplementationFragment: WebviewFragment = {
           return;
         }
         var name = createSkillNameInput ? createSkillNameInput.value.trim() : '';
-        if (!name) {
-          setComposerStatus(t('createSkillNameRequired'));
+        var nameError = describeCreateSkillNameError(name);
+        if (nameError) {
+          setCreateSkillNameError(nameError);
+          setComposerStatus(nameError);
           if (createSkillNameInput) { createSkillNameInput.focus(); }
           return;
         }
-        if (!isValidCreateSkillName(name)) {
-          setComposerStatus(t('createSkillNameInvalid'));
-          if (createSkillNameInput) { createSkillNameInput.focus(); }
-          return;
-        }
+        setCreateSkillNameError('');
         var requirement = getCreateSkillRequirementText();
         if (!requirement) {
           setComposerStatus(t('createSkillRequirementRequired'));
@@ -321,6 +344,9 @@ export const createSkillBindingsFragment: WebviewFragment = {
       }
 
       if (createSkillNameInput) {
+        createSkillNameInput.addEventListener('input', function() {
+          setCreateSkillNameError('');
+        });
         createSkillNameInput.addEventListener('keydown', function(event) {
           if (event.key === 'Enter' && !event.isComposing) {
             event.preventDefault();

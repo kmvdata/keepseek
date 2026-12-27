@@ -25,6 +25,8 @@ export const commandMenuReadonlyStylesFragment: WebviewFragment = {
     }
 
     .command-menu.is-readonly .command-row,
+    .command-menu.is-readonly .command-skills-row,
+    .command-menu.is-readonly .command-skills-main-button,
     .command-menu.is-readonly .command-skill-create-button,
     .command-menu.is-readonly .command-control-row,
     .command-menu.is-readonly .command-model-option,
@@ -36,6 +38,10 @@ export const commandMenuReadonlyStylesFragment: WebviewFragment = {
     .command-menu.is-readonly .command-row:hover,
     .command-menu.is-readonly .command-row:focus-visible,
     .command-menu.is-readonly .command-row[aria-expanded="true"],
+    .command-menu.is-readonly .command-skills-row:hover,
+    .command-menu.is-readonly .command-skills-row:focus-within,
+    .command-menu.is-readonly .command-skills-main-button:hover:not(:disabled),
+    .command-menu.is-readonly .command-skills-main-button:focus-visible:not(:disabled),
     .command-menu.is-readonly .command-skill-create-button:hover,
     .command-menu.is-readonly .command-skill-create-button:focus-visible,
     .command-menu.is-readonly .command-control-row:hover,
@@ -200,11 +206,16 @@ export const commandMenuStylesFragment: WebviewFragment = {
       padding: 6px 8px;
       border-radius: 6px;
       min-width: 0;
+      cursor: pointer;
     }
 
+    /* The whole row owns the highlight, including its trailing action buttons,
+       so hovering either the title or an action never flickers between two fills. */
+    .command-skills-row:hover,
     .command-skills-row:focus-within {
       color: var(--vscode-quickInputList-focusForeground, var(--vscode-foreground));
       background: var(--vscode-quickInputList-focusBackground, var(--vscode-list-hoverBackground));
+      outline: none;
     }
 
     .command-skills-main-button {
@@ -217,6 +228,11 @@ export const commandMenuStylesFragment: WebviewFragment = {
       color: inherit;
       background: transparent;
       text-align: left;
+      cursor: pointer;
+    }
+
+    .command-skills-main-button:disabled {
+      cursor: default;
     }
 
     .command-skills-main-button:hover:not(:disabled),

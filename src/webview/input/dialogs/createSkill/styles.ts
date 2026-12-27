@@ -3,6 +3,18 @@ import type { WebviewFragment } from '../../composition';
 export const createSkillStylesFragment: WebviewFragment = {
   id: 'styles.dialogs.create-skill',
   source: `
+    .create-skill-name-error {
+      color: var(--vscode-errorForeground, var(--vscode-foreground));
+      font-size: 11px;
+      line-height: 1.35;
+      overflow-wrap: anywhere;
+    }
+
+    .create-skill-dialog .settings-input.is-invalid,
+    .create-skill-dialog .settings-input[aria-invalid="true"] {
+      border-color: var(--vscode-inputValidation-errorBorder, var(--vscode-errorForeground));
+    }
+
     .create-skill-scope-options {
       display: grid;
       gap: 6px;

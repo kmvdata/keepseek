@@ -12,7 +12,16 @@ export const createSkillTemplateFragment: WebviewFragment = {
         <div class="settings-dialog-body">
           <label class="settings-field">
             <span class="settings-field-label" data-i18n="createSkillNameInputLabel">Skill 名称</span>
-            <input id="createSkillNameInput" class="settings-input" type="text" autocomplete="off" spellcheck="false" />
+            <input
+              id="createSkillNameInput"
+              class="settings-input"
+              type="text"
+              autocomplete="off"
+              spellcheck="false"
+              aria-describedby="createSkillNameRuleHint createSkillNameError"
+            />
+            <span id="createSkillNameRuleHint" class="settings-field-hint" data-i18n="createSkillNameRuleHint">只能包含小写字母、数字、短横线、下划线，最多 64 个字符；空格会转为短横线，不能包含 .. 或斜杠。</span>
+            <span id="createSkillNameError" class="create-skill-name-error hidden" role="alert"></span>
           </label>
           <div class="settings-field">
             <span class="settings-field-label" data-i18n="createSkillScopeLabel">作用域</span>
