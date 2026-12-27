@@ -5,11 +5,7 @@ export const skillRequirementDeclarationFragment: WebviewFragment = {
   source: `
       var createSkillRequirementBox = document.getElementById('createSkillRequirementBox');
       var createSkillRequirementInput = document.getElementById('createSkillRequirementInput');
-      var createSkillRequirementCommandButton = document.getElementById('createSkillRequirementCommandButton');
-      var createSkillRequirementMenu = document.getElementById('createSkillRequirementMenu');
-      var createSkillRequirementCommandList = document.getElementById('createSkillRequirementCommandList');
       var createSkillRequirementStatus = document.getElementById('createSkillRequirementStatus');
-      var createSkillRequirementMenuOpen = false;
       var createSkillRequirementLocked = false;
 `.slice(1)
 };
@@ -23,16 +19,6 @@ export const skillRequirementBindingsFragment: WebviewFragment = {
         });
         createSkillRequirementInput.addEventListener('keydown', function(event) {
           if (event.isComposing || event.keyCode === 229) { return; }
-          if (createSkillRequirementMenuOpen && event.key === 'Escape') {
-            event.preventDefault();
-            closeSkillRequirementMenu();
-            return;
-          }
-          if (createSkillRequirementMenuOpen && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
-            event.preventDefault();
-            moveSkillRequirementMenuFocus(event.key === 'ArrowDown' ? 1 : -1);
-            return;
-          }
           if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
             event.preventDefault();
             submitCreateSkillRequest();
@@ -44,34 +30,6 @@ export const skillRequirementBindingsFragment: WebviewFragment = {
           if (text) { insertSkillRequirementText(text); }
         });
       }
-
-      if (createSkillRequirementCommandButton) {
-        createSkillRequirementCommandButton.addEventListener('click', function(event) {
-          event.preventDefault();
-          event.stopPropagation();
-          toggleSkillRequirementMenu();
-        });
-      }
-
-      if (createSkillRequirementCommandList) {
-        createSkillRequirementCommandList.addEventListener('click', function(event) {
-          var target = event.target instanceof Element ? event.target : null;
-          var row = target ? target.closest('button[data-skill-insert]') : null;
-          if (!row) { return; }
-          event.preventDefault();
-          insertSkillRequirementText(row.dataset.skillInsert || '');
-          closeSkillRequirementMenu();
-        });
-      }
-
-      document.addEventListener('mousedown', function(event) {
-        if (!createSkillRequirementMenuOpen) { return; }
-        var target = event.target instanceof Element ? event.target : null;
-        if (!target) { return; }
-        if (createSkillRequirementMenu && createSkillRequirementMenu.contains(target)) { return; }
-        if (createSkillRequirementCommandButton && createSkillRequirementCommandButton.contains(target)) { return; }
-        closeSkillRequirementMenu();
-      });
 
 `.slice(1)
 };
@@ -155,7 +113,6 @@ export const skillRequirementImplementationFragment: WebviewFragment = {
         if (createSkillRequirementInput) {
           createSkillRequirementInput.innerHTML = '';
         }
-        closeSkillRequirementMenu();
         updateSkillRequirementEmptyState();
       }
 
@@ -167,99 +124,11 @@ export const skillRequirementImplementationFragment: WebviewFragment = {
         if (createSkillRequirementInput) {
           createSkillRequirementInput.setAttribute('contenteditable', createSkillRequirementLocked ? 'false' : 'true');
         }
-        if (createSkillRequirementCommandButton) {
-          createSkillRequirementCommandButton.disabled = createSkillRequirementLocked;
-        }
-        if (createSkillRequirementLocked) {
-          closeSkillRequirementMenu();
-        }
-      }
-
-      function openSkillRequirementMenu() {
-        if (!createSkillRequirementMenu || !createSkillRequirementCommandButton) { return; }
-        if (createSkillRequirementLocked) { return; }
-        createSkillRequirementMenuOpen = true;
-        createSkillRequirementMenu.classList.remove('hidden');
-        createSkillRequirementCommandButton.classList.add('is-active');
-        createSkillRequirementCommandButton.setAttribute('aria-expanded', 'true');
-        renderSkillRequirementMenu();
-      }
-
-      function closeSkillRequirementMenu() {
-        if (!createSkillRequirementMenu || !createSkillRequirementCommandButton) { return; }
-        createSkillRequirementMenuOpen = false;
-        createSkillRequirementMenu.classList.add('hidden');
-        createSkillRequirementCommandButton.classList.remove('is-active');
-        createSkillRequirementCommandButton.setAttribute('aria-expanded', 'false');
-      }
-
-      function toggleSkillRequirementMenu() {
-        if (createSkillRequirementMenuOpen) {
-          closeSkillRequirementMenu();
-          return;
-        }
-        openSkillRequirementMenu();
-      }
-
-      function moveSkillRequirementMenuFocus(delta) {
-        if (!createSkillRequirementMenu) { return; }
-        var rows = Array.prototype.slice.call(createSkillRequirementMenu.querySelectorAll('button[data-skill-insert]'));
-        if (!rows.length) { return; }
-        var active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-        var index = rows.indexOf(active);
-        var next = index < 0
-          ? (delta > 0 ? 0 : rows.length - 1)
-          : (index + delta + rows.length) % rows.length;
-        if (rows[next]) { rows[next].focus(); }
-      }
-
-      function getSkillRequirementMenuSkills() {
-        return getSkillItems().filter(function(skill) {
-          return Boolean(skill && skill.enabled && !skill.unavailableReason);
-        });
-      }
-
-      function getSkillRequirementInsertLabel(skill) {
-        var mention = getSkillMentionName(skill);
-        if (mention) { return mention; }
-        return String((skill && skill.name) || (skill && skill.id) || 'skill');
-      }
-
-      function renderSkillRequirementMenu() {
-        if (!createSkillRequirementCommandList) { return; }
-        var skills = getSkillRequirementMenuSkills();
-        createSkillRequirementCommandList.innerHTML = '';
-        if (!skills.length) {
-          var empty = document.createElement('div');
-          empty.className = 'skill-requirement-menu-empty';
-          empty.textContent = t('createSkillCommandMenuEmpty');
-          createSkillRequirementCommandList.append(empty);
-          return;
-        }
-        skills.forEach(function(skill) {
-          var label = getSkillRequirementInsertLabel(skill);
-          var row = document.createElement('button');
-          row.type = 'button';
-          row.className = 'skill-requirement-menu-row';
-          row.setAttribute('role', 'menuitem');
-          row.dataset.skillInsert = '$' + label + ' ';
-          var title = document.createElement('span');
-          title.className = 'skill-requirement-menu-row-title';
-          title.textContent = '$' + label;
-          var description = document.createElement('span');
-          description.className = 'skill-requirement-menu-row-description';
-          description.textContent = String(skill.description || '');
-          row.append(title, description);
-          createSkillRequirementCommandList.append(row);
-        });
       }
 
       function renderSkillRequirement() {
         if (!createSkillRequirementInput) { return; }
         updateSkillRequirementEmptyState();
-        if (createSkillRequirementMenuOpen) {
-          renderSkillRequirementMenu();
-        }
         if (createSkillRequirementStatus) {
           var statusSource = document.getElementById('statusText');
           createSkillRequirementStatus.textContent = statusSource ? (statusSource.textContent || '') : '';

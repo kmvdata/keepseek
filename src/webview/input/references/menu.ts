@@ -746,12 +746,11 @@ export const referenceMenuImplementationFragment: WebviewFragment = {
           return;
         }
         if (skill.plugin || isGenPromptSkill(skill)) {
-          var range = activeMentionRange && isRangeInsidePrompt(activeMentionRange)
-            ? activeMentionRange.cloneRange()
-            : getPromptInsertionRange();
-          insertSkillChip(skill, range);
+          consumeActiveMentionRangeForPicker();
+          addComposerSkillSelection(skill.id);
           closeReferenceMenu(true);
           setComposerStatus(t(isGenPromptSkill(skill) ? 'genPromptSelected' : 'pluginSkillInserted', { name: getSkillMentionName(skill) }));
+          renderInputControls();
           return;
         }
         consumeActiveMentionRangeForPicker();

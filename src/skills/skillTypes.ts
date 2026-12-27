@@ -87,6 +87,12 @@ export interface SkillStateView {
   items: SkillManifestView[];
   activeSkillIds: string[];
   workspaceDefaultSkillIds: string[];
+  /**
+   * 会话内由隐式匹配（policy.allow_implicit_invocation）冻结下来的 Skill id。
+   * 提交时才会确定，因此只有随这份视图一起投影出去，输入框的 `Using:` 栏
+   * 才能和模型实际装载的技能集合保持一致。
+   */
+  implicitSkillIds: string[];
 }
 
 export const SKILL_FILE_NAME = 'SKILL.md';

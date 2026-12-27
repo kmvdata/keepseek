@@ -213,7 +213,7 @@ export const commandSkillsImplementationFragment: WebviewFragment = {
       }
 
       function createCommandSkillItem(skill) {
-        var active = (skill.plugin || isGenPromptSkill(skill)) ? isTaskSkillInPrompt(skill) : isSkillActive(skill.id);
+        var active = (skill.plugin || isGenPromptSkill(skill)) ? isTaskSkillSelected(skill) : isSkillActive(skill.id);
         var canUse = Boolean(skill.enabled && !skill.unavailableReason);
         var item = document.createElement('div');
         item.className = 'command-skill-item' + (active ? ' is-active' : '') + (!canUse ? ' is-disabled' : '');
@@ -309,13 +309,14 @@ export const commandSkillsImplementationFragment: WebviewFragment = {
             return;
           }
           if (skill.plugin || isGenPromptSkill(skill)) {
-            if (selected && !isTaskSkillInPrompt(skill)) {
-              insertSkillChip(skill);
+            if (selected && !isTaskSkillSelected(skill)) {
+              addComposerSkillSelection(skill.id);
               setComposerStatus(t(isGenPromptSkill(skill) ? 'genPromptSelected' : 'pluginSkillInserted', { name: getSkillMentionName(skill) }));
-            } else if (!selected) {
-              removePromptSkillChip(skillId, isGenPromptSkill(skill) ? undefined : getSkillPath(skill));
+            } else if (!selected && isTaskSkillSelected(skill)) {
+              removeComposerSkillSelection(skill.id);
               setComposerStatus(t('skillRemoved', { name: getSkillMentionName(skill) }));
             }
+            renderInputControls();
             return;
           }
           if (selected) {

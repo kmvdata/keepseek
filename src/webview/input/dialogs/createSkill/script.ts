@@ -80,13 +80,13 @@ export const createSkillImplementationFragment: WebviewFragment = {
           var code = name.charCodeAt(index);
           var character = name.charAt(index);
           if (code === 32 || code === 9 || code === 10 || code === 13) {
-            pendingDash = normalized.length > 0;
+            pendingDash = normalized.length > 0 && normalized.charAt(normalized.length - 1) !== '-';
             continue;
           }
           if (character === '-') {
-            if (pendingDash || !normalized.length) { continue; }
+            if (!normalized.length || normalized.charAt(normalized.length - 1) === '-') { continue; }
+            pendingDash = false;
             normalized += '-';
-            pendingDash = true;
             continue;
           }
           if (pendingDash) {

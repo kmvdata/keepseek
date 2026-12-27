@@ -184,7 +184,7 @@ import { diag, diagBounded } from '../shared/diagLog';
 import { formatBytes } from '../shared/format';
 import { expandPromptReferencesInPrompt } from '../context/references/promptReferences';
 import { resolveReferenceInlineLimits } from '../context/references/referenceInlineBudget';
-import { resolvePluginSkillReferences } from '../context/references/skillReference';
+import { MAX_PLUGIN_SKILLS_PER_TASK, resolvePluginSkillReferences } from '../context/references/skillReference';
 import { getWorkspaceReferenceResources } from '../context/references/referenceResources';
 import { saveDirtyReferenceDocument } from '../context/references/referenceDocumentSave';
 import { getHtmlForWebview } from '../webview/html';
@@ -10366,8 +10366,21 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
           });
         }
       }
-      const ordinarySkillIds = normalizeSkillIds(options?.skillIds)
-        ?.filter(id => this.skillStore.getManifest(id)?.source !== 'codexPlugin') ?? [];
+      // 插件与内置 gen-prompt 现在也由顶部 `Using:` 栏装载：它们随本次提交的
+      // `skillIds` 到达，作为 explicit Skill 参与本轮解析；正文里的 `$plugin:name`
+      // 仍然兼容旧消息与手打引用。
+      const explicitSkillIds = normalizeSkillIds(options?.skillIds) ?? [];
+      const explicitPluginSkillIds = explicitSkillIds
+        .filter(id => this.skillStore.getManifest(id)?.source === 'codexPlugin');
+      const ordinarySkillIds = explicitSkillIds
+        .filter(id => this.skillStore.getManifest(id)?.source !== 'codexPlugin');
+      const taskPluginSkillIds = Array.from(new Set([...pluginReferences.ids, ...explicitPluginSkillIds]));
+      if (taskPluginSkillIds.length > MAX_PLUGIN_SKILLS_PER_TASK) {
+        vscode.window.showWarningMessage(this.language === 'en'
+          ? `Select up to ${MAX_PLUGIN_SKILLS_PER_TASK} plugin Skills per task.`
+          : `每个任务最多选择 ${MAX_PLUGIN_SKILLS_PER_TASK} 个插件 Skill。`);
+        return;
+      }
       let editToolBoundary: string | undefined;
       if (replaceMessageId && activeSession.requestProtocol?.toolNames.length) {
         const protocol = activeSession.requestProtocol;
@@ -10389,7 +10402,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       const runContextResult = detached
         ? await this.resolveDetachedRunContext(activeSession)
         : await this.refreshCurrentRunContext(activeSession, expandedPrompt,
-          [...ordinarySkillIds, ...pluginReferences.ids],
+          [...ordinarySkillIds, ...taskPluginSkillIds],
           { availableTools, routingAvailable: availableTools.includes(READ_PLUGIN_SKILL_TOOL_NAME) },
           inheritedPluginSkills
         );
@@ -10401,7 +10414,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
           : '本轮选中的内置 gen-prompt 未能完整加载。请刷新 Skills 后重试。');
         return;
       }
-      const pluginBudgetFailure = [...pluginReferences.ids, ...(inheritedPluginSkills ?? []).map(skill => skill.id)].some(id =>
+      const pluginBudgetFailure = [...taskPluginSkillIds, ...(inheritedPluginSkills ?? []).map(skill => skill.id)].some(id =>
         !runContextResult.context.skills.some(skill => skill.id === id && skill.pluginSnapshot));
       if (runContextResult.failures.length || pluginBudgetFailure) {
         vscode.window.showWarningMessage(this.t('skillLoadFailed', {

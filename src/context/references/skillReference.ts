@@ -12,7 +12,7 @@ import { hasUnsafeReferenceTargetCharacters, isInsideMarkdownFence } from './ref
 const SKILL_MARKDOWN_LINK_PATTERN = /\[([^\]\n]+)\]\(([^)\n]+)\)/gu;
 const QUALIFIED_PLUGIN_NAME = /^[a-z\d][a-z\d_-]*:[a-z\d][a-z\d_-]*$/iu;
 const PLUGIN_MENTION = /(?<![\p{L}\p{N}_$\\])\$([a-z\d][a-z\d_-]*:[a-z\d][a-z\d_-]*)(?![\p{L}\p{N}_:/-])/giu;
-const MAX_PLUGIN_SKILLS_PER_TASK = 4;
+export const MAX_PLUGIN_SKILLS_PER_TASK = 4;
 
 /** Resolve only references typed by the user, before file/reference expansion. */
 export function resolvePluginSkillReferences(prompt: string, manifests: readonly SkillManifest[]): {

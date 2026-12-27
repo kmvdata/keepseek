@@ -110,6 +110,7 @@ export class SkillStore {
     const active = new Set(activeSkillIds);
     const workspaceDefaultSkillIds = this.getWorkspaceDefaultSkillIds();
     const workspaceDefaults = new Set(workspaceDefaultSkillIds);
+    const implicitSkillIds = this.getSessionImplicitSkillIds(session, active);
     return {
       workspaceTrusted: vscode.workspace.isTrusted,
       scopeUri: this.config?.scope?.cwd.toString(),
@@ -121,7 +122,8 @@ export class SkillStore {
         workspaceDefault: workspaceDefaults.has(manifest.id)
       })),
       activeSkillIds,
-      workspaceDefaultSkillIds
+      workspaceDefaultSkillIds,
+      implicitSkillIds
     };
   }
 
@@ -304,6 +306,20 @@ export class SkillStore {
     if (Array.isArray(session.frozenImplicitSkillIds)) {
       delete session.frozenImplicitSkillIds;
     }
+  }
+
+  /**
+   * 输入框原本只看得见会话显式启用的 Skill，隐式匹配却在提交时才发生，
+   * 于是 `Using:` 栏会比实际装载集少几项。这里把冻结的隐式集合投影给视图，
+   * 只保留仍然存在、且未被显式启用的 id，顺序与运行上下文一致（implicit 最后）。
+   */
+  private getSessionImplicitSkillIds(session: ChatSession, active: ReadonlySet<string>): string[] {
+    if (!Array.isArray(session.frozenImplicitSkillIds)) {
+      return [];
+    }
+    const known = new Set(this.manifests.map((manifest) => manifest.id));
+    return normalizeFrozenImplicitSkillIds(session.frozenImplicitSkillIds)
+      .filter((id) => known.has(id) && !active.has(id));
   }
 
   private getSessionActiveSkillIds(session: ChatSession): string[] {

@@ -125,6 +125,14 @@ export const skillsBarStylesFragment: WebviewFragment = {
       white-space: nowrap;
     }
 
+    .skill-pill-source {
+      flex: 0 0 auto;
+      padding-right: 3px;
+      color: var(--vscode-descriptionForeground);
+      font-size: 10px;
+      white-space: nowrap;
+    }
+
     .skill-pill-remove {
       display: inline-flex;
       align-items: center;

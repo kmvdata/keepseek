@@ -58,7 +58,8 @@ export function getScript(): string {
         workspaceTrusted: true,
         items: [],
         activeSkillIds: [],
-        workspaceDefaultSkillIds: []
+        workspaceDefaultSkillIds: [],
+        implicitSkillIds: []
       },
       backgroundRun: null,
       backgroundAvailableScripts: [],

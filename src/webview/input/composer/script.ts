@@ -60,6 +60,7 @@ export const composerSubmitBindingsFragment: WebviewFragment = {
         // no frame shows the message in both places, and the send never waits for
         // the host receipt. render() also re-applies send-button availability.
         registerSubmissionEcho(requestId, submission.sessionId, prompt);
+        clearComposerSkillSelection();
         clearPrompt();
         render();
         scrollTranscriptToLatest();
