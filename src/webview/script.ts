@@ -3099,7 +3099,14 @@ ${conversationsSessionListFragment.source}
         if (message?.role === 'assistant' && !message.isStreaming) {
           if (!byMessageId[messageId]) byMessageId[messageId] = [];
           byMessageId[messageId].push(changeSet);
-        } else if (!message || message.role !== 'assistant') {
+        } else if (message?.role === 'assistant') {
+          // 归属消息仍在流式输出：它稳定后会挂回原位，不进兜底区。
+          return;
+        } else if (messageId && state.hasOlderMessages && !needsUserAttention(changeSet)) {
+          // 只保留最近若干条消息时，state.messages 里查不到不等于未关联：
+          // 已终结的草稿随它自己的消息留在更早的历史里，加载更早消息后自然回来。
+          // 仍需用户处理的草稿必须继续可见，否则越窗后用户无从批准。
+        } else {
           unlinked.push(changeSet);
         }
       });
@@ -3310,7 +3317,7 @@ ${conversationsSessionListFragment.source}
 
     function renderUnlinkedChangeSets(changeSets, draftRuns) {
       unlinkedChangeSetList.innerHTML = '';
-      var actionable = (Array.isArray(changeSets) ? changeSets : []).filter(isChangeSetActionable);
+      var actionable = (Array.isArray(changeSets) ? changeSets : []).filter(needsUserAttention);
       var runItems = Array.isArray(draftRuns) ? draftRuns : [];
       unlinkedChangeSetRegion.classList.toggle('hidden', actionable.length === 0 && runItems.length === 0);
       actionable.forEach(function(changeSet) {
@@ -4025,12 +4032,15 @@ ${conversationsSessionListFragment.source}
       return t('draftRunEffect_' + String(effect || 'unknown'));
     }
 
-    function isChangeSetActionable(changeSet) {
+    /**
+     * 仍需用户处理的草稿文件。已应用（可回滚）属于终态，只在它自己的消息下展示，
+     * 不能进入“未关联”兜底区：消息被分页挤出窗口时它会伪装成未关联反复重现。
+     */
+    function needsUserAttention(changeSet) {
       return (Array.isArray(changeSet?.files) ? changeSet.files : []).some(function(file) {
         return file.status === 'pending'
           || file.status === 'apply_failed'
           || file.status === 'interrupted'
-          || file.status === 'applied'
           || file.status === 'revert_failed';
       });
     }
@@ -4428,7 +4438,7 @@ ${conversationsSessionListFragment.source}
       var submissionEchoesForView = visibleSubmissionEchoes();
 
       var hasUnlinkedDrafts = (Array.isArray(changeSetProjection.unlinked)
-        ? changeSetProjection.unlinked.some(isChangeSetActionable)
+        ? changeSetProjection.unlinked.some(needsUserAttention)
         : false) || (Array.isArray(draftRunProjection.unlinked) && draftRunProjection.unlinked.length > 0);
 
       if (state.hasOlderMessages) {
