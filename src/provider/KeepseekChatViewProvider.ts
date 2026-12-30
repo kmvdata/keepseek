@@ -64,6 +64,13 @@ import {
 } from '../agent/historyArchive';
 import { formatActiveSkills, formatCurrentRunContextForAgent, getAgentToolNamesForPrompt, READ_PLUGIN_SKILL_TOOL_NAME, RUN_VALIDATION_TOOL_NAME } from '../agent/protocol';
 import { validationAuthorizationRegistry } from '../agent/tools/toolAuthorization';
+import {
+  BROWSER_PROFILE_STORAGE_DIR,
+  BrowserToolService,
+  ManagedBrowserHost,
+  type BrowserLaunchAuthorizer,
+  type BrowserLaunchDecision
+} from '../agent/tools/browserTools';
 import { FileContextStore } from '../context/fileContextStore';
 import { AttachmentStore } from '../attachments/attachmentStore';
 import { AttachmentPreviewStore } from '../attachments/attachmentPreviewStore';
@@ -497,7 +504,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
    * concurrent conversations must never share those: a background run would
    * otherwise inherit or drop the viewed conversation's read authorization.
    */
-  private createAgentRunner(): AgentRunner {
+  private createAgentRunner(sessionId: string): AgentRunner {
     return new AgentRunner(
       undefined,
       this.traceLogService,
@@ -505,8 +512,48 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       undefined,
       undefined,
       this.globalStorageUri,
-      this.subagentRuntime
+      this.subagentRuntime,
+      undefined,
+      new BrowserToolService({
+        host: this.managedBrowser,
+        authorizeLaunch: this.createBrowserLaunchAuthorizer(sessionId)
+      })
     );
+  }
+
+  /**
+   * Launch authority of the shared managed browser for one conversation.
+   *
+   * Only this callback can start a browser process. readonly and ask ask the
+   * user on every start and remember nothing; approve-all starts directly only
+   * in a trusted workspace. A mode switch in flight never takes the automatic
+   * path, so that session is asked instead.
+   */
+  private createBrowserLaunchAuthorizer(sessionId: string): BrowserLaunchAuthorizer {
+    return async (input): Promise<BrowserLaunchDecision> => {
+      const mode = this.sessionApprovalMode(sessionId);
+      if (mode === 'approve-all' && !this.modeTransitions.has(sessionId)) {
+        return vscode.workspace.isTrusted
+          ? { allowed: true }
+          : { allowed: false, code: 'browser_launch_denied' };
+      }
+      const english = input.language === 'en';
+      const action = english ? 'Start managed browser' : '启动受管浏览器';
+      const target = input.endpoint
+        ? english
+          ? `It attaches to the existing loopback DevTools endpoint ${input.endpoint}.`
+          : `它将附加到现有的本机回环 DevTools 端点 ${input.endpoint}。`
+        : english
+          ? 'It starts a separate local Chrome, Chromium or Edge process with its own profile under the extension storage.'
+          : '它将启动一个独立的本地 Chrome、Chromium 或 Edge 进程，并使用扩展存储下的独立配置目录。';
+      const text = english
+        ? `KeepSeek requests your approval before it uses the managed browser. ${target} The agent can only navigate http(s) pages and read rendered page text through fixed tools; it cannot run scripts, click, type or read credentials.`
+        : `KeepSeek 请求你批准后再使用受管浏览器。${target}模型只能通过固定工具导航 http(s) 页面并读取渲染后正文，不能执行脚本、点击、输入或读取凭据。`;
+      const answer = await vscode.window.showWarningMessage(text, { modal: true }, action);
+      return answer === action
+        ? { allowed: true }
+        : { allowed: false, code: 'browser_launch_denied' };
+    };
   }
   private readonly agentRequestCoordinator: AgentRequestCoordinator;
   private readonly sourceStore: ModelSourceStore;
@@ -518,6 +565,12 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   private readonly changeSets: ChangeSetStore;
   private readonly draftRuns: DraftRunStore;
   private readonly modeTransitions = new Set<string>();
+  /**
+   * Shared by every conversation in this window: it holds only the browser
+   * process and page handles, never session authority. Its profile lives under
+   * the extension storage, which is never an external read root.
+   */
+  private readonly managedBrowser: ManagedBrowserHost;
   private readonly draftRunBatches: DraftRunBatchCoordinator;
 
   private readonly draftDiffService: DraftDiffService;
@@ -1514,6 +1567,12 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       onSettled: () => this.flushSessionTitleCompletions()
     });
     this.usageLedgerStore = new UsageLedgerStore(this.globalStorageUri);
+    // Constructed in the constructor body, not as a field initializer: an ES2022
+    // field initializer runs before the parameter properties are assigned, so
+    // this.globalStorageUri would still be undefined there.
+    this.managedBrowser = new ManagedBrowserHost({
+      profileDirectory: vscode.Uri.joinPath(this.globalStorageUri, BROWSER_PROFILE_STORAGE_DIR).fsPath
+    });
     this.droppedFileUploads = new DroppedFileUploadManager(this.globalStorageUri, {
       isSessionActive: (sessionId) => sessionId === this.sessionStore.activeSessionId
         && Boolean(this.sessionStore.getSessionById(sessionId))
@@ -1630,6 +1689,8 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   public dispose(): void {
+    // Only a browser process this extension started is ever closed here.
+    this.managedBrowser.dispose();
     installWriteGateAuthority(undefined);
     installWriteLeaseAuthority(undefined);
     this.writeLease?.dispose();
@@ -9767,7 +9828,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     this.sessionRunFailures.delete(session.id);
     this.sessionRuns.tryStart(session.id);
       this.setInteractionPhase('running', operation);
-      const response = await this.createAgentRunner().run({
+      const response = await this.createAgentRunner(session.id).run({
         ...checkpointForResume.request, model: { ...(cp.outputFailure ? currentModel : checkpointForResume.request.model) }, checkpoint: checkpointForResume,
         approvalMode: normalizeApprovalMode(session.approvalMode),
         approvalRootTaskId: message.userTask?.id ?? cp.taskId,
@@ -10814,7 +10875,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       // A detached run produces no stream posts; this one publication is what
       // makes its session row show "running" while another conversation is open.
       if (detached) this.postState();
-      const response = await this.createAgentRunner().run(agentRequest, {
+      const response = await this.createAgentRunner(admissionSessionId).run(agentRequest, {
         onTaskBudgetReady: authority => titleBudgetChannel?.setAuthority(authority),
         onFirstModelRequestAdmitted: () => titleBudgetChannel?.open(),
         onTaskBudgetSettled: () => titleBudgetChannel?.finish(),

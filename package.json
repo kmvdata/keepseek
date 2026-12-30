@@ -519,6 +519,42 @@
           "maximum": 8,
           "scope": "window",
           "markdownDescription": "Maximum number of Skills eligible under policy.allow_implicit_invocation that deterministic request matching may activate per Agent run."
+        },
+        "kmvdata.keepseek.browser.executablePath": {
+          "type": "string",
+          "default": "",
+          "scope": "window",
+          "markdownDescription": "Absolute path of the local Chrome, Chromium or Edge executable the host starts for the managed browser. Empty detects a standard installation. / 宿主为受管浏览器启动的本地 Chrome、Chromium 或 Edge 可执行文件绝对路径；留空时自动探测常见安装位置。"
+        },
+        "kmvdata.keepseek.browser.attachEndpoint": {
+          "type": "string",
+          "default": "",
+          "scope": "window",
+          "markdownDescription": "Existing loopback http(s) DevTools endpoint the managed browser attaches to instead of starting a process. Non-loopback endpoints are refused. / 受管浏览器改为附加的现有本机回环 http(s) DevTools 端点，不再启动进程；非回环端点会被拒绝。"
+        },
+        "kmvdata.keepseek.browser.idleCloseSeconds": {
+          "type": "number",
+          "default": 300,
+          "minimum": 0,
+          "maximum": 86400,
+          "scope": "window",
+          "markdownDescription": "Seconds of inactivity before the host closes a browser process it started. 0 never closes automatically. A user handoff pauses this timer. / 宿主关闭自己启动的浏览器进程前的空闲秒数；0 表示不自动关闭。用户接管期间暂停计时。"
+        },
+        "kmvdata.keepseek.browser.navigationTimeoutMs": {
+          "type": "number",
+          "default": 20000,
+          "minimum": 2000,
+          "maximum": 120000,
+          "scope": "window",
+          "markdownDescription": "Bound in milliseconds for one managed browser navigation or load wait. / 受管浏览器单次导航或加载等待的毫秒上限。"
+        },
+        "kmvdata.keepseek.browser.maxReadChars": {
+          "type": "number",
+          "default": 12000,
+          "minimum": 200,
+          "maximum": 48000,
+          "scope": "window",
+          "markdownDescription": "Maximum characters returned by one managed browser page read. The full page text stays pageable through tool evidence. / 受管浏览器单次读取页面返回的最大字符数；完整正文仍通过工具证据分页读取。"
         }
       }
     },

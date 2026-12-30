@@ -35,7 +35,13 @@ const READ_ONLY_TOOLS: readonly string[] = [
   // Evidence and read-only delegation results.
   'keepseek_read_evidence',
   'keepseek_read_subagent_result',
-  'keepseek_read_plugin_skill'
+  'keepseek_read_plugin_skill',
+  // Host-owned managed browser reads. Starting that browser is not a workspace
+  // write, so these tools never take the project write lease.
+  'keepseek_browser_list_tabs',
+  'keepseek_browser_open',
+  'keepseek_browser_read',
+  'keepseek_browser_handoff'
 ];
 
 /** Tools that produce a workspace side effect and therefore need the lease. */

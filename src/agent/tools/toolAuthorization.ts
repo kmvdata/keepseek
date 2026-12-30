@@ -2,6 +2,10 @@ import type { KeepseekLanguage } from '../../shared/i18n';
 import type { AuthorizedToolScope, ToolAuthorizationDecision, ToolRiskLevel } from '../../shared/types';
 import {
   APPLY_PATCH_TOOL_NAME,
+  BROWSER_HANDOFF_TOOL_NAME,
+  BROWSER_LIST_TABS_TOOL_NAME,
+  BROWSER_OPEN_TOOL_NAME,
+  BROWSER_READ_TOOL_NAME,
   CREATE_DRAFT_EDIT_TOOL_NAME,
   CREATE_INCREMENTAL_DRAFT_EDIT_TOOL_NAME,
   DELEGATE_PARALLEL_TOOL_NAME,
@@ -53,6 +57,13 @@ const LOW_RISK_TOOLS = new Map<string, AuthorizedToolScope>([
   [SEARCH_SESSION_ARCHIVE_TOOL_NAME, 'workspace_read'],
   [READ_WORKSPACE_FILE_TOOL_NAME, 'workspace_read'],
   [READ_WORKSPACE_FILE_RANGE_TOOL_NAME, 'workspace_read'],
+  // The managed browser is a host-owned local browser process: the host itself
+  // asks for launch confirmation before anything starts, so these tools stay in
+  // the in-loop low-risk class instead of the unknown-tool high-risk default.
+  [BROWSER_LIST_TABS_TOOL_NAME, 'web_read'],
+  [BROWSER_OPEN_TOOL_NAME, 'web_read'],
+  [BROWSER_READ_TOOL_NAME, 'web_read'],
+  [BROWSER_HANDOFF_TOOL_NAME, 'web_read'],
   [READ_WORKSPACE_DIAGNOSTICS_TOOL_NAME, 'diagnostics_read'],
   [FIND_SYMBOL_TOOL_NAME, 'semantic_read'],
   [FIND_REFERENCES_TOOL_NAME, 'semantic_read'],

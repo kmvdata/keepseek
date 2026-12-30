@@ -774,6 +774,7 @@ ${conversationsStateFragment.source}
       'executing_tool', 'reading_file', 'reading_file_range', 'searching_workspace',
       'listing_files', 'listing_directory', 'creating_draft_edit', 'creating_draft_run',
       'reading_diagnostics', 'reading_semantic_context', 'reading_git_state',
+      'opening_browser_page', 'reading_browser_page',
       'running_validation', 'delegating'
     ];
     const agentStatusPools = {
@@ -794,6 +795,9 @@ ${conversationsStateFragment.source}
       reading_diagnostics: ['agentStatusReadingDiagnostics'],
       reading_semantic_context: ['agentStatusReadingSemanticContext'],
       reading_git_state: ['agentStatusReadingGitState'],
+      opening_browser_page: ['agentStatusOpeningBrowserPage'],
+      reading_browser_page: ['agentStatusReadingBrowserPage'],
+      awaiting_browser_handoff: ['agentStatusAwaitingBrowserHandoff'],
       awaiting_authorization: ['agentStatusAwaitingAuthorization'],
       awaiting_manual_approval: ['approvalWaitingUser'],
       generating_repair: ['agentStatusGeneratingRepair'],

@@ -1,5 +1,7 @@
 import { localize, type KeepseekLanguage } from '../shared/i18n';
 import {
+  BROWSER_HANDOFF_TOOL_NAME,
+  BROWSER_OPEN_TOOL_NAME,
   CREATE_DRAFT_EDIT_TOOL_NAME,
   CREATE_INCREMENTAL_DRAFT_EDIT_TOOL_NAME,
   DELETE_WORKSPACE_FILE_TOOL_NAME,
@@ -92,6 +94,17 @@ export function describeToolTarget(
 
   if (GIT_TARGET_TOOLS.has(toolName)) {
     return compactTarget(readTargetString(safeArgs, 'path') ?? readTargetString(safeArgs, 'ref'));
+  }
+
+  if (toolName === BROWSER_OPEN_TOOL_NAME) {
+    // Only the requested page URL is a meaningful target for this tool.
+    return compactTarget(readTargetString(safeArgs, 'url'));
+  }
+
+  if (toolName === BROWSER_HANDOFF_TOOL_NAME) {
+    // The handoff copy is model-authored text the user reads in the host dialog;
+    // it never becomes a status-bar target.
+    return undefined;
   }
 
   if (toolName === RUN_VALIDATION_TOOL_NAME) {

@@ -3,6 +3,10 @@ import type { KeepseekLanguage } from '../shared/i18n';
 import type { TaskPlan, TaskPlanStep, TaskPlanStepStatus } from '../shared/types';
 import { normalizeDelegationState, type DelegationStateV1 } from './delegation';
 import {
+  BROWSER_HANDOFF_TOOL_NAME,
+  BROWSER_LIST_TABS_TOOL_NAME,
+  BROWSER_OPEN_TOOL_NAME,
+  BROWSER_READ_TOOL_NAME,
   CREATE_DRAFT_EDIT_TOOL_NAME,
   DELETE_WORKSPACE_FILE_TOOL_NAME,
   FIND_REFERENCES_TOOL_NAME,
@@ -407,6 +411,10 @@ function getToolStepKind(toolName: string): PlanStepKind | undefined {
     case GIT_CURRENT_BRANCH_TOOL_NAME:
     case GIT_CREATE_PATCH_TOOL_NAME:
     case GIT_SUGGEST_COMMIT_MESSAGE_TOOL_NAME:
+    case BROWSER_LIST_TABS_TOOL_NAME:
+    case BROWSER_OPEN_TOOL_NAME:
+    case BROWSER_READ_TOOL_NAME:
+    case BROWSER_HANDOFF_TOOL_NAME:
       return 'inspect';
     case CREATE_DRAFT_EDIT_TOOL_NAME:
     case DELETE_WORKSPACE_FILE_TOOL_NAME:
@@ -450,6 +458,10 @@ function getToolDetail(toolName: string, language: KeepseekLanguage): string {
     [GIT_CURRENT_BRANCH_TOOL_NAME]: ['Reading current Git branch', '读取当前 Git 分支'],
     [GIT_CREATE_PATCH_TOOL_NAME]: ['Generating patch content', '生成补丁内容'],
     [GIT_SUGGEST_COMMIT_MESSAGE_TOOL_NAME]: ['Preparing commit message suggestions', '准备提交信息建议'],
+    [BROWSER_LIST_TABS_TOOL_NAME]: ['Listing managed browser tabs', '列出受管浏览器页签'],
+    [BROWSER_OPEN_TOOL_NAME]: ['Opening a page in the managed browser', '在受管浏览器中打开页面'],
+    [BROWSER_READ_TOOL_NAME]: ['Reading a managed browser page', '读取受管浏览器页面'],
+    [BROWSER_HANDOFF_TOOL_NAME]: ['Waiting for the user in the managed browser', '等待用户在受管浏览器中完成交接'],
     [CREATE_DRAFT_EDIT_TOOL_NAME]: ['Creating a pending edit', '创建待确认修改'],
     [DELETE_WORKSPACE_FILE_TOOL_NAME]: ['Preparing a pending file deletion', '准备待确认文件删除'],
     [RUN_VALIDATION_TOOL_NAME]: ['Checking a fixed project validation script', '检查项目的固定验证脚本']

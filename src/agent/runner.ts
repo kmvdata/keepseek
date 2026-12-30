@@ -86,6 +86,10 @@ import {
 } from '../shared/outputBudget';
 import {
   ASK_CHOICES_TOOL_NAME,
+  BROWSER_HANDOFF_TOOL_NAME,
+  BROWSER_LIST_TABS_TOOL_NAME,
+  BROWSER_OPEN_TOOL_NAME,
+  BROWSER_READ_TOOL_NAME,
   CREATE_DRAFT_EDIT_TOOL_NAME,
   CREATE_INCREMENTAL_DRAFT_EDIT_TOOL_NAME,
   APPLY_PATCH_TOOL_NAME,
@@ -143,6 +147,7 @@ import { WorkspaceToolAdapter, WorkspaceToolService } from './tools/workspaceToo
 import { preflightSafeValidation, ValidationToolAdapter, ValidationToolService } from './tools/validationTools';
 import { SemanticToolAdapter, SemanticToolService } from './tools/semanticTools';
 import { UserChoiceToolAdapter, UserChoiceService } from './tools/userChoice';
+import { BrowserToolAdapter, BrowserToolService } from './tools/browserTools';
 import { GitToolAdapter, GitToolService } from './tools/gitTools';
 import {
   createAuthorizationDeniedToolResult,
@@ -391,7 +396,9 @@ export class AgentLoop {
     private readonly gitTools: GitToolAdapter = new GitToolService(workspaceTools),
     private readonly globalStorageUri?: vscode.Uri,
     private readonly subagentTools?: SubagentToolAdapter,
-    private readonly userChoice: UserChoiceToolAdapter = new UserChoiceService()
+    private readonly userChoice: UserChoiceToolAdapter = new UserChoiceService(),
+    /** Bound to the owning conversation by the host; a child never receives one. */
+    private readonly browserTools: BrowserToolAdapter = new BrowserToolService()
   ) {}
 
   public async run(request: AgentRequest, callbacks: AgentRunCallbacks = {}): Promise<AgentResponse> {
@@ -3963,6 +3970,13 @@ export class AgentLoop {
       case GIT_CREATE_PATCH_TOOL_NAME:
       case GIT_SUGGEST_COMMIT_MESSAGE_TOOL_NAME:
         return 'reading_git_state';
+      case BROWSER_OPEN_TOOL_NAME:
+        return 'opening_browser_page';
+      case BROWSER_LIST_TABS_TOOL_NAME:
+      case BROWSER_READ_TOOL_NAME:
+        return 'reading_browser_page';
+      case BROWSER_HANDOFF_TOOL_NAME:
+        return 'awaiting_browser_handoff';
       case DELEGATE_TASK_TOOL_NAME:
       case DELEGATE_PARALLEL_TOOL_NAME:
       case READ_SUBAGENT_RESULT_TOOL_NAME:
@@ -4121,6 +4135,28 @@ export class AgentLoop {
           return await this.workspaceTools.readWorkspaceFile(this.readRequiredString(args, 'path'), language, options.authorization?.executionSnapshot);
         case READ_WORKSPACE_DIAGNOSTICS_TOOL_NAME:
           return await this.validationTools.readWorkspaceDiagnostics(language);
+        case BROWSER_LIST_TABS_TOOL_NAME:
+          return await this.browserTools.listTabs({ language, signal: options.signal });
+        case BROWSER_OPEN_TOOL_NAME:
+          return await this.browserTools.open({
+            url: this.readRequiredString(args, 'url'),
+            language,
+            signal: options.signal
+          });
+        case BROWSER_READ_TOOL_NAME:
+          return await this.browserTools.read({
+            tabId: this.readOptionalString(args, 'tabId'),
+            offset: this.readOptionalNumber(args, 'offset'),
+            maxChars: this.readOptionalNumber(args, 'maxChars'),
+            language,
+            signal: options.signal
+          });
+        case BROWSER_HANDOFF_TOOL_NAME:
+          return await this.browserTools.handoff({
+            reason: this.readRequiredString(args, 'reason'),
+            language,
+            signal: options.signal
+          });
         case ASK_CHOICES_TOOL_NAME:
           return await this.userChoice.askChoices({
             question: this.readRequiredString(args, 'question'),

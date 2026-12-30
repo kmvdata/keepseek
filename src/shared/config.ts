@@ -79,6 +79,9 @@ export const DEFAULT_MAX_IMPLICIT_SKILLS = 3;
 export const DEFAULT_BACKGROUND_MAX_ROUNDS = 5;
 export const DEFAULT_BACKGROUND_MAX_DURATION_MS = 0;
 export const DEFAULT_BACKGROUND_MAX_TOOL_CALLS = 60;
+export const DEFAULT_BROWSER_IDLE_CLOSE_SECONDS = 300;
+export const DEFAULT_BROWSER_NAVIGATION_TIMEOUT_MS = 20_000;
+export const DEFAULT_BROWSER_MAX_READ_CHARS = 12_000;
 const DEEPSEEK_V41_FLASH_USAGE_PRICING: UsageCostRates = {
   cacheHitPrice: 0.02,
   inputPrice: 1.0,
@@ -499,6 +502,42 @@ export function getConfiguredEvidenceMaxBytes(): number {
     .getConfiguration(KEEPSEEK_CONFIGURATION_NAMESPACE)
     .get<number>('evidenceMaxBytes', DEFAULT_EVIDENCE_MAX_BYTES);
   return normalizeIntegerInRange(configuredLimit, 1_000_000, 1_000_000_000, DEFAULT_EVIDENCE_MAX_BYTES);
+}
+
+export function getConfiguredBrowserExecutablePath(): string {
+  const configured = vscode.workspace
+    .getConfiguration(KEEPSEEK_CONFIGURATION_NAMESPACE)
+    .get<string>('browser.executablePath', '');
+  return typeof configured === 'string' ? configured.trim() : '';
+}
+
+export function getConfiguredBrowserAttachEndpoint(): string {
+  const configured = vscode.workspace
+    .getConfiguration(KEEPSEEK_CONFIGURATION_NAMESPACE)
+    .get<string>('browser.attachEndpoint', '');
+  return typeof configured === 'string' ? configured.trim() : '';
+}
+
+/** Seconds of inactivity before the host closes a browser it started; 0 never closes. */
+export function getConfiguredBrowserIdleCloseSeconds(): number {
+  const configured = vscode.workspace
+    .getConfiguration(KEEPSEEK_CONFIGURATION_NAMESPACE)
+    .get<number>('browser.idleCloseSeconds', DEFAULT_BROWSER_IDLE_CLOSE_SECONDS);
+  return normalizeIntegerInRange(configured, 0, 86_400, DEFAULT_BROWSER_IDLE_CLOSE_SECONDS);
+}
+
+export function getConfiguredBrowserNavigationTimeoutMs(): number {
+  const configured = vscode.workspace
+    .getConfiguration(KEEPSEEK_CONFIGURATION_NAMESPACE)
+    .get<number>('browser.navigationTimeoutMs', DEFAULT_BROWSER_NAVIGATION_TIMEOUT_MS);
+  return normalizeIntegerInRange(configured, 2_000, 120_000, DEFAULT_BROWSER_NAVIGATION_TIMEOUT_MS);
+}
+
+export function getConfiguredBrowserMaxReadChars(): number {
+  const configured = vscode.workspace
+    .getConfiguration(KEEPSEEK_CONFIGURATION_NAMESPACE)
+    .get<number>('browser.maxReadChars', DEFAULT_BROWSER_MAX_READ_CHARS);
+  return normalizeIntegerInRange(configured, 200, 48_000, DEFAULT_BROWSER_MAX_READ_CHARS);
 }
 
 export function normalizePositiveInteger(value: unknown): number | undefined {

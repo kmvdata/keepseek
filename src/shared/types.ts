@@ -1719,6 +1719,7 @@ export type ToolRiskLevel = 'low' | 'medium' | 'high';
 
 export type AuthorizedToolScope =
   | 'workspace_read'
+  | 'web_read'
   | 'diagnostics_read'
   | 'semantic_read'
   | 'validation_compile_lint'
@@ -2015,6 +2016,9 @@ export type AgentActivityPhase =
   | 'reading_diagnostics'
   | 'reading_semantic_context'
   | 'reading_git_state'
+  | 'opening_browser_page'
+  | 'reading_browser_page'
+  | 'awaiting_browser_handoff'
   | 'awaiting_authorization'
   | 'generating_repair'
   | 'waiting_for_apply'
