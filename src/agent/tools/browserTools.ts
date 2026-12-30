@@ -1,8 +1,10 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, rm } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import * as path from 'node:path';
+import type { Duplex } from 'node:stream';
 import * as vscode from 'vscode';
 import {
   getConfiguredBrowserAttachEndpoint,
@@ -29,6 +31,10 @@ const POST_LOAD_POLL_INTERVAL_MS = 200;
 const MAX_HTTP_RESPONSE_BYTES = 1_048_576;
 const MIN_MAX_READ_CHARS = 200;
 const MAX_REASON_CHARS = 240;
+/** Largest DevTools frame this client accepts; a page read stays far below it. */
+const MAX_DEVTOOLS_FRAME_BYTES = 16 * 1024 * 1024;
+/** RFC 6455 handshake GUID, used only to verify the accept header. */
+const WS_ACCEPT_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
 export type BrowserErrorCode =
   | 'browser_not_started'
@@ -199,21 +205,277 @@ const PAGE_TEXT_EXPRESSION = `(() => {
 
 const FIXED_HOST_EXPRESSIONS: ReadonlySet<string> = new Set([PAGE_STATE_EXPRESSION, PAGE_TEXT_EXPRESSION]);
 
-interface WebSocketMessageEvent {
-  data?: unknown;
+type DevToolsFrame = { fin: boolean; opcode: number; payload: Buffer };
+
+/** Frame opcodes this client distinguishes; everything else is ignored. */
+const WS_CONTINUATION_FRAME = 0x0;
+const WS_TEXT_FRAME = 0x1;
+const WS_BINARY_FRAME = 0x2;
+const WS_CLOSE_FRAME = 0x8;
+const WS_PING_FRAME = 0x9;
+const WS_PONG_FRAME = 0xa;
+
+interface DevToolsSocketListener {
+  onMessage(text: string): void;
+  onClose(): void;
 }
 
-interface MinimalWebSocket {
-  send(data: string): void;
-  close(): void;
-  addEventListener(type: string, listener: (event: WebSocketMessageEvent) => void): void;
-}
+/**
+ * Minimal RFC 6455 client for one loopback DevTools socket.
+ *
+ * The Extension Host replaces `globalThis.fetch` and `globalThis.WebSocket`
+ * with wrappers that can leave a connection pending without ever firing an
+ * open, error or close event, so this file never uses a global WebSocket. The
+ * handshake runs over `node:http` instead, so the whole round trip stays in
+ * this process and every deadline remains real.
+ */
+class LoopbackDevToolsSocket {
+  private readonly socket: Duplex;
+  private readonly head: Buffer;
+  private buffer: Buffer = Buffer.alloc(0);
+  private fragments: Buffer[] = [];
+  private fragmentOpcode = 0;
+  private listener?: DevToolsSocketListener;
+  private closeSeen = false;
+  private released = false;
 
-type MinimalWebSocketConstructor = new (url: string) => MinimalWebSocket;
+  private constructor(socket: Duplex, head: Buffer) {
+    this.socket = socket;
+    this.head = head;
+    socket.on('close', () => this.notifyClose());
+    socket.on('error', () => this.notifyClose());
+  }
 
-function resolveWebSocketConstructor(): MinimalWebSocketConstructor | undefined {
-  const candidate = (globalThis as unknown as { WebSocket?: unknown }).WebSocket;
-  return typeof candidate === 'function' ? candidate as MinimalWebSocketConstructor : undefined;
+  /**
+   * Handshake against IPv4 loopback with the port the browser reported.
+   * `/json/list` often answers `localhost` while the process listens only on
+   * the `--remote-debugging-address` it was started with, so the host name in
+   * the debugger URL is never dialed. No Origin header is sent: DevTools only
+   * refuses an origin it was told to allow, and the browser is never started
+   * with `--remote-allow-origins`.
+   */
+  public static connect(wsUrl: string, timeoutMs: number): Promise<LoopbackDevToolsSocket> {
+    let parsed: URL;
+    try {
+      parsed = new URL(wsUrl);
+    } catch {
+      return Promise.reject(new BrowserToolError('browser_error', 'The managed browser returned an unreadable debugger URL.'));
+    }
+    if (parsed.protocol !== 'ws:') {
+      return Promise.reject(new BrowserToolError('browser_error', 'The managed browser returned a debugger URL with an unsupported scheme.'));
+    }
+    const port = Number(parsed.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65_535) {
+      return Promise.reject(new BrowserToolError('browser_error', 'The managed browser returned a debugger URL without a loopback port.'));
+    }
+    const requestPath = `${parsed.pathname || '/'}${parsed.search}`;
+    const key = randomBytes(16).toString('base64');
+    // SHA-1 and this GUID are what RFC 6455 prescribes for the accept value;
+    // they verify the handshake, not a security decision.
+    const expectedAccept = createHash('sha1').update(`${key}${WS_ACCEPT_GUID}`).digest('base64');
+    const timeout = Math.max(500, timeoutMs);
+    return new Promise<LoopbackDevToolsSocket>((resolve, reject) => {
+      let settled = false;
+      const request = httpRequest({
+        host: '127.0.0.1',
+        port,
+        path: requestPath,
+        method: 'GET',
+        timeout,
+        headers: {
+          Connection: 'Upgrade',
+          Upgrade: 'websocket',
+          'Sec-WebSocket-Version': '13',
+          'Sec-WebSocket-Key': key
+        }
+      });
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        request.destroy();
+        reject(new BrowserToolError('browser_error', 'Timed out connecting to the local DevTools endpoint.'));
+      }, timeout);
+      const fail = (message: string): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        request.destroy();
+        reject(new BrowserToolError('browser_error', message));
+      };
+      request.on('upgrade', (response, socket, head) => {
+        if (settled) {
+          socket.destroy();
+          return;
+        }
+        const accept = response.headers['sec-websocket-accept'];
+        if ((response.statusCode ?? 0) !== 101 || typeof accept !== 'string' || accept.trim() !== expectedAccept) {
+          socket.destroy();
+          fail('The local DevTools endpoint refused the WebSocket upgrade.');
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        // The live DevTools socket must not inherit the handshake deadline.
+        socket.setTimeout(0);
+        resolve(new LoopbackDevToolsSocket(socket, head));
+      });
+      request.on('response', (response) => {
+        response.resume();
+        fail(`The local DevTools endpoint answered HTTP ${response.statusCode ?? 0} instead of upgrading the WebSocket.`);
+      });
+      request.on('timeout', () => fail('Timed out connecting to the local DevTools endpoint.'));
+      request.on('error', (error) => fail(`The local DevTools connection failed: ${describeError(error)}`));
+      request.end();
+    });
+  }
+
+  public bind(listener: DevToolsSocketListener): void {
+    this.listener = listener;
+    this.socket.on('data', (chunk: Buffer) => this.appendChunk(chunk));
+    if (this.head.length) this.appendChunk(this.head);
+    if (this.closeSeen) listener.onClose();
+  }
+
+  public send(text: string): void {
+    if (this.closeSeen || this.socket.destroyed) throw new Error('The local DevTools connection is closed.');
+    this.writeFrame(WS_TEXT_FRAME, Buffer.from(text, 'utf8'));
+  }
+
+  public close(): void {
+    if (this.released) return;
+    this.released = true;
+    try {
+      this.writeFrame(WS_CLOSE_FRAME, Buffer.alloc(0));
+    } catch {
+      /* The socket is already gone. */
+    }
+    try {
+      this.socket.destroy();
+    } catch {
+      /* The socket is already gone. */
+    }
+    this.notifyClose();
+  }
+
+  private notifyClose(): void {
+    if (this.closeSeen) return;
+    this.closeSeen = true;
+    this.listener?.onClose();
+  }
+
+  private appendChunk(chunk: Buffer): void {
+    this.buffer = this.buffer.length ? Buffer.concat([this.buffer, chunk]) : Buffer.from(chunk);
+    this.drainFrames();
+  }
+
+  private drainFrames(): void {
+    for (;;) {
+      if (this.closeSeen) return;
+      const frame = this.readFrame();
+      if (!frame) return;
+      this.handleFrame(frame);
+    }
+  }
+
+  private readFrame(): DevToolsFrame | undefined {
+    const buffer = this.buffer;
+    if (buffer.length < 2) return undefined;
+    const first = buffer[0];
+    const second = buffer[1];
+    const masked = (second & 0x80) !== 0;
+    let length = second & 0x7f;
+    let offset = 2;
+    if (length === 126) {
+      if (buffer.length < 4) return undefined;
+      length = buffer.readUInt16BE(2);
+      offset = 4;
+    } else if (length === 127) {
+      if (buffer.length < 10) return undefined;
+      length = Number(buffer.readBigUInt64BE(2));
+      offset = 10;
+    }
+    if (!Number.isSafeInteger(length) || length < 0 || length > MAX_DEVTOOLS_FRAME_BYTES) {
+      // A frame outside the local size bound ends the socket instead of
+      // leaving the client waiting for bytes it will never accept.
+      this.close();
+      return undefined;
+    }
+    let mask: Buffer | undefined;
+    if (masked) {
+      if (buffer.length < offset + 4) return undefined;
+      mask = buffer.subarray(offset, offset + 4);
+      offset += 4;
+    }
+    if (buffer.length < offset + length) return undefined;
+    const payload = Buffer.from(buffer.subarray(offset, offset + length));
+    if (mask) {
+      for (let index = 0; index < payload.length; index += 1) {
+        payload[index] ^= mask[index % 4];
+      }
+    }
+    this.buffer = buffer.subarray(offset + length);
+    return { fin: (first & 0x80) !== 0, opcode: first & 0x0f, payload };
+  }
+
+  private handleFrame(frame: DevToolsFrame): void {
+    switch (frame.opcode) {
+      case WS_CONTINUATION_FRAME:
+        if (!this.fragmentOpcode) return;
+        this.fragments.push(frame.payload);
+        if (frame.fin) this.flushFragments();
+        return;
+      case WS_TEXT_FRAME:
+      case WS_BINARY_FRAME:
+        this.fragments = [frame.payload];
+        this.fragmentOpcode = frame.opcode;
+        if (frame.fin) this.flushFragments();
+        return;
+      case WS_PING_FRAME:
+        this.writeFrame(WS_PONG_FRAME, frame.payload);
+        return;
+      case WS_CLOSE_FRAME:
+        this.close();
+        return;
+      default:
+        // Pongs and reserved opcodes carry nothing this client reads.
+        return;
+    }
+  }
+
+  private flushFragments(): void {
+    const opcode = this.fragmentOpcode;
+    const payload = Buffer.concat(this.fragments);
+    this.fragments = [];
+    this.fragmentOpcode = 0;
+    // Only text frames carry CDP payloads; binary messages are ignored.
+    if (opcode !== WS_TEXT_FRAME) return;
+    this.listener?.onMessage(payload.toString('utf8'));
+  }
+
+  private writeFrame(opcode: number, payload: Buffer): void {
+    if (this.socket.destroyed || !this.socket.writable) return;
+    const length = payload.length;
+    let header: Buffer;
+    if (length < 126) {
+      header = Buffer.from([0x80 | opcode, 0x80 | length]);
+    } else if (length <= 0xffff) {
+      header = Buffer.alloc(4);
+      header[0] = 0x80 | opcode;
+      header[1] = 0x80 | 126;
+      header.writeUInt16BE(length, 2);
+    } else {
+      header = Buffer.alloc(10);
+      header[0] = 0x80 | opcode;
+      header[1] = 0x80 | 127;
+      header.writeBigUInt64BE(BigInt(length), 2);
+    }
+    const mask = randomBytes(4);
+    const masked = Buffer.allocUnsafe(length);
+    for (let index = 0; index < length; index += 1) {
+      masked[index] = payload[index] ^ mask[index % 4];
+    }
+    this.socket.write(Buffer.concat([header, mask, masked]));
+  }
 }
 
 interface PendingCall {
@@ -229,44 +491,17 @@ class CdpConnection {
   private readonly listeners = new Map<string, Set<(params: Record<string, unknown>) => void>>();
   private closed = false;
 
-  private constructor(private readonly socket: MinimalWebSocket) {
-    socket.addEventListener('message', (event) => this.handleMessage(event.data));
-    socket.addEventListener('close', () => this.handleClose());
-    socket.addEventListener('error', () => this.handleClose());
+  private constructor(private readonly socket: LoopbackDevToolsSocket) {
+    socket.bind({
+      onMessage: (text) => this.handleMessage(text),
+      onClose: () => this.handleClose()
+    });
   }
 
   public static async connect(wsUrl: string, timeoutMs: number): Promise<CdpConnection> {
-    const socketCtor = resolveWebSocketConstructor();
-    if (!socketCtor) {
-      throw new BrowserToolError(
-        'browser_unavailable',
-        'This extension host provides no global WebSocket, so the managed browser cannot reach its local DevTools endpoint.'
-      );
-    }
-    let socket: MinimalWebSocket;
-    try {
-      socket = new socketCtor(wsUrl);
-    } catch (error) {
-      throw new BrowserToolError('browser_error', `Could not open the local DevTools connection: ${describeError(error)}`);
-    }
-    await new Promise<void>((resolve, reject) => {
-      let settled = false;
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        reject(new BrowserToolError('browser_error', 'Timed out connecting to the local DevTools endpoint.'));
-      }, Math.max(500, timeoutMs));
-      const done = (error?: BrowserToolError): void => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        if (error) reject(error);
-        else resolve();
-      };
-      socket.addEventListener('open', () => done());
-      socket.addEventListener('error', () => done(new BrowserToolError('browser_error', 'The local DevTools connection failed.')));
-      socket.addEventListener('close', () => done(new BrowserToolError('browser_error', 'The local DevTools connection closed before it opened.')));
-    });
+    // A debugger URL outside loopback is refused before any socket is dialed.
+    validateLoopbackDebuggerUrl(wsUrl);
+    const socket = await LoopbackDevToolsSocket.connect(wsUrl, timeoutMs);
     return new CdpConnection(socket);
   }
 
@@ -326,8 +561,7 @@ class CdpConnection {
     this.pending.clear();
   }
 
-  private handleMessage(data: unknown): void {
-    const text = decodeSocketData(data);
+  private handleMessage(text: string): void {
     if (!text) return;
     let parsed: unknown;
     try {
@@ -361,13 +595,6 @@ class CdpConnection {
       for (const listener of this.listeners.get(record.method) ?? []) listener(params);
     }
   }
-}
-
-function decodeSocketData(data: unknown): string {
-  if (typeof data === 'string') return data;
-  if (data instanceof ArrayBuffer) return Buffer.from(data).toString('utf8');
-  if (ArrayBuffer.isView(data)) return Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('utf8');
-  return '';
 }
 
 async function evaluateFixedExpression(
