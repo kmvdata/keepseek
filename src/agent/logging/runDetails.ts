@@ -503,6 +503,18 @@ export function applyChangeSetEventToRunDetails(
     } else {
       target.status = 'discarded';
     }
+  } else if (event.type === 'change_set_files_superseded' && Array.isArray(event.files)) {
+    // A replaced sibling is terminal without being written, so the derived view
+    // must not keep advertising it as pending.
+    const ids = new Set(event.files
+      .map((entry) => (isRecord(entry) && typeof entry.editId === 'string' ? entry.editId : ''))
+      .filter(Boolean));
+    target.files?.forEach((file) => {
+      if (ids.has(file.id)) file.status = 'superseded';
+    });
+    if (target.files?.length) {
+      updateChangeSetSummaryCounts(target);
+    }
   } else if (event.type === 'change_set_file_discarded' && typeof event.editId === 'string') {
     const file = target.files?.find((item) => item.id === event.editId);
     if (file) {

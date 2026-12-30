@@ -1566,6 +1566,14 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         );
       }
     );
+    // A replaced draft is terminal without ever being applied or discarded, so
+    // the store has to say so: otherwise its id stays in the repair loop and the
+    // checkpoint validation state forever and validation waits for a draft that
+    // can never be attempted again.
+    this.changeSets.setDraftSupersededHandler((sessionId, editIds) => {
+      if (!sessionId || !editIds.length) return;
+      void this.reconcilePendingDrafts({ superseded: editIds }, sessionId).catch(() => undefined);
+    });
     this.draftRuns = new DraftRunStore(
       this.globalStorageUri,
       undefined,
@@ -5553,6 +5561,11 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     await this.measureInteractionStage('history-recovery', session.id,
       () => this.startupStage('recovery:history', () => this.recoverHistoryTruncation(session)));
     this.assertSessionContextOwner(session, generation);
+    // A replaced draft is terminal without ever reaching the disk. Older records
+    // still name such an id in the repair loop and in the checkpoint's pending
+    // list, and that wait can never end: retire them here, on the boundary where
+    // the durable records meet the drafts that actually survived.
+    await this.retireSupersededPendingDrafts(session.id);
     // 切换会话后按该会话持久化的根重建；截断恢复会清空内存集合，重建在其后。
     await this.restoreSessionExternalReadGrants(session);
     this.sessionRecoveryReady = true;
@@ -8712,6 +8725,22 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   /**
+   * Retire every replaced id that this session's stored records still leave
+   * pending.
+   *
+   * Records written before replacements were decided at registration time can
+   * still name a `superseded` draft in the repair loop and in the checkpoint's
+   * `validationState`. Such an id can never be attempted again, so leaving it
+   * there blocks validation forever. Recovery is the boundary where those
+   * durable records are reconciled against the drafts that actually survived.
+   */
+  private async retireSupersededPendingDrafts(sessionId: string): Promise<void> {
+    const superseded = this.changeSets.getSupersededEditIds(sessionId);
+    if (!superseded.length) return;
+    await this.reconcilePendingDrafts({ superseded }, sessionId);
+  }
+
+  /**
    * Make the pending bookkeeping match what is really on disk.
    *
    * Two independent records track the same fact: the latest checkpoint's
@@ -8724,10 +8753,17 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
    * touched, and nothing is invented for an id this session never recorded.
    */
   private async reconcilePendingDrafts(
-    change: { applied?: readonly string[]; discarded?: readonly string[]; reverted?: readonly string[] },
+    change: {
+      applied?: readonly string[];
+      discarded?: readonly string[];
+      reverted?: readonly string[];
+      /** Replaced by another draft for the same file and base: terminal, never written. */
+      superseded?: readonly string[];
+    },
     sessionId: string = this.sessionStore.activeSessionId
   ): Promise<void> {
-    const settled = new Set<string>([...(change.applied ?? []), ...(change.discarded ?? []), ...(change.reverted ?? [])]);
+    const settled = new Set<string>([...(change.applied ?? []), ...(change.discarded ?? []),
+      ...(change.reverted ?? []), ...(change.superseded ?? [])]);
     if (!settled.size) return;
     const session = this.sessionStore.getSessionById(sessionId);
     if (!session) return;
@@ -8741,14 +8777,18 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       const pendingDraftEditIds = repairLoop.pendingDraftEditIds.filter((id) => !settled.has(id));
       const abandoned = (change.discarded ?? []).some((id) => repairLoop.pendingDraftEditIds.includes(id))
         || (change.reverted ?? []).some((id) => repairLoop.pendingDraftEditIds.includes(id));
+      // Only a real write can make a waiting repair ready. An id cleared because
+      // its draft was replaced proves nothing reached the disk, so the recorded
+      // status stands instead of claiming validation may run; the replacement
+      // draft carries its own id and its own boundary.
+      const advancedByApply = (change.applied ?? []).some((id) => repairLoop.pendingDraftEditIds.includes(id));
       const next: RepairLoopState = abandoned
         ? { ...repairLoop, pendingDraftEditIds, status: 'blocked', stopReason: 'repair_discarded' }
-        : {
-            ...repairLoop,
-            pendingDraftEditIds,
-            status: pendingDraftEditIds.length ? 'waiting_for_apply' : 'ready_for_validation',
-            stopReason: pendingDraftEditIds.length ? 'waiting_for_apply' : undefined
-          };
+        : pendingDraftEditIds.length
+          ? { ...repairLoop, pendingDraftEditIds, status: 'waiting_for_apply', stopReason: 'waiting_for_apply' }
+          : advancedByApply
+            ? { ...repairLoop, pendingDraftEditIds, status: 'ready_for_validation', stopReason: undefined }
+            : { ...repairLoop, pendingDraftEditIds };
       this.repairLoopsBySession.set(sessionId, next);
       session.repairLoop = next;
       changed = true;

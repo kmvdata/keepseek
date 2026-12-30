@@ -169,7 +169,10 @@ export class SafeFileEditor {
       checkpoint.operation = 'apply';
       checkpoint.applyingAt = new Date().toISOString();
       await journal?.persist(checkpoint);
-      if (await this.classifyCheckpoint(checkpoint) !== 'base') {
+      // Intent is `base`: the bytes on disk must still be the draft's base.
+      // A no-op checkpoint matches both identities, and for an apply that
+      // has not started yet the answer is unambiguously `base`.
+      if (await this.classifyCheckpoint(checkpoint, 'base') !== 'base') {
         throw new Error(this.t('cannotApplyChangedDraftTarget', { label: edit.label }));
       }
       await this.assertCommonPreconditions(uri, edit, approval);
@@ -201,7 +204,9 @@ export class SafeFileEditor {
   public async revertCheckpoint(checkpoint: ChangeCheckpoint, journal?: ChangeCheckpointJournal, skillScaffold = false): Promise<ChangeCheckpoint> {
     const uri = vscode.Uri.parse(checkpoint.uri);
     await this.assertCheckpointTarget(uri, checkpoint, skillScaffold && !checkpoint.originalExists);
-    const state = await this.classifyCheckpoint(checkpoint);
+    // Intent is `result`: this file must still carry what the apply wrote
+    // before its inverse is written over it.
+    const state = await this.classifyCheckpoint(checkpoint, 'result');
     if (state !== 'result') throw new Error(this.t('cannotRevertChangedAgentFile', { label: checkpoint.label }));
 
     checkpoint.state = 'applying';
@@ -230,7 +235,7 @@ export class SafeFileEditor {
         await vscode.workspace.fs.delete(uri, { recursive: false, useTrash: false });
         await this.closeOpenTabs(uri);
       }
-      const reverted = await this.classifyCheckpoint(checkpoint);
+      const reverted = await this.classifyCheckpoint(checkpoint, 'base');
       if (reverted !== 'base') throw new Error('Revert read-back hash verification failed.');
       checkpoint.state = 'reverted';
       checkpoint.revertedAt = new Date().toISOString();
@@ -243,8 +248,19 @@ export class SafeFileEditor {
     }
   }
 
-  /** Reconcile prepared/applying journals after restart without replaying a mutation. */
-  public async classifyCheckpoint(checkpoint: ChangeCheckpoint): Promise<'base' | 'result' | 'unknown'> {
+  /**
+   * Reconcile prepared/applying journals after restart without replaying a mutation.
+   *
+   * A checkpoint recorded before no-op patches were refused at creation can
+   * carry byte-identical base and result identities. Content cannot distinguish
+   * those two states, so the caller states which one it is asking about; with
+   * no intent the answer stays `unknown` and the caller refuses instead of
+   * guessing `result` for a file nobody touched.
+   */
+  public async classifyCheckpoint(
+    checkpoint: ChangeCheckpoint,
+    sameContent: 'base' | 'result' | 'unknown' = 'unknown'
+  ): Promise<'base' | 'result' | 'unknown'> {
     if (checkpoint.version !== 2 || checkpoint.hashMode !== 'utf8_bytes'
       || !['full_text_v1', 'text_patch_v1', 'delete_v1', 'move_v1'].includes(checkpoint.draftKind)
       || checkpoint.originalExists && !validCheckpointIdentity(checkpoint.originalTextHash, checkpoint.originalSizeBytes)
@@ -266,10 +282,16 @@ export class SafeFileEditor {
     if (current.exists) {
       const currentHash = current.identity?.sha256;
       const currentSize = current.identity?.sizeBytes;
-      if (checkpoint.appliedExists && currentHash === checkpoint.appliedTextHash
-        && checkpoint.appliedSizeBytes === currentSize) return 'result';
-      if (checkpoint.originalExists && currentHash === checkpoint.originalTextHash
-        && checkpoint.originalSizeBytes === currentSize) return 'base';
+      const matchesApplied = checkpoint.appliedExists && currentHash === checkpoint.appliedTextHash
+        && checkpoint.appliedSizeBytes === currentSize;
+      const matchesOriginal = checkpoint.originalExists && currentHash === checkpoint.originalTextHash
+        && checkpoint.originalSizeBytes === currentSize;
+      // Identity alone cannot settle a checkpoint whose base and result are the
+      // same bytes: it matches both. Defer to the caller's intent, or answer
+      // `unknown` so the caller refuses rather than reading it as `result`.
+      if (matchesApplied && matchesOriginal) return sameContent;
+      if (matchesApplied) return 'result';
+      if (matchesOriginal) return 'base';
     }
     return 'unknown';
   }
@@ -495,7 +517,7 @@ export class SafeFileEditor {
       return;
     }
     if (edit.kind === 'move_v1') {
-      if (await this.classifyCheckpoint(checkpoint) !== 'result') throw new Error('Move verification failed.');
+      if (await this.classifyCheckpoint(checkpoint, 'result') !== 'result') throw new Error('Move verification failed.');
       return;
     }
     const actual = await this.readIdentity(vscode.Uri.parse(edit.uri));

@@ -130,6 +130,9 @@ export class ChangeSetStore {
   /** Last refusal to acquire the project write lease, for diagnostics. */
   private writeLeaseRefusal: AcquireFailReason | undefined;
   private onWriteLeaseRefused?: (sessionId: string, outcome: { reason: AcquireFailReason; holderSessionId?: string }) => void;
+  /** Reports drafts that just became terminal by replacement, so the host can
+   * drop them from its pending bookkeeping in the same turn. */
+  private onDraftSuperseded?: (sessionId: string, editIds: readonly string[], supersedingEditId: string) => void;
   private readonly historyInvalidations = new Map<string, HistoryTruncationScope[]>();
   private initialized = false;
 
@@ -162,6 +165,7 @@ export class ChangeSetStore {
         this.storageIndex = await this.reconcileShardedIndex(shardedIndex);
         await this.loadSession(this.sessionStore.activeSessionId || this.sessionStore.getActiveSession().id);
         await this.reconcileInterruptedFiles();
+        this.resolveDuplicateDraftRegistrations();
         this.supersedeStaleDrafts();
         this.scheduleArtifactGarbageCollection();
         return;
@@ -245,6 +249,7 @@ export class ChangeSetStore {
       if (result.changed) {
         this.schedulePersist(existing.sessionId || changeSet.sessionId);
       }
+      this.resolveDuplicateDraftRegistrations(existing.sessionId);
       this.supersedeStaleDrafts(existing.sessionId);
       return cloneChangeSet(existing);
     }
@@ -262,6 +267,7 @@ export class ChangeSetStore {
       fileCount: registered.fileCount,
       operationSummary: registered.operationSummary
     });
+    this.resolveDuplicateDraftRegistrations(registered.sessionId);
     this.supersedeStaleDrafts(registered.sessionId);
     this.schedulePersist(registered.sessionId);
     return hasActiveHistory(registered) ? cloneChangeSet(registered) : undefined;
@@ -369,6 +375,29 @@ export class ChangeSetStore {
     );
   }
 
+  /**
+   * Drafts this session holds that became terminal without being written.
+   *
+   * A replaced draft is neither applicable nor a failed apply, so a host pending
+   * list that still names its id would wait forever for work that can never be
+   * attempted again. The store only answers which ids are in that state; the
+   * host retires them from the durable records it owns.
+   */
+  public getSupersededEditIds(sessionId: string): string[] {
+    // Both stores are consulted: as soon as every file of a ChangeSet is
+    // terminal, `compactTerminalChangeSet()` moves it out of the runtime map
+    // into the compacted history, and a replaced draft lives in exactly that
+    // state. Scanning only the runtime map would lose every retired id.
+    return [
+      ...Array.from(this.changeSets.values()),
+      ...Array.from(this.historicalChangeSets.values())
+    ]
+      .filter((changeSet) => changeSet.sessionId === sessionId && hasActiveHistory(changeSet))
+      .flatMap((changeSet) => changeSet.files
+        .filter((file) => file.status === 'superseded')
+        .map((file) => file.id));
+  }
+
   /** Whether this session's stored drafts are already visible in memory. */
   public isSessionLoaded(sessionId: string): boolean {
     return this.loadedSessionIds.has(sessionId);
@@ -420,6 +449,7 @@ export class ChangeSetStore {
     }
     this.loadedSessionIds.add(sessionId);
     await this.reconcileInterruptedFiles(sessionId);
+    this.resolveDuplicateDraftRegistrations(sessionId);
     this.supersedeStaleDrafts(sessionId);
     // The shards just loaded are the comparison basis for later writes.
     this.seedRecordDigests();
@@ -803,6 +833,19 @@ export class ChangeSetStore {
     handler: (sessionId: string, outcome: { reason: AcquireFailReason; holderSessionId?: string }) => void
   ): void {
     this.onWriteLeaseRefused = handler;
+  }
+
+  /**
+   * Report drafts that became terminal without being applied or discarded.
+   *
+   * A superseded sibling is neither applicable nor written, so a host that kept
+   * its id in a pending list would wait forever for a draft that can never be
+   * attempted again. The handler lets the host retire those ids as they happen.
+   */
+  public setDraftSupersededHandler(
+    handler: (sessionId: string, editIds: readonly string[], supersedingEditId: string) => void
+  ): void {
+    this.onDraftSuperseded = handler;
   }
 
   /** Last refusal reason, for diagnostics. */
@@ -1274,10 +1317,59 @@ export class ChangeSetStore {
   }
 
   /**
+   * Invariant: one applicable DraftEdit per session, URI and base identity.
+   *
+   * A logical task spans several runs — a continuation, a repair round, a
+   * conflict rebuild, a checkpoint re-registration after recovery — and each run
+   * mints its own DraftEdit ids. The same file can therefore arrive again on the
+   * same base. Keeping both left two cards where only one could ever reach the
+   * disk, and the loser was then destroyed after the fact with no path back. The
+   * newcomer is the newer intent for that base, so it wins here and the
+   * incumbent becomes terminal immediately, with the reason recorded.
+   */
+  private resolveDuplicateDraftRegistrations(sessionId?: string): boolean {
+    const groups = new Map<string, Array<{ changeSet: ChangeSet; file: ChangeSetFile }>>();
+    for (const changeSet of this.changeSets.values()) {
+      if (!hasActiveHistory(changeSet)) continue;
+      if (sessionId && changeSet.sessionId !== sessionId) continue;
+      for (const file of changeSet.files) {
+        if (!isApplicable(file) || this.activeEditOperations.has(file.id)) continue;
+        const key = draftSiblingKey(changeSet.sessionId, file);
+        if (!key) continue;
+        const entries = groups.get(key) ?? [];
+        entries.push({ changeSet, file });
+        groups.set(key, entries);
+      }
+    }
+
+    const changed = new Map<ChangeSet, Array<{ editId: string; supersedingEditId: string }>>();
+    for (const entries of groups.values()) {
+      if (entries.length < 2) continue;
+      const ordered = [...entries].sort((left, right) => (
+        compareDraftRegistration(left.changeSet, right.changeSet)
+      ));
+      const winner = ordered[ordered.length - 1];
+      for (const entry of ordered.slice(0, -1)) {
+        entry.file.status = 'superseded';
+        entry.file.error = this.t('changeFileSupersededByNewerReason');
+        const list = changed.get(entry.changeSet) ?? [];
+        list.push({ editId: entry.file.id, supersedingEditId: winner.file.id });
+        changed.set(entry.changeSet, list);
+      }
+    }
+    return this.completeSupersededDrafts(changed, sessionId);
+  }
+
+  /**
    * Two drafts for the same URI and the same base identity are alternatives,
    * not sequential edits. Once either one is applied, every still-applicable
    * sibling is guaranteed to fail its baseline check and must stop presenting
    * an Apply action.
+   *
+   * A sibling is only an alternative while its own base is still the base the
+   * applied draft started from *and* it was registered no later than that
+   * apply. A draft prepared after the write is a follow-up on the new content —
+   * merely landing on a previously seen hash does not make it stale.
    */
   private supersedeStaleDrafts(sessionId?: string): boolean {
     const applied = Array.from(this.changeSets.values())
@@ -1296,7 +1388,8 @@ export class ChangeSetStore {
         if (!isApplicable(file) || this.activeEditOperations.has(file.id)) continue;
         const winner = applied.find((candidate) => candidate.changeSet.sessionId === changeSet.sessionId
           && candidate.file.id !== file.id
-          && sharesDraftBase(candidate.file, file));
+          && sharesDraftBase(candidate.file, file)
+          && draftRegisteredAt(changeSet) <= appliedAtOf(this.checkpoints, candidate));
         if (!winner) continue;
         file.status = 'superseded';
         file.error = this.t('changeFileSupersededReason');
@@ -1305,7 +1398,15 @@ export class ChangeSetStore {
         changed.set(changeSet, entries);
       }
     }
+    return this.completeSupersededDrafts(changed, sessionId);
+  }
 
+  /** Turn one batch of replacement decisions into status, audit and a durable write. */
+  private completeSupersededDrafts(
+    changed: Map<ChangeSet, Array<{ editId: string; supersedingEditId: string }>>,
+    sessionId?: string
+  ): boolean {
+    const sessionIds = new Set<string>();
     for (const [changeSet, entries] of changed) {
       this.updateChangeSetStatus(changeSet);
       this.recordTrace(changeSet, {
@@ -1314,9 +1415,15 @@ export class ChangeSetStore {
         files: entries
       });
       this.compactTerminalChangeSet(changeSet);
+      if (changeSet.sessionId) sessionIds.add(changeSet.sessionId);
+      this.onDraftSuperseded?.(changeSet.sessionId, entries.map((entry) => entry.editId),
+        entries[entries.length - 1].supersedingEditId);
     }
-    if (changed.size) this.schedulePersist(sessionId);
-    return changed.size > 0;
+    if (!changed.size) return false;
+    if (sessionId) this.schedulePersist(sessionId);
+    else if (sessionIds.size) for (const id of sessionIds) this.schedulePersist(id);
+    else this.schedulePersist();
+    return true;
   }
 
   private findEdit(editId: string): { changeSet: ChangeSet; edit: ChangeSetFile } | undefined {
@@ -1909,6 +2016,47 @@ function sharesDraftBase(applied: ChangeSetFile, pending: ChangeSetFile): boolea
     return appliedBase.sha256 === pendingBase.sha256;
   }
   return applied.action === 'create' && pending.action === 'create' && !appliedBase && !pendingBase;
+}
+
+/**
+ * Identity two drafts must share to be alternatives of each other: the same
+ * session (isolation is never relaxed), the same target, and the same base
+ * content. A draft with no comparable base is never grouped, because nothing
+ * proves it started from the content another draft saw.
+ */
+function draftSiblingKey(sessionId: string, file: ChangeSetFile): string | undefined {
+  if (!sessionId) return undefined;
+  const base = getDraftEditBase(file);
+  const identity = base?.sha256 ?? (file.action === 'create' ? 'create' : undefined);
+  if (!identity) return undefined;
+  return `${sessionId}\u0000${file.uri}\u0000${identity}`;
+}
+
+/** Registration order of every draft in one ChangeSet. */
+function draftRegisteredAt(changeSet: ChangeSet): string {
+  return changeSet.createdAt || changeSet.updatedAt;
+}
+
+/**
+ * Registration order for two sibling ChangeSets.
+ *
+ * The timestamps decide it, and an exact tie (two drafts prepared in the same
+ * millisecond) is left to the caller's stable sort: the candidates arrive in
+ * registration order, so the newcomer still wins instead of a random id
+ * comparison flipping which sibling the user is about to apply.
+ */
+function compareDraftRegistration(left: ChangeSet, right: ChangeSet): number {
+  return draftRegisteredAt(left).localeCompare(draftRegisteredAt(right))
+    || left.updatedAt.localeCompare(right.updatedAt);
+}
+
+/** When an applied draft reached the disk, for the sibling ordering guard. */
+function appliedAtOf(
+  checkpoints: ReadonlyMap<string, ChangeCheckpoint>,
+  candidate: { changeSet: ChangeSet; file: ChangeSetFile }
+): string {
+  const checkpoint = candidate.file.checkpointId ? checkpoints.get(candidate.file.checkpointId) : undefined;
+  return checkpoint?.appliedAt ?? candidate.changeSet.updatedAt;
 }
 
 function isRevertible(file: ChangeSetFile): boolean {

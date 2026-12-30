@@ -19,6 +19,7 @@ export type TextPatchErrorCode =
   | 'base_mismatch'
   | 'hunk_mismatch'
   | 'result_mismatch'
+  | 'no_change'
   | 'patch_limit';
 
 export class TextPatchError extends Error {
@@ -171,6 +172,13 @@ export function prepareTextPatch(input: {
     const newBytes = Buffer.from(encoder.encode(replacement));
     if (oldBytes.byteLength > input.limits.maxInlineBytes || newBytes.byteLength > input.limits.maxInlineBytes) {
       throw new TextPatchError('patch_limit', `One patch hunk exceeds the ${input.limits.maxInlineBytes}-byte inline hunk limit.`);
+    }
+    // A hunk that rewrites its range with the bytes already there produces a
+    // patch whose base and result identities are byte-identical. Such a DraftEdit
+    // can never be told apart from an untouched file at apply time, so it is
+    // refused here where the model can still correct the request.
+    if (oldBytes.byteLength === newBytes.byteLength && equalBytes(oldBytes, newBytes)) {
+      throw new TextPatchError('no_change', 'Patch hunk would not change any byte; a no-op patch is not a valid DraftEdit.');
     }
     return createHunk(base, startByte, endByte, oldBytes, newBytes);
   }).sort(compareHunks);
