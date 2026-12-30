@@ -995,6 +995,13 @@ export interface HistorySummary {
   sourceId?: string;
   provider?: string;
   version: number;
+  /**
+   * Which producer wrote this summary. A runtime context-epoch record covers the
+   * history a rollover replaced with its seed; it keeps the historical bytes for
+   * token accounting but is never fed back as narrative to a later summary
+   * request. Absent for ordinary session-level summaries (older data included).
+   */
+  origin?: 'epoch_compaction';
   /** Host-only source proof for safely retaining a summary after a suffix edit. */
   provenance?: {
     version: 1;
@@ -1003,16 +1010,43 @@ export interface HistorySummary {
   };
 }
 
+/**
+ * Persisted compaction accounting for one session. Only successful compactions
+ * are counted; a failure keeps `lastFailureReason` and never increments these
+ * totals. `beforeTokens`/`afterTokens` describe the whole request projection at
+ * each compaction, so `netReleasedTokens` is the real reduction the meter shows.
+ */
+export interface ContextCompressionStats {
+  version: 1;
+  /** Successful session-level `HistoryCompressor` summary refreshes. */
+  summaryCount: number;
+  /** Successful runtime Context Epoch compactions (`rolloverEpoch`). */
+  epochCount: number;
+  beforeTokens: number;
+  afterTokens: number;
+  netReleasedTokens: number;
+  /** Last counted epoch rollover index; one rollover can never count twice. */
+  lastEpochIndex?: number;
+}
+
 export interface ContextCompressionState {
   version: number;
   summaries: HistorySummary[];
   protectedMessageIds: string[];
   lastCompressedAt?: string;
   lastFailureReason?: string;
+  /**
+   * The compaction threshold was reached but no compaction ran. Persisted so a
+   * restart still explains a meter that sits above the trigger, instead of
+   * leaving 100% with neither a compaction nor a reason.
+   */
+  lastDeferredReason?: string;
   /** Host-derived lifecycle; missing lifecycle facts retain conservative protection. */
   protectionState?: { version: 1; pendingMessageIds: string[]; settledMessageIds: string[]; settledFacts?: HistoryWorkFact[] };
   lastCompression?: { version: 1; fingerprint: string; beforeTokens: number; afterTokens: number;
     netReleasedTokens: number; durationMs: number; protectedCount: number; compressibleCount: number; costKnown: boolean };
+  /** Cumulative session compaction totals. Missing on older sessions. */
+  stats?: ContextCompressionStats;
 }
 
 /** Host facts for projection only. They never authorize or replay an action. */

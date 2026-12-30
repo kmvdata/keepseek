@@ -93,6 +93,12 @@ export interface ContextEpochState {
    */
   retainedMessageIds?: string[];
   /**
+   * History message ids the last rollover replaced with its seed. Host-only: it
+   * lets the session record which bytes were compacted, so the context meter
+   * follows the post-compaction projection instead of the accumulated history.
+   */
+  compactedMessageIds?: string[];
+  /**
    * The retained floor is larger than the full output target. In this state the
    * run must keep using the dynamically reduced output cap and only roll over
    * again when even the minimum evidence envelope cannot fit.
@@ -435,6 +441,9 @@ export function validEpochProgressState(epoch: ContextEpochState): boolean {
     && (epoch.retainedMessageIds === undefined || (Array.isArray(epoch.retainedMessageIds)
       && epoch.retainedMessageIds.length <= 100_000
       && epoch.retainedMessageIds.every((id) => typeof id === 'string' && id.length > 0)))
+    && (epoch.compactedMessageIds === undefined || (Array.isArray(epoch.compactedMessageIds)
+      && epoch.compactedMessageIds.length <= 100_000
+      && epoch.compactedMessageIds.every((id) => typeof id === 'string' && id.length > 0)))
     && (epoch.capacityConstrained === undefined || typeof epoch.capacityConstrained === 'boolean')
     && (epoch.commandRecoveryDsmlResultHashes === undefined || (Array.isArray(epoch.commandRecoveryDsmlResultHashes)
       && epoch.commandRecoveryDsmlResultHashes.length <= 4_096

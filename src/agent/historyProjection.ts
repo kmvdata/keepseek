@@ -72,7 +72,6 @@ export function buildHistoryProjection(input: HistoryProjectionInput): HistoryPr
   const protectedMessageIds = selectProtectedMessageIds(agentHistory, input.contextCompression);
   const summaries = getUsableSummaries(input.contextCompression);
   const coveredMessageIds = new Set(summaries.flatMap((summary) => summary.coveredMessageIds));
-
   // Cache-first projection: selected messages are append-only. A message enters the
   // projection when it is created and leaves only when a summary refresh covers it —
   // a deliberately low-frequency cache-invalidation point. Sliding a recent-turn
