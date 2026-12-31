@@ -223,6 +223,7 @@ import {
 } from '../agent/usageLedger';
 import { UsageLedgerStore } from '../agent/usageLedgerStore';
 import { applyReferenceCostView, buildReferenceCostView, ReferenceCostIndex } from '../agent/usageReferenceCosts';
+import { GlobalUsageTelemetryService, normalizeUsageTelemetryRange } from '../agent/globalUsageStats';
 import {
   addSubagentHandoffEstimate,
   createUsageDetailsViewModel,
@@ -1522,6 +1523,9 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   }>();
   private readonly contextFileFingerprints = new WeakMap<ContextFile, string>();
   private readonly usageLedgerStore: UsageLedgerStore;
+  private readonly globalUsageTelemetry: GlobalUsageTelemetryService;
+  private pendingUsageTelemetryRequest = false;
+  private webviewScriptReady = false;
   private readonly usageLedgerFlushes = new Map<string, Promise<void>>();
   private readonly subagentUsageRecoveries = new Map<string, Promise<void>>();
   private readonly subagentRecoveryIncomplete = new Set<string>();
@@ -1567,6 +1571,14 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       onSettled: () => this.flushSessionTitleCompletions()
     });
     this.usageLedgerStore = new UsageLedgerStore(this.globalStorageUri);
+    this.globalUsageTelemetry = new GlobalUsageTelemetryService({
+      listWorkspaces: () => this.sessionStore.getAllWorkspaceSummaries(),
+      listWorkspaceSessions: (workspaceKey) => this.sessionStore.getWorkspaceSessionSummaries(workspaceKey),
+      readSessionLedger: async (sessionId) => {
+        const page = await this.usageLedgerStore.readAll(sessionId);
+        return { records: page.records, incomplete: page.incomplete, damagedBucketCount: page.damagedBucketCount };
+      }
+    }, { concurrency: 4 });
     // Constructed in the constructor body, not as a field initializer: an ES2022
     // field initializer runs before the parameter properties are assigned, so
     // this.globalStorageUri would still be undefined there.
@@ -1833,12 +1845,24 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     webviewView.onDidDispose(() => {
       this.views.delete(webviewView);
       this.historyCleanup?.invalidate(webviewId);
+      if (!this.views.size) this.webviewScriptReady = false;
       // A hidden Webview does not cancel host work or a precise pending request.
     });
   }
 
   public async reveal(): Promise<void> {
     await focusView(CHAT_CONTAINER_ID, CHAT_VIEW_TYPE);
+  }
+
+  /** Command entry: reveal the sidebar, then ask the webview to open the panel. */
+  public async openUsageTelemetry(): Promise<void> {
+    await this.reveal();
+    if (this.views.size && this.webviewScriptReady) {
+      this.pendingUsageTelemetryRequest = false;
+      this.postToWebview({ type: 'showUsageTelemetryDialog' });
+      return;
+    }
+    this.pendingUsageTelemetryRequest = true;
   }
 
   public async addCurrentFileToContext(): Promise<void> {
@@ -2975,7 +2999,12 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     }
     switch (message.type) {
       case 'ready':
+        this.webviewScriptReady = true;
         this.historyCleanup?.invalidate(webviewId);
+        if (this.pendingUsageTelemetryRequest) {
+          this.pendingUsageTelemetryRequest = false;
+          this.postToWebview({ type: 'showUsageTelemetryDialog' });
+        }
         this.startupTrace?.mark('webview-ready');
         for (const [sessionId, requestId] of this.manualSessionTitleRequests) {
           this.postToWebview({ type: 'sessionTitleRegeneration', sessionId, requestId, running: true, restored: true });
@@ -3112,6 +3141,9 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         return;
       case 'listOtherWorkspaces':
         await this.postOtherWorkspaces();
+        return;
+      case 'getUsageTelemetry':
+        await this.postUsageTelemetry(message.requestId, message.range, message.refresh === true);
         return;
       case 'loadOtherWorkspaceSessions':
         await this.postOtherWorkspaceSessions(message.workspaceKey);
@@ -5217,6 +5249,19 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     } finally {
       this.interactions.finish(operation);
       this.publishSessionChanged();
+    }
+  }
+
+  /** Read-only cross-project aggregation; never writes and never takes a write lease. */
+  private async postUsageTelemetry(requestId: string, range: string, refresh: boolean): Promise<void> {
+    if (!requestId) return;
+    try {
+      const data = await this.globalUsageTelemetry.collect(normalizeUsageTelemetryRange(range), { refresh });
+      if (!this.views.size) return;
+      this.postToWebview({ type: 'usageTelemetry', requestId, data });
+    } catch (error) {
+      if (!this.views.size) return;
+      this.postToWebview({ type: 'usageTelemetry', requestId, error: getErrorMessage(error) });
     }
   }
 

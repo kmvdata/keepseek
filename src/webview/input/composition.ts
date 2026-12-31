@@ -22,6 +22,7 @@ import * as accountSettingsScript from './dialogs/accountSettings/script';
 import * as accountSettingsRender from './dialogs/accountSettings/render';
 import * as historySettingsScript from './dialogs/historySettings/script';
 import * as aboutScript from './dialogs/about/script';
+import * as usageTelemetryScript from './dialogs/usageTelemetry/script';
 import * as createSkillScript from './dialogs/createSkill/script';
 import * as skillRequirementScript from './skillRequirement/script';
 import * as composerTemplate from './composer/template';
@@ -32,6 +33,7 @@ import * as backgroundRunTemplate from './dialogs/backgroundRun/template';
 import * as accountSettingsTemplate from './dialogs/accountSettings/template';
 import * as historySettingsTemplate from './dialogs/historySettings/template';
 import * as aboutTemplate from './dialogs/about/template';
+import * as usageTelemetryTemplate from './dialogs/usageTelemetry/template';
 import * as createSkillTemplate from './dialogs/createSkill/template';
 import * as composerStyles from './composer/styles';
 import * as editorStyles from './composer/editorStyles';
@@ -43,6 +45,7 @@ import * as subagentProgressStyles from './usage/subagentProgressStyles';
 import * as dialogStyles from './dialogs/sharedStyles';
 import * as accountSettingsStyles from './dialogs/accountSettings/styles';
 import * as aboutStyles from './dialogs/about/styles';
+import * as usageTelemetryStyles from './dialogs/usageTelemetry/styles';
 import * as createSkillStyles from './dialogs/createSkill/styles';
 import * as skillRequirementStyles from './skillRequirement/styles';
 
@@ -125,11 +128,13 @@ export const INPUT_SCRIPT_FRAGMENTS = [
   accountSettingsScript.accountSettingsDeclarationFragment,
   historySettingsScript.historySettingsDeclarationFragment,
   aboutScript.aboutDeclarationFragment,
+  usageTelemetryScript.usageTelemetryDeclarationFragment,
   createSkillScript.createSkillDeclarationFragment,
   skillRequirementScript.skillRequirementDeclarationFragment,
   accountSettingsScript.accountSettingsButtonsFragment,
   historySettingsScript.historySettingsButtonsFragment,
   aboutScript.aboutButtonFragment,
+  usageTelemetryScript.usageTelemetryButtonsFragment,
   createSkillScript.createSkillButtonsFragment,
   accountSettingsScript.accountSettingsStateFragment,
   historySettingsScript.historySettingsStateFragment,
@@ -138,10 +143,12 @@ export const INPUT_SCRIPT_FRAGMENTS = [
   accountSettingsScript.accountSettingsOpenFragment,
   historySettingsScript.historySettingsOpenFragment,
   aboutScript.aboutOpenFragment,
+  usageTelemetryScript.usageTelemetryOpenFragment,
   createSkillScript.createSkillOpenFragment,
   accountSettingsScript.accountSettingsCloseFragment,
   historySettingsScript.historySettingsCloseFragment,
   aboutScript.aboutCloseFragment,
+  usageTelemetryScript.usageTelemetryCloseFragment,
   createSkillScript.createSkillImplementationFragment,
   accountSettingsScript.accountSettingsBindingsFragment,
   historySettingsScript.historySettingsCleanupBindingFragment,
@@ -154,6 +161,8 @@ export const INPUT_SCRIPT_FRAGMENTS = [
   accountSettingsScript.accountSettingsOverlayBindingsFragment,
   historySettingsScript.historySettingsOverlayBindingsFragment,
   aboutScript.aboutOverlayBindingsFragment,
+  usageTelemetryScript.usageTelemetryBindingsFragment,
+  usageTelemetryScript.usageTelemetryOverlayBindingsFragment,
   createSkillScript.createSkillOverlayBindingsFragment,
   skillRequirementScript.skillRequirementImplementationFragment,
   dragDrop.dragDropBindingsFragment,
@@ -180,6 +189,7 @@ export const INPUT_STYLE_FRAGMENTS = [
   accountSettingsStyles.accountSettingsStatusStylesFragment,
   accountSettingsStyles.accountSettingsStylesFragment,
   aboutStyles.aboutStylesFragment,
+  usageTelemetryStyles.usageTelemetryStylesFragment,
   dialogStyles.dialogFieldStylesFragment,
   accountSettingsStyles.accountSettingsSecretStylesFragment,
   dialogStyles.dialogFooterStylesFragment,
@@ -198,6 +208,7 @@ export const INPUT_TEMPLATE_FRAGMENTS = [
   accountSettingsTemplate.accountSettingsTemplateFragment,
   historySettingsTemplate.historySettingsTemplateFragment,
   aboutTemplate.aboutTemplateFragment,
+  usageTelemetryTemplate.usageTelemetryTemplateFragment,
   createSkillTemplate.createSkillTemplateFragment
 ] as const satisfies readonly WebviewFragment[];
 

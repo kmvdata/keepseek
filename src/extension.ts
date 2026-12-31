@@ -136,6 +136,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       vscode.window.showInformationMessage([formatReport(result), note].filter(Boolean).join('\n'));
     }),
     vscode.commands.registerCommand('keepseek.openChat', () => provider.reveal()),
+    vscode.commands.registerCommand('keepseek.openUsageTelemetry', () => provider.openUsageTelemetry()),
     vscode.commands.registerCommand('keepseek.addCurrentFileToContext', () => provider.addCurrentFileToContext()),
     vscode.commands.registerCommand('keepseek.pickWorkspaceFilesToContext', () => provider.pickWorkspaceFilesToContext()),
     vscode.commands.registerCommand('keepseek.pickExternalFilesToContext', () => provider.pickExternalFilesToContext()),

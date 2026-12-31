@@ -186,6 +186,8 @@ export const composerPublicApiFragment: WebviewFragment = {
         showHistorySettingsDialog: showHistorySettingsDialog,
         onHistoryCleanupMessage: onHistoryCleanupMessage,
         showAboutDialog: showAboutDialog,
+        showUsageTelemetryDialog: showUsageTelemetryDialog,
+        onUsageTelemetryMessage: onUsageTelemetryMessage,
         onSkillDraftCreated: onSkillDraftCreated,
         onSkillSubmissionResult: onCreateSkillSubmissionResult,
         showStatus: setComposerStatus,

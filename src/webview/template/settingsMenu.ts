@@ -69,6 +69,12 @@ export function createSettingsMenuFragment(versionLabel: string): WebviewTemplat
           </button>
         </div>
       </div>
+      <button id="settingsUsageTelemetryMenuItem" type="button" class="command-row settings-menu-row">
+        <span class="command-row-main">
+          <span class="command-row-title" data-i18n="settingsUsageTelemetryTitle">用量遥测台</span>
+          <span class="command-row-description" data-i18n="settingsUsageTelemetryDescription">跨项目、跨会话的模型与用量统计</span>
+        </span>
+      </button>
       <button id="settingsAboutMenuItem" type="button" class="command-row settings-menu-row settings-about-menu-row">
         <span class="command-row-main">
           <span class="command-row-title" data-i18n="settingsAboutTitle">关于</span>

@@ -660,6 +660,7 @@ export function getScript(): string {
     let pendingModelRequestTimeoutSeconds = null;
     let pendingModelRequestTimeoutFocus = false;
     const settingsAboutMenuItem = document.getElementById('settingsAboutMenuItem');
+    const settingsUsageTelemetryMenuItem = document.getElementById('settingsUsageTelemetryMenuItem');
     const settingsAboutVersionValue = document.getElementById('settingsAboutVersionValue');
     const settingsDebugMenuItem = document.getElementById('settingsDebugMenuItem');
     const settingsDebugValue = document.getElementById('settingsDebugValue');
@@ -1296,6 +1297,17 @@ ${conversationsStateFragment.source}
       });
     }
 
+    if (settingsUsageTelemetryMenuItem) {
+      settingsUsageTelemetryMenuItem.addEventListener('click', function(event) {
+        event.preventDefault();
+        event.stopPropagation();
+        closeSettingsMenu();
+        if (window.keepseekInputControls && window.keepseekInputControls.showUsageTelemetryDialog) {
+          window.keepseekInputControls.showUsageTelemetryDialog();
+        }
+      });
+    }
+
     if (settingsAboutMenuItem) {
       settingsAboutMenuItem.addEventListener('click', function(event) {
         event.preventDefault();
@@ -1642,6 +1654,14 @@ ${conversationsMenuBindingsFragment.source}
       } else if (message.type === 'showSettingsDialog') {
         if (window.keepseekInputControls && window.keepseekInputControls.showSettingsDialog) {
           window.keepseekInputControls.showSettingsDialog(message);
+        }
+      } else if (message.type === 'showUsageTelemetryDialog') {
+        if (window.keepseekInputControls && window.keepseekInputControls.showUsageTelemetryDialog) {
+          window.keepseekInputControls.showUsageTelemetryDialog();
+        }
+      } else if (message.type === 'usageTelemetry') {
+        if (window.keepseekInputControls && window.keepseekInputControls.onUsageTelemetryMessage) {
+          window.keepseekInputControls.onUsageTelemetryMessage(message);
         }
       } else if (message.type === 'showHistorySettingsDialog') {
         if (window.keepseekInputControls && window.keepseekInputControls.showHistorySettingsDialog) {
