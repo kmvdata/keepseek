@@ -424,7 +424,10 @@ export function observeNoProgress(
 }
 
 /** Version 1 extension fields are optional for old checkpoints; malformed new
- * state fails closed so restart cannot erase a loop or fabricate a gain. */
+ * state fails closed so restart cannot erase a loop or fabricate a gain.
+ * `strategyRecoveries` uses the same cap `observeNoProgress` applies to its
+ * budget, and a recovered user turn resets it to 0, so a valid record never
+ * exceeds this bound. */
 export function validEpochProgressState(epoch: ContextEpochState): boolean {
   const progress = epoch.noProgress, compression = epoch.compression;
   return (!progress || (typeof progress.fingerprint === 'string' && Number.isSafeInteger(progress.repeats) && progress.repeats >= 0
@@ -450,6 +453,17 @@ export function validEpochProgressState(epoch: ContextEpochState): boolean {
       && epoch.commandRecoveryDsmlResultHashes.every(hash => typeof hash === 'string' && /^[a-f0-9]{64}$/u.test(hash))));
 }
 
+/** A failed tool result is compared by what failed, never by its whole payload:
+ * the same tool rejecting for the same reason stays one repeated observation,
+ * while another tool or another rejection is new information for the model. */
+function failureProgressFingerprint(toolName: string, record: Record<string, unknown>): string | undefined {
+  if (record.ok !== false) return undefined;
+  const errorType = typeof record.errorType === 'string' && record.errorType ? record.errorType : undefined;
+  if (!errorType) return undefined;
+  const error = typeof record.error === 'string' ? record.error.replace(/\s+/gu, ' ').trim().slice(0, 200) : '';
+  return createHash('sha256').update(stableStringify({ failure: { toolName, errorType, error } })).digest('hex');
+}
+
 /** Information actually delivered, independent of evidence IDs, query spelling
  * and self-reported plan completion. Scope is the enclosing logical task. */
 export function visibleProgressFingerprint(toolName: string, content: string): string | undefined {
@@ -459,6 +473,8 @@ export function visibleProgressFingerprint(toolName: string, content: string): s
   if (value && typeof value === 'object' && !Array.isArray(value)) {
     const record = value as Record<string, unknown>;
     if (record.bodyDelivered === false || record.errorType === 'evidence_capacity_blocked') return undefined;
+    const failure = failureProgressFingerprint(toolName, record);
+    if (failure) return failure;
     if (toolName === 'keepseek_read_subagent_result' && typeof record.content === 'string') {
       if (!record.content || record.ok !== true) return undefined;
       return createHash('sha256').update(stableStringify({

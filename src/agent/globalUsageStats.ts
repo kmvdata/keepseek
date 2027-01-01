@@ -5,6 +5,7 @@ import type {
   WorkspaceSummary
 } from '../shared/types';
 import { calculateCacheHitRate } from './usageStats';
+import { projectReferenceCostRecord } from './usageReferenceCosts';
 
 /**
  * Cross-project, cross-session usage aggregation for the Usage Telemetry panel.
@@ -20,6 +21,11 @@ export type UsageTelemetryRange = 'today' | '7d' | '30d' | '1y';
 
 export const USAGE_TELEMETRY_RANGES: readonly UsageTelemetryRange[] = ['today', '7d', '30d', '1y'];
 export const DEFAULT_USAGE_TELEMETRY_RANGE: UsageTelemetryRange = '7d';
+/** Global throttle: every project and window shares one scan per window. */
+export const USAGE_TELEMETRY_MIN_AGGREGATION_INTERVAL_MS = 60_000;
+export const USAGE_TELEMETRY_SNAPSHOT_VERSION = 1;
+/** Snapshot document version; the snapshot store shares this value. */
+export const USAGE_TELEMETRY_STORE_VERSION = USAGE_TELEMETRY_SNAPSHOT_VERSION;
 
 const HOURS_PER_DAY = 24;
 const HEATMAP_DAYS = 365;
@@ -193,6 +199,31 @@ export interface GlobalUsageTelemetryServiceOptions {
   now?: () => Date;
   /** Bounded per-session ledger read concurrency. */
   concurrency?: number;
+  /** Shared snapshot cache and global one-per-minute throttle; memory-only when omitted. */
+  persistence?: UsageTelemetrySnapshotPersistence;
+}
+
+/** One shared display cache: last aggregated results plus the throttle clock. */
+export interface UsageTelemetryPersistedSnapshot {
+  version: 1;
+  lastAggregatedAt: number;
+  generatedAt: string;
+  ranges: Partial<Record<UsageTelemetryRange, GlobalUsageTelemetry>>;
+}
+
+/** Storage seam so a host or test can replace the shared snapshot document. */
+export interface UsageTelemetrySnapshotPersistence {
+  load(): Promise<UsageTelemetryPersistedSnapshot | undefined>;
+  claim(nowMs: number, options?: { force?: boolean }): Promise<{
+    claimed: boolean;
+    previous?: UsageTelemetryPersistedSnapshot;
+  }>;
+  save(snapshot: UsageTelemetryPersistedSnapshot): Promise<void>;
+}
+
+export interface UsageTelemetryRefreshOutcome {
+  refreshed: boolean;
+  ranges?: Partial<Record<UsageTelemetryRange, GlobalUsageTelemetry>>;
 }
 
 export interface SessionTelemetrySnapshot {
@@ -441,7 +472,6 @@ export function aggregateUsageTelemetry(input: {
       };
       projects.set(session.workspaceKey, project);
     }
-    project.sessionCount = Math.max(project.sessionCount, 0) + 0;
     if (session.failed || session.incomplete || session.damagedBucketCount > 0) project.incomplete = true;
 
     for (const record of session.records) {
@@ -464,6 +494,11 @@ export function aggregateUsageTelemetry(input: {
       if (startedMs < rangeStartMs || startedMs > rangeEndMs) continue;
       const startedAt = new Date(startedMs);
       const dateKey = localDateKey(startedAt);
+      // Display-only projection, identical to the per-session "reference cost":
+      // a record whose source is not official billing is repriced against the
+      // reference price table, so this panel matches what each session already
+      // shows. Never persisted, never billed, never fed to cost budgets.
+      const pricedRecord = projectReferenceCostRecord(record);
 
       providerAttemptCount += 1;
       if (!usage) {
@@ -480,15 +515,15 @@ export function aggregateUsageTelemetry(input: {
 
       activeSessions.add(session.sessionId);
       activeDays.add(dateKey);
-      addUsageRecord(totals, record);
+      addUsageRecord(totals, pricedRecord);
 
       const dayBucket = daily.get(dateKey);
       if (dayBucket) {
-        addUsageRecord(dayBucket.accumulator, record);
+        addUsageRecord(dayBucket.accumulator, pricedRecord);
         if (usage) dayBucket.sessions.add(session.sessionId);
       }
-      addUsageRecord(hourly[startedAt.getHours()]!, record);
-      addUsageRecord(project.accumulator, record);
+      addUsageRecord(hourly[startedAt.getHours()]!, pricedRecord);
+      addUsageRecord(project.accumulator, pricedRecord);
       if (usage) project.activeSessions.add(session.sessionId);
       project.activeDays.add(dateKey);
 
@@ -500,7 +535,7 @@ export function aggregateUsageTelemetry(input: {
         model = { sourceId, modelId, accumulator: createAccumulator() };
         models.set(modelKey, model);
       }
-      addUsageRecord(model.accumulator, record);
+      addUsageRecord(model.accumulator, pricedRecord);
 
       const sourceKey = record.purpose === 'session_title' ? SESSION_TITLE_SOURCE_KEY : record.source;
       let source = sources.get(sourceKey);
@@ -508,7 +543,7 @@ export function aggregateUsageTelemetry(input: {
         source = createAccumulator();
         sources.set(sourceKey, source);
       }
-      addUsageRecord(source, record);
+      addUsageRecord(source, pricedRecord);
     }
   }
 
@@ -810,4 +845,54 @@ export class GlobalUsageTelemetryService {
 
     return { workspaces, sessions, results: new Map() };
   }
+}
+
+/**
+ * Drops damaged or unknown-version cache documents. A rejected document is not
+ * an error: the next scan simply rewrites the file.
+ */
+export function normalizeUsageTelemetryPersistedSnapshot(
+  value: unknown
+): UsageTelemetryPersistedSnapshot | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const record = value as Partial<UsageTelemetryPersistedSnapshot>;
+  if (record.version !== USAGE_TELEMETRY_SNAPSHOT_VERSION) return undefined;
+  if (typeof record.lastAggregatedAt !== 'number' || !Number.isFinite(record.lastAggregatedAt)
+    || record.lastAggregatedAt < 0) return undefined;
+  const stored = record.ranges && typeof record.ranges === 'object' ? record.ranges : {};
+  const ranges: Partial<Record<UsageTelemetryRange, GlobalUsageTelemetry>> = {};
+  for (const range of USAGE_TELEMETRY_RANGES) {
+    const entry = (stored as Partial<Record<UsageTelemetryRange, GlobalUsageTelemetry>>)[range];
+    if (isUsageTelemetryRangeResult(entry, range)) ranges[range] = entry;
+  }
+  return {
+    version: USAGE_TELEMETRY_SNAPSHOT_VERSION,
+    lastAggregatedAt: record.lastAggregatedAt,
+    generatedAt: typeof record.generatedAt === 'string' ? record.generatedAt : '',
+    ranges
+  };
+}
+
+/** A cached range value is usable only when every section the panel reads exists. */
+function isUsageTelemetryRangeResult(
+  value: unknown,
+  range: UsageTelemetryRange
+): value is GlobalUsageTelemetry {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const result = value as Partial<GlobalUsageTelemetry>;
+  const totals = result.totals;
+  return result.range === range
+    && typeof result.generatedAt === 'string'
+    && typeof result.empty === 'boolean'
+    && Boolean(totals) && typeof totals === 'object'
+    && Array.isArray(totals.costByCurrency)
+    && typeof totals.totalTokens === 'number'
+    && Boolean(result.daily) && typeof result.daily === 'object'
+    && Array.isArray(result.daily.points)
+    && Array.isArray(result.hourly)
+    && Boolean(result.heatmap) && typeof result.heatmap === 'object'
+    && Array.isArray(result.heatmap.cells)
+    && Array.isArray(result.models)
+    && Array.isArray(result.projects)
+    && Array.isArray(result.sources);
 }

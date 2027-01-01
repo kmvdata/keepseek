@@ -23,7 +23,8 @@ export type TextPatchErrorCode =
   | 'patch_limit';
 
 export class TextPatchError extends Error {
-  public constructor(public readonly code: TextPatchErrorCode, message: string) {
+  public constructor(public readonly code: TextPatchErrorCode, message: string,
+    public readonly hunkIndex?: number) {
     super(message);
     this.name = 'TextPatchError';
   }
@@ -121,6 +122,8 @@ export function prepareTextPatch(input: {
   edits: readonly TextPatchEditInput[];
   limits: TextPatchLimits;
   normalizeReplacementEol?: boolean;
+  /** Optional path prefix (for example `operations[0].`) naming the rejected hunk. */
+  editLabelPrefix?: string;
 }): TextPatchV1 {
   const { text, encoding } = decodeExactUtf8(input.baseBytes);
   if (!input.edits.length || input.edits.length > input.limits.maxHunks) {
@@ -130,17 +133,23 @@ export function prepareTextPatch(input: {
   const textStartByte = encoding.bom === 'utf8' ? 3 : 0;
   const lineStarts = collectLineStartBytes(base, textStartByte);
   const defaultEol = chooseReplacementEol(encoding, base);
-  const hunks = input.edits.map((edit) => {
+  const labelPrefix = input.editLabelPrefix ?? '';
+  const hunks = input.edits.map((edit, index) => {
+    // Every per-hunk rejection names the entry that must be fixed or removed,
+    // so the model can correct one edit instead of resending the whole batch.
+    const fail = (code: TextPatchErrorCode, message: string): never => {
+      throw new TextPatchError(code, `${labelPrefix}edits[${index}]: ${message}`, index);
+    };
     let startByte: number;
     let endByte: number;
     let replacement: string;
     if ('search' in edit) {
-      if (!edit.search) throw new TextPatchError('missing_match', 'Patch search text cannot be empty. Use insertAt for insertion.');
+      if (!edit.search) fail('missing_match', 'Patch search text cannot be empty. Use insertAt for insertion.');
       const searchBytes = Buffer.from(encoder.encode(edit.search));
       startByte = base.indexOf(searchBytes);
-      if (startByte < 0) throw new TextPatchError('missing_match', 'Patch search text did not match the exact base bytes.');
+      if (startByte < 0) fail('missing_match', 'Patch search text did not match the exact base bytes.');
       if (base.indexOf(searchBytes, startByte + Math.max(1, searchBytes.byteLength)) >= 0) {
-        throw new TextPatchError('ambiguous_match', 'Patch search text is ambiguous because it matched more than once.');
+        fail('ambiguous_match', 'Patch search text is ambiguous because it matched more than once.');
       }
       endByte = startByte + searchBytes.byteLength;
       replacement = edit.replace;
@@ -151,7 +160,7 @@ export function prepareTextPatch(input: {
     } else {
       if (!Number.isSafeInteger(edit.startLine) || !Number.isSafeInteger(edit.endLine)
         || edit.startLine < 1 || edit.endLine < edit.startLine || edit.endLine > lineStarts.length) {
-        throw new TextPatchError('range_out_of_bounds', `Patch line range ${edit.startLine}-${edit.endLine} is outside the base file.`);
+        fail('range_out_of_bounds', `Patch line range ${edit.startLine}-${edit.endLine} is outside the base file.`);
       }
       startByte = lineStarts[edit.startLine - 1];
       endByte = edit.endLine >= lineStarts.length ? base.byteLength : lineStarts[edit.endLine];
@@ -163,22 +172,22 @@ export function prepareTextPatch(input: {
       replacement = replaceLineEndings(replacement, defaultEol);
     }
     if (startByte < textStartByte) {
-      throw new TextPatchError('invalid_grammar', 'Text patches preserve the UTF-8 BOM; use text after the BOM as the exact match.');
+      fail('invalid_grammar', 'Text patches preserve the UTF-8 BOM; use text after the BOM as the exact match.');
     }
     if (replacement && !isReadableTextContent(replacement)) {
-      throw new TextPatchError('binary_text', 'Patch replacement contains binary or unsafe text bytes.');
+      fail('binary_text', 'Patch replacement contains binary or unsafe text bytes.');
     }
     const oldBytes = base.subarray(startByte, endByte);
     const newBytes = Buffer.from(encoder.encode(replacement));
     if (oldBytes.byteLength > input.limits.maxInlineBytes || newBytes.byteLength > input.limits.maxInlineBytes) {
-      throw new TextPatchError('patch_limit', `One patch hunk exceeds the ${input.limits.maxInlineBytes}-byte inline hunk limit.`);
+      fail('patch_limit', `One patch hunk exceeds the ${input.limits.maxInlineBytes}-byte inline hunk limit.`);
     }
     // A hunk that rewrites its range with the bytes already there produces a
     // patch whose base and result identities are byte-identical. Such a DraftEdit
     // can never be told apart from an untouched file at apply time, so it is
     // refused here where the model can still correct the request.
     if (oldBytes.byteLength === newBytes.byteLength && equalBytes(oldBytes, newBytes)) {
-      throw new TextPatchError('no_change', 'Patch hunk would not change any byte; a no-op patch is not a valid DraftEdit.');
+      fail('no_change', 'Patch hunk would not change any byte; a no-op patch is not a valid DraftEdit.');
     }
     return createHunk(base, startByte, endByte, oldBytes, newBytes);
   }).sort(compareHunks);

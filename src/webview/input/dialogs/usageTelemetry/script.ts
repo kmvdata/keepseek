@@ -104,9 +104,12 @@ export const usageTelemetryStateFragment: WebviewFragment = {
         return String(entry.currency || '') + amount;
       }
 
-      function usageTelemetryCostListText(entries) {
-        if (!Array.isArray(entries) || !entries.length) return t('usageTelemetryCostUnknown');
-        return entries.map(usageTelemetryCostText).join(' · ');
+      function usageTelemetryCostListText(entries, requestCount) {
+        if (Array.isArray(entries) && entries.length) return entries.map(usageTelemetryCostText).join(' · ');
+        // A row with no request has no cost to price. Reporting "unknown" here
+        // would suggest billable requests that were never priced.
+        if (!(usageTelemetryNumber(requestCount) > 0)) return t('usageTelemetryNoRequests');
+        return t('usageTelemetryCostUnknown');
       }
 
       function usageTelemetrySourceLabel(key, group) {
@@ -314,7 +317,8 @@ export const usageTelemetryStateFragment: WebviewFragment = {
             usageTelemetryTokens(tokens) + ' · ' + usageTelemetryPercent(share) + ' · '
             + t('usageTelemetryRequestCount', { count: usageTelemetryCount(model.requestCount) })));
           var tail = usageTelemetryNode('div', 'usage-telemetry-row-tail');
-          tail.append(usageTelemetryNode('span', 'usage-telemetry-row-value', usageTelemetryCostListText(model.costByCurrency)));
+          tail.append(usageTelemetryNode('span', 'usage-telemetry-row-value',
+            usageTelemetryCostListText(model.costByCurrency, model.requestCount)));
           tail.append(usageTelemetryNode('span', 'usage-telemetry-row-detail',
             t('usageTelemetryCacheRateShort', { rate: usageTelemetryPercent(model.cacheHitRate) })));
           row.append(swatch, main, tail);
@@ -345,7 +349,7 @@ export const usageTelemetryStateFragment: WebviewFragment = {
           main.append(usageTelemetryNode('span', 'usage-telemetry-row-detail', details.join(' · ')));
           var tail = usageTelemetryNode('div', 'usage-telemetry-row-tail');
           tail.append(usageTelemetryNode('span', 'usage-telemetry-row-value',
-            usageTelemetryCostListText(project.costByCurrency)));
+            usageTelemetryCostListText(project.costByCurrency, project.requestCount)));
           tail.append(usageTelemetryNode('span', 'usage-telemetry-row-detail',
             t('usageTelemetryCacheRateShort', { rate: usageTelemetryPercent(project.cacheHitRate) })));
           row.append(main, tail);
@@ -374,7 +378,8 @@ export const usageTelemetryStateFragment: WebviewFragment = {
             usageTelemetryTokens(tokens) + ' · ' + usageTelemetryPercent(share) + ' · '
             + t('usageTelemetryRequestCount', { count: usageTelemetryCount(source.requestCount) })));
           var tail = usageTelemetryNode('div', 'usage-telemetry-row-tail');
-          tail.append(usageTelemetryNode('span', 'usage-telemetry-row-value', usageTelemetryCostListText(source.costByCurrency)));
+          tail.append(usageTelemetryNode('span', 'usage-telemetry-row-value',
+            usageTelemetryCostListText(source.costByCurrency, source.requestCount)));
           tail.append(usageTelemetryNode('span', 'usage-telemetry-row-detail',
             t('usageTelemetryCacheRateShort', { rate: usageTelemetryPercent(source.cacheHitRate) })));
           row.append(main, tail);

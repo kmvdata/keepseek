@@ -459,6 +459,9 @@ export function recoveryBlocker(cp: RunCheckpoint, currentModel?: AgentRequest['
 
 /** A real, persisted user turn may reopen a stopped task, but cannot grant a
  * fresh budget or forget the no-progress window. Ordinary Continue stays blocked.
+ * The window keeps its repeats and recent fingerprints, and only the automatic
+ * strategy recoveries spent by the stopped turn are reset, so the new turn gets
+ * exactly one strategy change before the same repetition stops it again.
  * Caller must have checked workspace trust and current external grants. */
 export function recoverNoProgressWithUserTurn(cp: RunCheckpoint, request: AgentRequest,
   workspaceFolders: readonly string[]): RunCheckpoint {
@@ -481,6 +484,10 @@ export function recoverNoProgressWithUserTurn(cp: RunCheckpoint, request: AgentR
   }
   const copy = checkpointCopy(cp);
   copy.stopReason = undefined;
+  // The repeat window survives the user turn; only the automatic strategy
+  // budget is restored. `copy` is a detached JSON copy, so `cp` is untouched.
+  const progress = copy.state?.epoch?.noProgress;
+  if (progress) progress.strategyRecoveries = 0;
   const blocker = recoveryBlocker(copy, request.model);
   if (blocker) throw new Error(blocker);
   const content = user.providerContent ?? (user.expandedContent ?? user.content).trim();
