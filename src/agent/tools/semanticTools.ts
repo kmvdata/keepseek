@@ -103,6 +103,7 @@ export class SemanticToolService implements SemanticToolAdapter {
           includeDeclaration: input.includeDeclaration === true,
           results,
           count: results.length,
+          emptyResult: results.length === 0,
           truncated: filteredLocations.length > results.length,
           excludedOutsideWorkspace: locations.length - workspaceLocations.length
         });
@@ -148,6 +149,7 @@ export class SemanticToolService implements SemanticToolAdapter {
           path: vscode.workspace.asRelativePath(uri, false),
           results: flattened,
           count: flattened.length,
+          emptyResult: flattened.length === 0,
           truncated: flattened.length >= limit
         });
       }
@@ -192,6 +194,7 @@ export class SemanticToolService implements SemanticToolAdapter {
           query,
           results,
           count: results.length,
+          emptyResult: results.length === 0,
           truncated: insideWorkspace.length > results.length
         });
       }
@@ -223,6 +226,7 @@ export class SemanticToolService implements SemanticToolAdapter {
         query,
         results: matches,
         count: matches.length,
+        emptyResult: matches.length === 0,
         truncated: false
       });
     }
@@ -309,6 +313,7 @@ export class SemanticToolService implements SemanticToolAdapter {
       query,
       results,
       count: results.length,
+      emptyResult: results.length === 0,
       truncated: parsed?.truncated === true,
       error: parsed?.ok === false ? parsed.error : undefined
     });

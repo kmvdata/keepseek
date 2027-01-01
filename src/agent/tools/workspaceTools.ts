@@ -346,6 +346,7 @@ export class WorkspaceToolService implements WorkspaceToolAdapter {
       ok: true,
       files,
       count: files.length,
+      emptyResult: files.length === 0,
       limit: maxFiles,
       truncated,
       excluded: WORKSPACE_TOOL_EXCLUDED_DIRECTORIES,
@@ -392,6 +393,7 @@ export class WorkspaceToolService implements WorkspaceToolAdapter {
       recursive,
       entries,
       count: entries.length,
+      emptyResult: entries.length === 0,
       limit,
       truncated: listing.truncated,
       excluded: WORKSPACE_TOOL_EXCLUDED_DIRECTORIES
@@ -465,6 +467,7 @@ export class WorkspaceToolService implements WorkspaceToolAdapter {
       query,
       results,
       count: results.length,
+      emptyResult: results.length === 0,
       limit,
       truncated: truncated || results.length >= limit,
       engine: hits.engine,

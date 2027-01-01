@@ -64,6 +64,7 @@ import { refusesNewImages, resolveImageLaneCapability } from './multimodal/image
 import {
   getConfiguredMaxRepairIterations,
   getConfiguredMaxValidationRuns,
+  getConfiguredAgentMaxNoProgressRecoveries,
   getConfiguredModelUsagePricing,
   getConfiguredRequestRetryBaseMs
 } from '../shared/config';
@@ -250,11 +251,18 @@ import {
   createHostFallbackSummary,
   createTaskPlanProgressHash,
   createWorkFingerprint,
+  NO_BODY_DELIVERY_FACT,
   observeNoProgress,
+  visibleProgressFact,
   visibleProgressFingerprint,
   shouldRolloverForSoftContextPressure,
-  type ContextEpochRolloverReason
+  type ContextEpochRolloverReason,
+  type ProgressFact
 } from './contextEpoch';
+
+/** Scope-free name: which tool repeated is auditable without its arguments. */
+const normalizedProgressToolName = (name: string): string => name.replace(/^keepseek_/u, '').slice(0, 64);
+const NO_BODY_DELIVERY_PROGRESS_FACT: ProgressFact = { fingerprint: NO_BODY_DELIVERY_FACT, category: 'no_body_delivery' };
 
 const CONTEXT_BUDGET_SAFETY_RESERVE_TOKENS = 2_048;
 
@@ -2105,12 +2113,14 @@ export class AgentLoop {
       const responseFunctionOutputs: OpenAiResponsesItem[] = [];
       const anthropicToolResults: AnthropicUserContentBlock[] = [];
       const acceptedEmulatedHandoffs: Array<{ toolCallId: string; toolName: string }> = [];
-      const batchWorkFingerprints: string[] = [];
+      const batchProgressFacts: ProgressFact[] = [];
+      const batchProgressTools: string[] = [];
       const batchFailureNotes: string[] = [];
       let rolloverAfterBatchReason: ContextEpochRolloverReason | undefined;
       let strategyWarningAfterBatch = false;
       let noProgressStopAfterBatch = false;
       let noProgressRecoverAfterBatch = false;
+      let noProgressRepeatTools: string[] = [];
       const performToolCall = async (toolCall: DeepSeekToolCall): Promise<string> => {
         const toolStarted = performance.now();
         this.throwIfAborted(request.signal, request.language);
@@ -2521,7 +2531,12 @@ export class AgentLoop {
         });
         epoch.idempotency.push(fingerprint);
         if (epoch.idempotency.length > 2_000) epoch.idempotency.splice(0, epoch.idempotency.length - 2_000);
-        batchWorkFingerprints.push(visibleProgressFingerprint(toolCall.function.name, shapedToolResult.content) ?? 'no_body_delivery');
+        // The fact category is kept beside the hash: "same bytes again" and
+        // "nothing new was delivered" are different observations even though
+        // both are evidence, and equivalent arguments must warn about a repeat.
+        batchProgressFacts.push(visibleProgressFact(toolCall.function.name, shapedToolResult.content)
+          ?? NO_BODY_DELIVERY_PROGRESS_FACT);
+        batchProgressTools.push(normalizedProgressToolName(toolCall.function.name));
         if (shapedToolResult.content !== rawToolResult) {
           runDetailsBuilderRef.current?.recordToolResult(toolCall.id, toolCall.function.name, shapedToolResult.content, { deliveryOnly: true });
         }
@@ -2735,10 +2750,18 @@ export class AgentLoop {
       // A model has no opportunity to react between parallel calls from the
       // same response. Observe one canonical fingerprint per completed batch,
       // so duplicate calls inside that batch cannot manufacture a warning.
-      if (batchWorkFingerprints.length) {
-        const progress = observeNoProgress(epoch.noProgress, batchWorkFingerprints);
+      if (batchProgressFacts.length) {
+        const progress = observeNoProgress(epoch.noProgress, batchProgressFacts,
+          getConfiguredAgentMaxNoProgressRecoveries());
         epoch.noProgress = progress.state;
-        trace.record({ type: 'progress_observation', epochIndex: epoch.index, status: progress.action });
+        noProgressRepeatTools = progress.action === 'none'
+          ? [] : [...new Set(batchProgressTools)].slice(0, 6);
+        // Auditable scalars only: the action, the normalized tool names and the
+        // fact categories, never query text, arguments or result bodies.
+        trace.record({ type: 'progress_observation', epochIndex: epoch.index, status: progress.action,
+          action: progress.action,
+          toolNames: noProgressRepeatTools.join(','),
+          factCategories: [...new Set(batchProgressFacts.map(fact => fact.category))].join(',') });
         strategyWarningAfterBatch = progress.action === 'warn';
         noProgressRecoverAfterBatch = progress.action === 'recover';
         noProgressStopAfterBatch = progress.action === 'stop';
@@ -2760,13 +2783,16 @@ export class AgentLoop {
       // Name the concrete failures behind a repeated batch so the injected
       // warning asks for a correction instead of another repetition. Text only:
       // the stop condition, budget, approvals and idempotency are untouched.
-      const failureDetail = batchFailureNotes.length
-        ? localize(request.language, 'noProgressFailureNote', { failures: summarizeBatchFailures(batchFailureNotes) })
+      const repeatDetail = noProgressRepeatTools.length
+        ? localize(request.language, 'noProgressRepeatToolNote', { tools: noProgressRepeatTools.join(', ') })
         : '';
+      const failureDetail = (batchFailureNotes.length
+        ? localize(request.language, 'noProgressFailureNote', { failures: summarizeBatchFailures(batchFailureNotes) })
+        : '') + repeatDetail;
       if (noProgressStopAfterBatch) {
         throw new AgentInterruptedError('no_progress_loop', request.language === 'en'
           ? 'The task stopped because the same tool work and unchanged result repeated after an automatic strategy change.'
-          : '自动换策略一次后仍重复相同工具操作和未变化结果，已按无进展循环停止。');
+          : '自动换策略后仍重复相同工具操作和未变化结果，已按无进展循环停止。');
       }
       if (noProgressRecoverAfterBatch) {
         // One automatic strategy change per epoch: only a user message is

@@ -487,7 +487,11 @@ export function recoverNoProgressWithUserTurn(cp: RunCheckpoint, request: AgentR
   // The repeat window survives the user turn; only the automatic strategy
   // budget is restored. `copy` is a detached JSON copy, so `cp` is untouched.
   const progress = copy.state?.epoch?.noProgress;
-  if (progress) progress.strategyRecoveries = 0;
+  if (progress) {
+    progress.strategyRecoveries = 0;
+    // The single extra read-only probe was spent by the stopped turn too.
+    progress.noContentRecoveries = 0;
+  }
   const blocker = recoveryBlocker(copy, request.model);
   if (blocker) throw new Error(blocker);
   const content = user.providerContent ?? (user.expandedContent ?? user.content).trim();
