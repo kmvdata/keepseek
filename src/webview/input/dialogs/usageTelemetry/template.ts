@@ -19,7 +19,6 @@ export const usageTelemetryTemplateFragment: WebviewFragment = {
           </div>
         </div>
         <div class="settings-dialog-body usage-telemetry-body">
-          <div id="usageTelemetryNotice" class="usage-telemetry-notice hidden" role="status"></div>
           <div id="usageTelemetryLoading" class="usage-telemetry-state" data-i18n="usageTelemetryLoading">正在统计用量…</div>
           <div id="usageTelemetryEmpty" class="usage-telemetry-state hidden" data-i18n="usageTelemetryEmpty">所选区间内没有请求记录。</div>
           <div id="usageTelemetryContent" class="usage-telemetry-content hidden">
@@ -99,6 +98,7 @@ export const usageTelemetryTemplateFragment: WebviewFragment = {
             </section>
           </div>
           <p class="usage-telemetry-disclaimer" data-i18n="usageTelemetryScopeNote">统计基于现存会话台账，已删除会话不计入；金额为按请求记录的已知金额小计，并非订阅账单。</p>
+          <div id="usageTelemetryAttemptsNotice" class="usage-telemetry-notice hidden" role="status"></div>
         </div>
       </div>
     </div>

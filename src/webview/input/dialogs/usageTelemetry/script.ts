@@ -7,6 +7,7 @@ export const usageTelemetryDeclarationFragment: WebviewFragment = {
       var usageTelemetryRangeGroup = document.getElementById('usageTelemetryRangeGroup');
       var usageTelemetryRefreshBtn = document.getElementById('usageTelemetryRefreshBtn');
       var usageTelemetryNotice = document.getElementById('usageTelemetryNotice');
+      var usageTelemetryAttemptsNotice = document.getElementById('usageTelemetryAttemptsNotice');
       var usageTelemetryLoading = document.getElementById('usageTelemetryLoading');
       var usageTelemetryEmpty = document.getElementById('usageTelemetryEmpty');
       var usageTelemetryContent = document.getElementById('usageTelemetryContent');
@@ -388,9 +389,8 @@ export const usageTelemetryStateFragment: WebviewFragment = {
       }
 
       function usageTelemetryRenderNotice(data) {
-        if (!usageTelemetryNotice) return;
-        var parts = [];
         var totals = data.totals || {};
+        var parts = [];
         if (data.incomplete === true) {
           parts.push(t('usageTelemetryIncompleteNotice', {
             sessions: usageTelemetryCount(data.incompleteSessionCount),
@@ -399,16 +399,23 @@ export const usageTelemetryStateFragment: WebviewFragment = {
             buckets: usageTelemetryCount(data.damagedBucketCount)
           }));
         }
+        if (usageTelemetryNotice) {
+          usageTelemetryNotice.textContent = parts.join(' ');
+          usageTelemetryNotice.classList.toggle('hidden', !parts.length);
+        }
+        var attemptsParts = [];
         var attemptsWithoutUsage = usageTelemetryNumber(totals.attemptsWithoutUsage);
         if (attemptsWithoutUsage > 0) {
-          parts.push(t('usageTelemetryAttemptsWithoutUsage', {
+          attemptsParts.push(t('usageTelemetryAttemptsWithoutUsage', {
             attempts: usageTelemetryCount(attemptsWithoutUsage),
             observed: usageTelemetryCount(totals.observedAttemptCount),
             tokens: usageTelemetryTokens(usageTelemetryNumber(totals.observedTotalTokens))
           }));
         }
-        usageTelemetryNotice.textContent = parts.join(' ');
-        usageTelemetryNotice.classList.toggle('hidden', !parts.length);
+        if (usageTelemetryAttemptsNotice) {
+          usageTelemetryAttemptsNotice.textContent = attemptsParts.join(' ');
+          usageTelemetryAttemptsNotice.classList.toggle('hidden', !attemptsParts.length);
+        }
       }
 
       function usageTelemetryRenderCards(data) {
@@ -511,6 +518,10 @@ export const usageTelemetryStateFragment: WebviewFragment = {
           usageTelemetryNotice.textContent = '';
           usageTelemetryNotice.classList.add('hidden');
         }
+        if (usageTelemetryAttemptsNotice) {
+          usageTelemetryAttemptsNotice.textContent = '';
+          usageTelemetryAttemptsNotice.classList.add('hidden');
+        }
         if (usageTelemetryLoading) usageTelemetryLoading.classList.remove('hidden');
         if (usageTelemetryEmpty) usageTelemetryEmpty.classList.add('hidden');
         if (usageTelemetryContent) usageTelemetryContent.classList.add('hidden');
@@ -539,6 +550,10 @@ export const usageTelemetryStateFragment: WebviewFragment = {
           if (usageTelemetryNotice) {
             usageTelemetryNotice.textContent = t('usageTelemetryError', { message: String(message.error) });
             usageTelemetryNotice.classList.remove('hidden');
+          }
+          if (usageTelemetryAttemptsNotice) {
+            usageTelemetryAttemptsNotice.textContent = '';
+            usageTelemetryAttemptsNotice.classList.add('hidden');
           }
           return;
         }
@@ -579,6 +594,10 @@ export const usageTelemetryCloseFragment: WebviewFragment = {
         if (usageTelemetryNotice) {
           usageTelemetryNotice.textContent = '';
           usageTelemetryNotice.classList.add('hidden');
+        }
+        if (usageTelemetryAttemptsNotice) {
+          usageTelemetryAttemptsNotice.textContent = '';
+          usageTelemetryAttemptsNotice.classList.add('hidden');
         }
         if (usageTelemetryLoading) usageTelemetryLoading.classList.add('hidden');
         if (usageTelemetryContent) usageTelemetryContent.classList.add('hidden');
