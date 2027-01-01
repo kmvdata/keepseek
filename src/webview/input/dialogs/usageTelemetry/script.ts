@@ -20,6 +20,8 @@ export const usageTelemetryDeclarationFragment: WebviewFragment = {
       var usageTelemetryCardCacheValue = document.getElementById('usageTelemetryCardCacheValue');
       var usageTelemetryCardCacheDetail = document.getElementById('usageTelemetryCardCacheDetail');
       var usageTelemetryDailyMetrics = document.getElementById('usageTelemetryDailyMetrics');
+      var usageTelemetryDailySection = document.getElementById('usageTelemetryDailySection');
+      var usageTelemetryHourlySection = document.getElementById('usageTelemetryHourlySection');
       var usageTelemetryDailyChart = document.getElementById('usageTelemetryDailyChart');
       var usageTelemetryDailyCaption = document.getElementById('usageTelemetryDailyCaption');
       var usageTelemetryHourlyChart = document.getElementById('usageTelemetryHourlyChart');
@@ -157,16 +159,31 @@ export const usageTelemetryStateFragment: WebviewFragment = {
         container.append(strip);
       }
 
+      function usageTelemetryScrollToLatest(container) {
+        if (!container) return;
+        var apply = function() {
+          if (container.scrollWidth > container.clientWidth) {
+            container.scrollLeft = container.scrollWidth;
+          }
+        };
+        apply();
+        if (typeof requestAnimationFrame === 'function') requestAnimationFrame(apply);
+      }
+
+      function usageTelemetryRenderTrendSections() {
+        var isToday = usageTelemetryState.range === 'today';
+        if (usageTelemetryDailySection) usageTelemetryDailySection.classList.toggle('hidden', isToday);
+        if (usageTelemetryHourlySection) usageTelemetryHourlySection.classList.toggle('hidden', !isToday);
+      }
+
       function usageTelemetryRenderDaily(data) {
         var points = data.daily && Array.isArray(data.daily.points) ? data.daily.points : [];
         var metric = usageTelemetryState.metric;
         var valueOf = function(point) {
-          if (metric === 'cost') return usageTelemetryNumber(point.cost);
           if (metric === 'sessions') return usageTelemetryNumber(point.sessions);
           return usageTelemetryNumber(point.tokens);
         };
         var formatValue = function(value) {
-          if (metric === 'cost') return usageTelemetryCostText({ currency: data.daily ? data.daily.costCurrency : '', cost: value });
           if (metric === 'sessions') return t('usageTelemetrySessionCount', { count: value });
           return usageTelemetryTokens(value);
         };
@@ -178,16 +195,12 @@ export const usageTelemetryStateFragment: WebviewFragment = {
           var text = String(point.date || '');
           return text.length >= 10 ? text.slice(5) : text;
         }, formatValue);
+        usageTelemetryScrollToLatest(usageTelemetryDailyChart);
         if (usageTelemetryDailyCaption) {
           var first = points.length ? String(points[0].date || '') : '';
           var last = points.length ? String(points[points.length - 1].date || '') : '';
           var parts = [];
           if (first && last) parts.push(first + ' ~ ' + last);
-          if (metric === 'cost') {
-            parts.push(t('usageTelemetryCurrencyNote', {
-              currency: data.daily && data.daily.costCurrency ? data.daily.costCurrency : t('usageTelemetryCostUnknown')
-            }));
-          }
           if (data.empty === true) parts.push(t('usageTelemetryEmpty'));
           usageTelemetryDailyCaption.textContent = parts.join(' · ');
         }
@@ -475,6 +488,7 @@ export const usageTelemetryStateFragment: WebviewFragment = {
 
       function usageTelemetryRender() {
         var data = usageTelemetryState.data;
+        usageTelemetryRenderTrendSections();
         if (!data) {
           if (usageTelemetryContent) usageTelemetryContent.classList.add('hidden');
           if (usageTelemetryEmpty) usageTelemetryEmpty.classList.remove('hidden');
@@ -576,6 +590,7 @@ export const usageTelemetryOpenFragment: WebviewFragment = {
         usageTelemetryState.data = null;
         usageTelemetryRenderRangeButtons();
         usageTelemetryRenderMetricButtons();
+        usageTelemetryRenderTrendSections();
         usageTelemetryRequest(false);
       }
 
@@ -636,6 +651,7 @@ export const usageTelemetryBindingsFragment: WebviewFragment = {
           var button = target ? target.closest('button[data-usage-telemetry-metric]') : null;
           if (!button) return;
           var metric = button.getAttribute('data-usage-telemetry-metric') || 'tokens';
+          if (metric !== 'tokens' && metric !== 'sessions') metric = 'tokens';
           if (metric === usageTelemetryState.metric) return;
           usageTelemetryState.metric = metric;
           usageTelemetryRenderMetricButtons();

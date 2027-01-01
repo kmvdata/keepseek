@@ -281,6 +281,58 @@ export const usageTelemetryStylesFragment: WebviewFragment = {
       border-radius: 2px;
     }
 
+    .usage-telemetry-trend-slot {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+
+    .usage-telemetry-trend-slot > .usage-telemetry-section {
+      height: 150px;
+      min-width: 0;
+    }
+
+    .usage-telemetry-trend-slot .usage-telemetry-section-head {
+      flex: 0 0 auto;
+      flex-wrap: nowrap;
+      min-height: 22px;
+    }
+
+    .usage-telemetry-trend-slot .usage-telemetry-chart {
+      display: flex;
+      flex-direction: column;
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow-x: auto;
+      overflow-y: hidden;
+    }
+
+    .usage-telemetry-trend-slot .usage-telemetry-bars {
+      flex: 1 1 auto;
+      height: auto;
+      min-height: 0;
+      align-items: stretch;
+    }
+
+    .usage-telemetry-trend-slot .usage-telemetry-bar-column {
+      height: auto;
+      min-height: 0;
+      align-self: stretch;
+    }
+
+    .usage-telemetry-trend-slot .usage-telemetry-bar-track {
+      flex: 1 1 auto;
+      height: auto;
+      min-height: 0;
+    }
+
+    .usage-telemetry-trend-slot .usage-telemetry-caption {
+      flex: 0 0 auto;
+      display: block;
+      line-height: 15px;
+      min-height: 15px;
+    }
+
     .usage-telemetry-disclaimer {
       margin: 0;
       font-size: 11px;

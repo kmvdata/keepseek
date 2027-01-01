@@ -45,25 +45,27 @@ export const usageTelemetryTemplateFragment: WebviewFragment = {
               </div>
             </div>
 
-            <section class="usage-telemetry-section">
-              <div class="usage-telemetry-section-head">
-                <span class="usage-telemetry-section-title" data-i18n="usageTelemetryDailyTitle">每日趋势</span>
-                <div id="usageTelemetryDailyMetrics" class="usage-telemetry-metric-toggle" role="group" aria-label="每日指标" data-i18n-aria-label="usageTelemetryDailyMetricLabel">
-                  <button type="button" class="usage-telemetry-metric-btn" data-usage-telemetry-metric="tokens" data-i18n="usageTelemetryMetricTokens">Token</button>
-                  <button type="button" class="usage-telemetry-metric-btn" data-usage-telemetry-metric="cost" data-i18n="usageTelemetryMetricCost">成本</button>
-                  <button type="button" class="usage-telemetry-metric-btn" data-usage-telemetry-metric="sessions" data-i18n="usageTelemetryMetricSessions">活跃会话</button>
+            <div class="usage-telemetry-trend-slot">
+              <section id="usageTelemetryDailySection" class="usage-telemetry-section">
+                <div class="usage-telemetry-section-head">
+                  <span class="usage-telemetry-section-title" data-i18n="usageTelemetryDailyTitle">每日趋势</span>
+                  <div id="usageTelemetryDailyMetrics" class="usage-telemetry-metric-toggle" role="group" aria-label="每日指标" data-i18n-aria-label="usageTelemetryDailyMetricLabel">
+                    <button type="button" class="usage-telemetry-metric-btn" data-usage-telemetry-metric="tokens" data-i18n="usageTelemetryMetricTokens">Token</button>
+                    <button type="button" class="usage-telemetry-metric-btn" data-usage-telemetry-metric="sessions" data-i18n="usageTelemetryMetricSessions">活跃会话</button>
+                  </div>
                 </div>
-              </div>
-              <div id="usageTelemetryDailyChart" class="usage-telemetry-chart"></div>
-              <span id="usageTelemetryDailyCaption" class="usage-telemetry-caption"></span>
-            </section>
+                <div id="usageTelemetryDailyChart" class="usage-telemetry-chart"></div>
+                <span id="usageTelemetryDailyCaption" class="usage-telemetry-caption"></span>
+              </section>
 
-            <section class="usage-telemetry-section">
-              <div class="usage-telemetry-section-head">
-                <span class="usage-telemetry-section-title" data-i18n="usageTelemetryHourlyTitle">按小时分布（本地时间）</span>
-              </div>
-              <div id="usageTelemetryHourlyChart" class="usage-telemetry-chart"></div>
-            </section>
+              <section id="usageTelemetryHourlySection" class="usage-telemetry-section hidden">
+                <div class="usage-telemetry-section-head">
+                  <span class="usage-telemetry-section-title" data-i18n="usageTelemetryHourlyTitle">按小时分布（本地时间）</span>
+                </div>
+                <div id="usageTelemetryHourlyChart" class="usage-telemetry-chart"></div>
+                <span id="usageTelemetryHourlyCaption" class="usage-telemetry-caption"></span>
+              </section>
+            </div>
 
             <section class="usage-telemetry-section">
               <div class="usage-telemetry-section-head">
