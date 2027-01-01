@@ -4,7 +4,6 @@ import {
   USAGE_TELEMETRY_RANGES,
   USAGE_TELEMETRY_SNAPSHOT_VERSION,
   type GlobalUsageTelemetry,
-  type SessionTelemetrySnapshot,
   type UsageTelemetryPersistedSnapshot,
   type UsageTelemetryRange,
   type UsageTelemetryRefreshOutcome,
@@ -12,6 +11,7 @@ import {
   type UsageTelemetrySourceReader,
   type WorkspaceTelemetrySnapshot
 } from './globalUsageStats';
+import type { UsageArchiveSnapshot } from './usageArchive/usageArchiveStore';
 
 /**
  * Panel-triggered orchestration of the global usage aggregation.
@@ -46,26 +46,7 @@ export interface UsageTelemetryOpenResult {
 
 interface TelemetrySnapshot {
   workspaces: WorkspaceTelemetrySnapshot[];
-  sessions: SessionTelemetrySnapshot[];
-}
-
-async function mapLimit<T, R>(
-  items: readonly T[],
-  limit: number,
-  worker: (item: T, index: number) => Promise<R>
-): Promise<R[]> {
-  const results: R[] = new Array<R>(items.length);
-  let next = 0;
-  const size = Math.max(1, Math.min(Math.max(1, limit), items.length || 1));
-  await Promise.all(Array.from({ length: size }, async () => {
-    for (;;) {
-      const index = next;
-      next += 1;
-      if (index >= items.length) return;
-      results[index] = await worker(items[index]!, index);
-    }
-  }));
-  return results;
+  archive: UsageArchiveSnapshot;
 }
 
 export class UsageTelemetryService {
@@ -154,7 +135,7 @@ export class UsageTelemetryService {
         range,
         now,
         workspaces: snapshot.workspaces,
-        sessions: snapshot.sessions
+        archive: snapshot.archive
       });
     }
     const record: UsageTelemetryPersistedSnapshot = {
@@ -175,61 +156,20 @@ export class UsageTelemetryService {
   }
 
   private async buildSnapshot(): Promise<TelemetrySnapshot> {
-    const summaries = await this.source.listWorkspaces().catch(() => []);
-    const workspaceList = summaries.filter((workspace) => Boolean(workspace?.workspaceKey));
-    const listed = await mapLimit(workspaceList, this.concurrency, async (workspace) => {
-      try {
-        return { workspace, sessions: await this.source.listWorkspaceSessions(workspace.workspaceKey), failed: false };
-      } catch {
-        return { workspace, sessions: [], failed: true };
-      }
-    });
-
-    const workspaces: WorkspaceTelemetrySnapshot[] = [];
-    const catalog: Array<{ sessionId: string; workspaceKey: string; workspaceName: string }> = [];
-    const seenSessions = new Set<string>();
-    for (const entry of listed) {
-      const workspaceName = entry.workspace.workspaceName || entry.workspace.workspaceKey;
-      workspaces.push({
-        workspaceKey: entry.workspace.workspaceKey,
-        workspaceName,
-        sessionCount: Math.max(Number(entry.workspace.sessionCount) || 0, entry.sessions.length),
-        listingFailed: entry.failed
-      });
-      if (entry.failed) continue;
-      for (const summary of entry.sessions) {
-        if (!summary?.id || seenSessions.has(summary.id)) continue;
-        seenSessions.add(summary.id);
-        catalog.push({ sessionId: summary.id, workspaceKey: entry.workspace.workspaceKey, workspaceName });
-      }
-    }
-
-    const sessions = await mapLimit(catalog, this.concurrency, async (entry): Promise<SessionTelemetrySnapshot> => {
-      try {
-        const page = await this.source.readSessionLedger(entry.sessionId);
-        const damagedBucketCount = Math.max(0, Number(page.damagedBucketCount) || 0);
-        return {
-          sessionId: entry.sessionId,
-          workspaceKey: entry.workspaceKey,
-          workspaceName: entry.workspaceName,
-          records: Array.isArray(page.records) ? page.records : [],
-          incomplete: page.incomplete === true || damagedBucketCount > 0,
-          damagedBucketCount,
-          failed: false
-        };
-      } catch {
-        return {
-          sessionId: entry.sessionId,
-          workspaceKey: entry.workspaceKey,
-          workspaceName: entry.workspaceName,
-          records: [],
-          incomplete: true,
-          damagedBucketCount: 0,
-          failed: true
-        };
-      }
-    });
-
-    return { workspaces, sessions };
+    // The panel reads the global archive; existing projects only contribute
+    // display names. A project listing failure never blocks the numbers.
+    const [summaries, archive] = await Promise.all([
+      this.source.listWorkspaces().catch(() => []),
+      this.source.readArchive()
+    ]);
+    const workspaces: WorkspaceTelemetrySnapshot[] = summaries
+      .filter((workspace) => Boolean(workspace?.workspaceKey))
+      .map((workspace) => ({
+        workspaceKey: workspace.workspaceKey,
+        workspaceName: workspace.workspaceName || workspace.workspaceKey,
+        sessionCount: Math.max(0, Number(workspace.sessionCount) || 0),
+        listingFailed: false
+      }));
+    return { workspaces, archive };
   }
 }

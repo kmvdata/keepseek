@@ -99,7 +99,7 @@ export const usageTelemetryTemplateFragment: WebviewFragment = {
               <div id="usageTelemetrySourceList" class="usage-telemetry-list"></div>
             </section>
           </div>
-          <p class="usage-telemetry-disclaimer" data-i18n="usageTelemetryScopeNote">统计基于现存会话台账，已删除会话不计入；金额为按请求记录的已知金额小计，并非订阅账单。</p>
+          <p class="usage-telemetry-disclaimer" data-i18n="usageTelemetryScopeNote">统计基于全局用量归档，已删除会话的用量以匿名方式继续计入（含已删除会话的匿名用量）；按项目排行只统计现存项目。金额为按请求记录的已知金额小计，并非订阅账单。</p>
           <div id="usageTelemetryAttemptsNotice" class="usage-telemetry-notice hidden" role="status"></div>
         </div>
       </div>

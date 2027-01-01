@@ -6,6 +6,7 @@ import type {
 } from '../shared/types';
 import { calculateCacheHitRate } from './usageStats';
 import { projectReferenceCostRecord } from './usageReferenceCosts';
+import type { UsageArchiveEntry, UsageArchiveSnapshot } from './usageArchive/usageArchiveStore';
 
 /**
  * Cross-project, cross-session usage aggregation for the Usage Telemetry panel.
@@ -23,7 +24,7 @@ export const USAGE_TELEMETRY_RANGES: readonly UsageTelemetryRange[] = ['today', 
 export const DEFAULT_USAGE_TELEMETRY_RANGE: UsageTelemetryRange = '7d';
 /** Global throttle: every project and window shares one scan per window. */
 export const USAGE_TELEMETRY_MIN_AGGREGATION_INTERVAL_MS = 60_000;
-export const USAGE_TELEMETRY_SNAPSHOT_VERSION = 1;
+export const USAGE_TELEMETRY_SNAPSHOT_VERSION = 2;
 /** Snapshot document version; the snapshot store shares this value. */
 export const USAGE_TELEMETRY_STORE_VERSION = USAGE_TELEMETRY_SNAPSHOT_VERSION;
 
@@ -172,6 +173,10 @@ export interface GlobalUsageTelemetry {
   failedSessionCount: number;
   failedWorkspaceCount: number;
   damagedBucketCount: number;
+  /** In-range usage-bearing requests whose session was deleted and anonymized. */
+  anonymizedRecordCount: number;
+  /** Distinct anonymous sessions contributing in-range usage. */
+  anonymizedSessionCount: number;
   empty: boolean;
   totals: UsageTelemetryTotals;
   daily: UsageTelemetryDailySeries;
@@ -190,9 +195,13 @@ export interface SessionLedgerSnapshot {
 
 /** Everything the aggregation needs. All members are read-only reads. */
 export interface UsageTelemetrySourceReader {
+  /** Existing projects only, used to attach display names to archive rows. */
   listWorkspaces(): Promise<WorkspaceSummary[]>;
-  listWorkspaceSessions(workspaceKey: string): Promise<ChatSessionSummary[]>;
-  readSessionLedger(sessionId: string): Promise<SessionLedgerSnapshot>;
+  /** Authoritative usage source: the global archive, never per-session ledgers. */
+  readArchive(): Promise<UsageArchiveSnapshot>;
+  /** Optional catalog used only by the one-time archive backfill. */
+  listWorkspaceSessions?(workspaceKey: string): Promise<ChatSessionSummary[]>;
+  readSessionLedger?(sessionId: string): Promise<SessionLedgerSnapshot>;
 }
 
 export interface GlobalUsageTelemetryServiceOptions {
@@ -205,7 +214,7 @@ export interface GlobalUsageTelemetryServiceOptions {
 
 /** One shared display cache: last aggregated results plus the throttle clock. */
 export interface UsageTelemetryPersistedSnapshot {
-  version: 1;
+  version: typeof USAGE_TELEMETRY_SNAPSHOT_VERSION;
   lastAggregatedAt: number;
   generatedAt: string;
   ranges: Partial<Record<UsageTelemetryRange, GlobalUsageTelemetry>>;
@@ -245,7 +254,7 @@ export interface WorkspaceTelemetrySnapshot {
 
 interface TelemetrySnapshot {
   workspaces: WorkspaceTelemetrySnapshot[];
-  sessions: SessionTelemetrySnapshot[];
+  archive: UsageArchiveSnapshot;
   results: Map<UsageTelemetryRange, GlobalUsageTelemetry>;
 }
 
@@ -386,7 +395,7 @@ export function aggregateUsageTelemetry(input: {
   range: UsageTelemetryRange;
   now: Date;
   workspaces: readonly WorkspaceTelemetrySnapshot[];
-  sessions: readonly SessionTelemetrySnapshot[];
+  archive: UsageArchiveSnapshot;
 }): GlobalUsageTelemetry {
   const nowMs = input.now.getTime();
   const rangeStartDate = usageTelemetryRangeStart(input.range, input.now);
@@ -445,36 +454,38 @@ export function aggregateUsageTelemetry(input: {
   let attemptsWithoutUsage = 0;
   let observedAttemptCount = 0;
   const observed = { promptTokens: 0, completionTokens: 0, totalTokens: 0, reasoningTokens: 0 };
+  // Archive reads are already deduplicated by identity; the aggregation keeps a
+  // second guard so a merged reader can never double count an upgraded record.
+  const deduped = new Map<string, UsageArchiveEntry>();
+  for (const entry of input.archive.entries) {
+    const key = `${entry.requestId}\u0000${entry.attemptIndex}`;
+    if (!deduped.has(key)) deduped.set(key, entry);
+  }
+  const entries = [...deduped.values()];
+  const historicalSessions = new Set<string>();
+  for (const entry of entries) {
+    historicalSessions.add(sessionKeyOf(entry));
+  }
+  let anonymizedRecordCount = 0;
+  const anonymizedSessions = new Set<string>();
   let incompleteSessionCount = 0;
   let failedSessionCount = 0;
-  let damagedBucketCount = 0;
+  const damagedBucketCount = Math.max(0, Number(input.archive.damagedBucketCount) || 0);
   let failedWorkspaceCount = 0;
 
   for (const workspace of input.workspaces) {
     if (workspace.listingFailed) failedWorkspaceCount += 1;
   }
 
-  for (const session of input.sessions) {
-    if (session.failed) failedSessionCount += 1;
-    if (session.failed || session.incomplete || session.damagedBucketCount > 0) incompleteSessionCount += 1;
-    damagedBucketCount += session.damagedBucketCount;
-    let project = projects.get(session.workspaceKey);
-    if (!project) {
-      project = {
-        workspaceKey: session.workspaceKey,
-        workspaceName: session.workspaceName || session.workspaceKey,
-        sessionCount: 0,
-        activeSessions: new Set<string>(),
-        activeDays: new Set<string>(),
-        accumulator: createAccumulator(),
-        incomplete: false,
-        listingFailed: false
-      };
-      projects.set(session.workspaceKey, project);
-    }
-    if (session.failed || session.incomplete || session.damagedBucketCount > 0) project.incomplete = true;
-
-    for (const record of session.records) {
+  for (const entry of entries) {
+    const record = entry;
+    const sessionKey = sessionKeyOf(entry);
+    const anonymized = entry.attribution.anonymized === true;
+    const workspaceKey = anonymized ? '' : entry.attribution.workspaceKey;
+    const workspaceName = anonymized ? '' : entry.attribution.workspaceName;
+    let project = workspaceKey ? projects.get(workspaceKey) : undefined;
+    if (!workspaceKey) project = undefined;
+    {
       const startedMs = Date.parse(record.requestStartedAt);
       if (!Number.isFinite(startedMs)) continue;
       const usage = record.kind === 'usage_response' ? record.usage : undefined;
@@ -492,6 +503,10 @@ export function aggregateUsageTelemetry(input: {
       }
 
       if (startedMs < rangeStartMs || startedMs > rangeEndMs) continue;
+      if (anonymized && usage) {
+        anonymizedRecordCount += 1;
+        anonymizedSessions.add(sessionKey);
+      }
       const startedAt = new Date(startedMs);
       const dateKey = localDateKey(startedAt);
       // Display-only projection, identical to the per-session "reference cost":
@@ -513,19 +528,21 @@ export function aggregateUsageTelemetry(input: {
         }
       }
 
-      activeSessions.add(session.sessionId);
+      activeSessions.add(sessionKey);
       activeDays.add(dateKey);
       addUsageRecord(totals, pricedRecord);
 
       const dayBucket = daily.get(dateKey);
       if (dayBucket) {
         addUsageRecord(dayBucket.accumulator, pricedRecord);
-        if (usage) dayBucket.sessions.add(session.sessionId);
+        if (usage) dayBucket.sessions.add(sessionKey);
       }
       addUsageRecord(hourly[startedAt.getHours()]!, pricedRecord);
-      addUsageRecord(project.accumulator, pricedRecord);
-      if (usage) project.activeSessions.add(session.sessionId);
-      project.activeDays.add(dateKey);
+      if (project) {
+        addUsageRecord(project.accumulator, pricedRecord);
+        if (usage) project.activeSessions.add(sessionKey);
+        project.activeDays.add(dateKey);
+      }
 
       const sourceId = record.sourceId ?? '';
       const modelId = (record.originalModelId || record.canonicalModelIdentity || 'unknown').trim() || 'unknown';
@@ -624,7 +641,8 @@ export function aggregateUsageTelemetry(input: {
     };
   });
 
-  const incomplete = incompleteSessionCount > 0 || damagedBucketCount > 0 || failedWorkspaceCount > 0;
+  const incomplete = input.archive.incomplete || incompleteSessionCount > 0
+    || damagedBucketCount > 0 || failedWorkspaceCount > 0;
 
   return {
     range: input.range,
@@ -632,12 +650,14 @@ export function aggregateUsageTelemetry(input: {
     rangeEnd: new Date(nowMs).toISOString(),
     generatedAt: new Date(nowMs).toISOString(),
     workspaceCount: input.workspaces.length,
-    sessionCount: input.sessions.length,
+    sessionCount: historicalSessions.size,
     incomplete,
     incompleteSessionCount,
     failedSessionCount,
     failedWorkspaceCount,
     damagedBucketCount,
+    anonymizedRecordCount,
+    anonymizedSessionCount: anonymizedSessions.size,
     empty: activeSessions.size === 0,
     totals: {
       promptTokens: totals.promptTokens,
@@ -680,6 +700,12 @@ export function aggregateUsageTelemetry(input: {
     projects: projectGroups,
     sources: sourceGroups
   };
+}
+
+function sessionKeyOf(entry: UsageArchiveEntry): string {
+  return entry.attribution.anonymized === true
+    ? `anon:${entry.attribution.anonSessionId}`
+    : entry.attribution.sessionId;
 }
 
 function toModelGroup(
@@ -764,7 +790,7 @@ export class GlobalUsageTelemetryService {
       range,
       now: this.now(),
       workspaces: snapshot.workspaces,
-      sessions: snapshot.sessions
+      archive: snapshot.archive
     });
     snapshot.results.set(range, result);
     return result;
@@ -789,61 +815,21 @@ export class GlobalUsageTelemetryService {
   }
 
   private async buildSnapshot(): Promise<TelemetrySnapshot> {
-    const summaries = await this.source.listWorkspaces().catch(() => [] as WorkspaceSummary[]);
-    const workspaceList = summaries.filter((workspace) => Boolean(workspace?.workspaceKey));
-    const listed = await mapLimit(workspaceList, this.concurrency, async (workspace) => {
-      try {
-        return { workspace, sessions: await this.source.listWorkspaceSessions(workspace.workspaceKey), failed: false };
-      } catch {
-        return { workspace, sessions: [] as ChatSessionSummary[], failed: true };
-      }
-    });
-
-    const workspaces: WorkspaceTelemetrySnapshot[] = [];
-    const catalog: Array<{ sessionId: string; workspaceKey: string; workspaceName: string }> = [];
-    const seenSessions = new Set<string>();
-    for (const entry of listed) {
-      const workspaceName = entry.workspace.workspaceName || entry.workspace.workspaceKey;
-      workspaces.push({
-        workspaceKey: entry.workspace.workspaceKey,
-        workspaceName,
-        sessionCount: Math.max(Number(entry.workspace.sessionCount) || 0, entry.sessions.length),
-        listingFailed: entry.failed
-      });
-      if (entry.failed) continue;
-      for (const summary of entry.sessions) {
-        if (!summary?.id || seenSessions.has(summary.id)) continue;
-        seenSessions.add(summary.id);
-        catalog.push({ sessionId: summary.id, workspaceKey: entry.workspace.workspaceKey, workspaceName });
-      }
-    }
-
-    const sessions = await mapLimit(catalog, this.concurrency, async (entry): Promise<SessionTelemetrySnapshot> => {
-      try {
-        const page = await this.source.readSessionLedger(entry.sessionId);
-        return {
-          sessionId: entry.sessionId,
-          workspaceKey: entry.workspaceKey,
-          workspaceName: entry.workspaceName,
-          records: Array.isArray(page.records) ? page.records : [],
-          incomplete: page.incomplete === true || (page.damagedBucketCount ?? 0) > 0,
-          damagedBucketCount: Math.max(0, Number(page.damagedBucketCount) || 0),
-          failed: false
-        };
-      } catch {
-        return {
-          sessionId: entry.sessionId,
-          workspaceKey: entry.workspaceKey,
-          workspaceName: entry.workspaceName,
-          records: [],
-          incomplete: true,
-          damagedBucketCount: 0,
-          failed: true
-        };
-      }
-    });
-
-    return { workspaces, sessions, results: new Map() };
+    // The archive is the authoritative usage source; existing projects only
+    // add their display names and never change the measured numbers.
+    const [summaries, archive] = await Promise.all([
+      this.source.listWorkspaces().catch(() => [] as WorkspaceSummary[]),
+      this.source.readArchive()
+    ]);
+    const workspaces: WorkspaceTelemetrySnapshot[] = summaries
+      .filter((workspace) => Boolean(workspace?.workspaceKey))
+      .map((workspace) => ({
+        workspaceKey: workspace.workspaceKey,
+        workspaceName: workspace.workspaceName || workspace.workspaceKey,
+        sessionCount: Math.max(0, Number(workspace.sessionCount) || 0),
+        listingFailed: false
+      }));
+    return { workspaces, archive, results: new Map() };
   }
 }
 

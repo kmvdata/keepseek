@@ -222,6 +222,9 @@ import {
   summarizeUsageLedger
 } from '../agent/usageLedger';
 import { UsageLedgerStore } from '../agent/usageLedgerStore';
+import { UsageArchiveStore } from '../agent/usageArchive/usageArchiveStore';
+import { ensureSessionArchived } from '../agent/usageArchive/lifecycle';
+import { backfillUsageArchive } from '../agent/usageArchive/archiveBackfill';
 import { applyReferenceCostView, buildReferenceCostView, ReferenceCostIndex } from '../agent/usageReferenceCosts';
 import { normalizeUsageTelemetryRange } from '../agent/globalUsageStats';
 import { UsageTelemetryService } from '../agent/globalUsageTelemetryService';
@@ -1525,10 +1528,18 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   }>();
   private readonly contextFileFingerprints = new WeakMap<ContextFile, string>();
   private readonly usageLedgerStore: UsageLedgerStore;
+  private readonly usageArchiveStore: UsageArchiveStore;
   private readonly globalUsageTelemetry: UsageTelemetryService;
   private pendingUsageTelemetryRequest = false;
   private webviewScriptReady = false;
   private readonly usageLedgerFlushes = new Map<string, Promise<void>>();
+  /** Records whose archive write failed; retried on the next write and before delete. */
+  private readonly pendingUsageArchive = new Map<string, {
+    workspaceKey: string;
+    workspaceName: string;
+    records: Map<string, import('../shared/types').ProviderUsageLedgerRecord>;
+  }>();
+  private usageArchiveBackfill?: Promise<void>;
   private readonly subagentUsageRecoveries = new Map<string, Promise<void>>();
   private readonly subagentRecoveryIncomplete = new Set<string>();
   private readonly restoredCacheObservations = new Set<string>();
@@ -1573,9 +1584,11 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       onSettled: () => this.flushSessionTitleCompletions()
     });
     this.usageLedgerStore = new UsageLedgerStore(this.globalStorageUri);
+    this.usageArchiveStore = new UsageArchiveStore(this.globalStorageUri);
     this.globalUsageTelemetry = new UsageTelemetryService({
       listWorkspaces: () => this.sessionStore.getAllWorkspaceSummaries(),
       listWorkspaceSessions: (workspaceKey) => this.sessionStore.getWorkspaceSessionSummaries(workspaceKey),
+      readArchive: () => this.usageArchiveStore.readAll(),
       readSessionLedger: async (sessionId) => {
         const page = await this.usageLedgerStore.readAll(sessionId);
         return { records: page.records, incomplete: page.incomplete, damagedBucketCount: page.damagedBucketCount };
@@ -4599,6 +4612,9 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     // Physical-attempt records are independently durable before the transport
     // proceeds; session summaries and UI are derived and may be coalesced.
     await this.usageLedgerStore.append(session.id, record);
+    // The durable fact is projected into the global archive right after the
+    // session ledger commit; a failed archive write is queued for retry.
+    await this.archiveUsageRecords(session.id, [record], session.workspaceKey, session.workspaceName);
     const previousSummary = summarizeUsageLedger(session.usageLedger);
     session.usageLedger = appendUsageLedgerRecord(session.usageLedger, record);
     if (record.cacheObservation && record.kind === 'usage_response') {
@@ -4614,6 +4630,84 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     this.queueUsageLedgerFlush(session);
   }
 
+  /** Projects durable ledger records into the global usage archive.
+   *
+   * A failed archive write never blocks a model turn: the records stay in the
+   * in-memory queue, are retried by the next write, and are always completed
+   * before any deletion path recycles the session ledger. */
+  private async archiveUsageRecords(
+    sessionId: string,
+    records: readonly import('../shared/types').ProviderUsageLedgerRecord[],
+    workspaceKey: string,
+    workspaceName: string
+  ): Promise<void> {
+    if (!records.length) return;
+    const queued = this.pendingUsageArchive.get(sessionId);
+    const merged = new Map(queued?.records ?? []);
+    for (const record of records) merged.set(`${record.requestId}\u0000${record.attemptIndex}`, record);
+    const pending = {
+      workspaceKey: workspaceKey || queued?.workspaceKey || '',
+      workspaceName: workspaceName || queued?.workspaceName || '',
+      records: merged
+    };
+    this.pendingUsageArchive.set(sessionId, pending);
+    await this.flushPendingUsageArchive(sessionId);
+  }
+
+  private async flushPendingUsageArchive(sessionId: string): Promise<void> {
+    const pending = this.pendingUsageArchive.get(sessionId);
+    if (!pending) return;
+    try {
+      await this.usageArchiveStore.append(sessionId, [...pending.records.values()], {
+        workspaceKey: pending.workspaceKey,
+        workspaceName: pending.workspaceName
+      });
+      // Only the exact batch that committed is dropped: a callback that arrived
+      // during the write kept its own snapshot in the queue.
+      if (this.pendingUsageArchive.get(sessionId) === pending) this.pendingUsageArchive.delete(sessionId);
+    } catch (error) {
+      // The usage fact remains in the session ledger, and this queue keeps the
+      // retry obligation. Never rethrow: an archive outage must not fail a turn.
+      console.warn('[KeepSeek] Usage archive write failed; records queued for retry.', error);
+    }
+  }
+
+  /** Deletion-time guarantee: the usage fact is copied into the global archive
+   * and its attribution anonymized before the session ledger may be recycled.
+   * Throws on failure so the caller keeps the ledger bytes for a later pass. */
+  private async archiveAndAnonymizeDeletedSession(
+    sessionId: string,
+    workspaceKey: string,
+    workspaceName: string
+  ): Promise<void> {
+    await ensureSessionArchived(
+      { archive: this.usageArchiveStore, ledger: this.usageLedgerStore },
+      sessionId,
+      workspaceKey,
+      workspaceName
+    );
+    await this.usageArchiveStore.anonymizeSession(sessionId);
+  }
+
+  /** One-time, resumable copy of existing session ledgers into the archive.
+   * Runs off the startup path; a failed or interrupted run retries later. */
+  private startUsageArchiveBackfill(): Promise<void> {
+    return this.usageArchiveBackfill ??= backfillUsageArchive({
+      archive: this.usageArchiveStore,
+      source: {
+        listWorkspaces: () => this.sessionStore.getAllWorkspaceSummaries(),
+        listWorkspaceSessions: (workspaceKey) => this.sessionStore.getWorkspaceSessionSummaries(workspaceKey),
+        readSessionLedger: async (sessionId) => {
+          const page = await this.usageLedgerStore.readAll(sessionId);
+          return { records: page.records, incomplete: page.incomplete, damagedBucketCount: page.damagedBucketCount };
+        }
+      }
+    }).then(() => undefined).catch((error) => {
+      this.usageArchiveBackfill = undefined;
+      console.warn('[KeepSeek] Usage archive backfill failed; it retries on the next launch.', error);
+    });
+  }
+
   private queueUsageLedgerFlush(session: ChatSession): void {
     if (this.usageLedgerFlushes.has(session.id)) return;
     let succeeded = false;
@@ -4621,6 +4715,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       const snapshot = normalizeUsageLedgerValue(session.usageLedger);
       const pendingRecords = snapshot?.records.filter(record => !this.usageLedgerStore.hasDurableRecord?.(session.id, record)) ?? [];
       if (pendingRecords.length) await this.usageLedgerStore.appendMany(session.id, pendingRecords);
+      if (pendingRecords.length) await this.archiveUsageRecords(session.id, pendingRecords, session.workspaceKey, session.workspaceName);
       const rebuilt = await this.usageLedgerStore.current(session.id);
       // Live usage callbacks already remember new observations. Historical
       // cache families only need replaying once when this session is restored.
@@ -5217,6 +5312,14 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       for (const id of uniqueSessionIds) {
         this.cancelSessionTitleWork(id);
       }
+      // Capture attribution before the summaries disappear from the store.
+      const archiveAttribution = new Map(uniqueSessionIds.map((id) => {
+        const summary = this.sessionStore.getSessionSummaries().find((item) => item.id === id);
+        return [id, {
+          workspaceKey: summary?.workspaceKey || this.sessionStore.workspaceKey,
+          workspaceName: summary?.workspaceName || ''
+        }] as const;
+      }));
       const result = await this.sessionStore.deleteSessions(uniqueSessionIds);
       if (!result.deletedCount) {
         return;
@@ -5228,7 +5331,21 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         this.changeSets.clearSession(sessionId);
         this.draftRuns.clearSession(sessionId);
         this.taskPlansBySession.delete(sessionId);
-        await this.usageLedgerStore.deleteSession(sessionId);
+        // Manual deletion bypasses SessionAssociatedDataCleanup, so the usage
+        // fact is archived and anonymized before the ledger bytes go away.
+        const attribution = archiveAttribution.get(sessionId);
+        let usageArchived = false;
+        try {
+          await this.archiveAndAnonymizeDeletedSession(sessionId,
+            attribution?.workspaceKey ?? this.sessionStore.workspaceKey, attribution?.workspaceName ?? '');
+          usageArchived = true;
+        } catch (error) {
+          console.warn('[KeepSeek] Usage archive step failed before session deletion; ledger retained.', error);
+        }
+        if (usageArchived) {
+          this.pendingUsageArchive.delete(sessionId);
+          await this.usageLedgerStore.deleteSession(sessionId);
+        }
         this.referenceCostViews.delete(sessionId);
         await this.droppedFileUploads.abortSession(sessionId);
         await this.forgetSessionAttachments(sessionId);
@@ -11701,6 +11818,9 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       // Quarantined corruption is kept for a week so it can be reported, then removed.
       // This runs off the startup path and never gates the composer.
       if (this.approvalDataReady) void this.sweepQuarantinedStorage();
+      // Existing session ledgers are copied into the global archive once, off
+      // the startup path. An interrupted run repeats idempotently.
+      if (this.approvalDataReady) void this.startUsageArchiveBackfill();
       void this.droppedFileUploads.cleanupStale().catch(() => undefined);
       void this.refreshBalance();
       void Promise.all([subagentTask, validationTask]);
@@ -12784,7 +12904,11 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       onUsageLedgerRecord: async record => {
         const latest = this.sessionStore.getSessionById(sessionId);
         if (latest) await this.applyUsageLedgerRecord(latest, record);
-        else await this.usageLedgerStore.append(sessionId, record);
+        else {
+          await this.usageLedgerStore.append(sessionId, record);
+          // Session is gone: the archive appends with anonymous attribution.
+          await this.archiveUsageRecords(sessionId, [record], '', '');
+        }
       },
       onBudgetChanged: async next => {
         const latest = this.sessionStore.getSessionById(sessionId);
@@ -12838,7 +12962,10 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         const onUsageLedgerRecord = async (record: import('../shared/types').ProviderUsageLedgerRecord) => {
           const latest = this.sessionStore.getSessionById(sessionId);
           if (latest) await this.applyUsageLedgerRecord(latest, record);
-          else await this.usageLedgerStore.append(sessionId, record);
+          else {
+            await this.usageLedgerStore.append(sessionId, record);
+            await this.archiveUsageRecords(sessionId, [record], '', '');
+          }
         };
         const common = {
           globalStorageUri: this.globalStorageUri, workspaceKey: this.sessionStore.workspaceKey,

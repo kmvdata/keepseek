@@ -130,9 +130,14 @@ export class UsageLedgerStore {
     };
   }
 
-  public async readAll(sessionId: string, taskId?: string): Promise<UsageLedgerPage> {
+  public async readAll(
+    sessionId: string,
+    taskId?: string,
+    options: { includeDeleted?: boolean } = {}
+  ): Promise<UsageLedgerPage> {
     if (!this.globalStorageUri) return { records: [], total: 0, incomplete: false, damagedBucketCount: 0 };
-    const { records, damagedBucketCount } = await this.enqueue(sessionId, () => this.collectRecords(sessionId, taskId));
+    const includeDeleted = options.includeDeleted === true;
+    const { records, damagedBucketCount } = await this.enqueue(sessionId, () => this.collectRecords(sessionId, taskId, includeDeleted));
     return {
       records,
       total: records.length,
@@ -243,7 +248,11 @@ export class UsageLedgerStore {
     }
   }
 
-  private async collectRecords(sessionId: string, taskId?: string): Promise<{
+  private async collectRecords(
+    sessionId: string,
+    taskId?: string,
+    includeDeleted = false
+  ): Promise<{
     records: ProviderUsageLedgerRecord[];
     damagedBucketCount: number;
   }> {
@@ -258,7 +267,9 @@ export class UsageLedgerStore {
     // Bucket reads already answered "is anything stored here". Asking the shared
     // tombstone journal for a session with no stored records only adds startup
     // I/O for the blank conversation every launch opens.
-    if (records.length && (this.deletedSessions.has(sessionId)
+    // Cleanup runs after the tombstone is durable, so the archival copy before
+    // physical reclamation reads the buckets without that filter.
+    if (!includeDeleted && records.length && (this.deletedSessions.has(sessionId)
       || (this.globalStorageUri && await new SessionDeletionAuthority(this.globalStorageUri).isSessionIdDeleted(sessionId)))) {
       return { records: [], damagedBucketCount: 0 };
     }

@@ -2,6 +2,8 @@ import * as vscode from 'vscode';
 import { ToolEvidenceStore } from '../agent/evidence/store';
 import { SubagentStore } from '../agent/subagents/store';
 import { UsageLedgerStore } from '../agent/usageLedgerStore';
+import { UsageArchiveStore } from '../agent/usageArchive/usageArchiveStore';
+import { ensureSessionArchived } from '../agent/usageArchive/lifecycle';
 import { InteractionTraceCleanup } from '../agent/logging/interactionTrace';
 import { ChangeSetStore, deleteStoredChangeSetsForSession, hasStoredChangeSetsForSession } from '../edits/changeSetStore';
 import { DraftRunStore } from '../runs/draftRunStore';
@@ -49,10 +51,10 @@ export class SessionAssociatedDataCleanup {
     const runs = this.live.draftRuns ?? new DraftRunStore(this.root);
     const ledger = this.live.usageLedgerStore ?? new UsageLedgerStore(this.root);
     const previews = new AttachmentPreviewStore(this.root);
+    const archive = new UsageArchiveStore(this.root);
     const stores: Array<[string, string[], () => Promise<unknown>]> = [
       ['evidence', ['chat-sessions'], () => evidence.deleteSessionEvidence(sessionId)],
       ['subagents', ['chat-sessions'], () => subagents.deleteSession(sessionId)],
-      ['usage-ledger', ['usage-ledger'], () => ledger.deleteSession(sessionId)],
       ['change-sets', ['change-sets', 'change-sets.json'], () => this.live.changeSets
         ? this.live.changeSets.deleteSession(sessionId) : deleteStoredChangeSetsForSession(this.root, sessionId)],
       // Per-session shards live under the store directory; the deleted session's
@@ -65,6 +67,14 @@ export class SessionAssociatedDataCleanup {
           result.unverifiedSources += traces.unverifiedSources;
           result.pendingReasons.push('interaction-traces:ownership_unverified');
         }
+      }],
+      // Must run last: the usage fact is copied into the global archive and
+      // anonymized before the session ledger itself may be reclaimed. Any
+      // failure keeps the ledger bytes so a later pass retries the whole step.
+      ['usage-ledger', ['usage-archive', 'usage-ledger'], async () => {
+        await ensureSessionArchived({ archive, ledger }, sessionId, workspaceKey);
+        await archive.anonymizeSession(sessionId);
+        await ledger.deleteSession(sessionId);
       }]
     ];
     for (const [name, paths, reclaim] of stores) {
