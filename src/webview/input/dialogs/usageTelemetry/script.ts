@@ -528,18 +528,14 @@ export const usageTelemetryStateFragment: WebviewFragment = {
 
       function usageTelemetryRequest(refresh) {
         usageTelemetryState.requestId = usageTelemetryNextRequestId();
-        if (usageTelemetryNotice) {
-          usageTelemetryNotice.textContent = '';
-          usageTelemetryNotice.classList.add('hidden');
+        // Switching ranges or refreshing re-renders over the existing panel:
+        // hiding the content here makes the whole dialog blank out for a frame
+        // and reads as a flash. Only the very first load shows the loading row.
+        if (!usageTelemetryState.data) {
+          if (usageTelemetryEmpty) usageTelemetryEmpty.classList.add('hidden');
+          if (usageTelemetryContent) usageTelemetryContent.classList.add('hidden');
+          if (usageTelemetryLoading) usageTelemetryLoading.classList.remove('hidden');
         }
-        if (usageTelemetryAttemptsNotice) {
-          usageTelemetryAttemptsNotice.textContent = '';
-          usageTelemetryAttemptsNotice.classList.add('hidden');
-        }
-        if (usageTelemetryLoading) usageTelemetryLoading.classList.remove('hidden');
-        if (usageTelemetryEmpty) usageTelemetryEmpty.classList.add('hidden');
-        if (usageTelemetryContent) usageTelemetryContent.classList.add('hidden');
-        if (usageTelemetryRefreshBtn) usageTelemetryRefreshBtn.disabled = true;
         vscode.postMessage({
           type: 'getUsageTelemetry',
           requestId: usageTelemetryState.requestId,
@@ -554,10 +550,16 @@ export const usageTelemetryStateFragment: WebviewFragment = {
           return;
         }
         if (!message || message.requestId !== usageTelemetryState.requestId) return;
-        usageTelemetryState.requestId = '';
-        if (usageTelemetryLoading) usageTelemetryLoading.classList.add('hidden');
-        if (usageTelemetryRefreshBtn) usageTelemetryRefreshBtn.disabled = false;
+        // One request can answer twice: a cached paint, then the settled scan.
+        // Keep the request open until the final message so the scan result is
+        // applied instead of being dropped as a stale request.
+        var settled = message.refreshing !== true;
+        if (settled) {
+          usageTelemetryState.requestId = '';
+          if (usageTelemetryRefreshBtn) usageTelemetryRefreshBtn.disabled = false;
+        }
         if (message.error) {
+          if (usageTelemetryLoading) usageTelemetryLoading.classList.add('hidden');
           usageTelemetryState.data = null;
           if (usageTelemetryContent) usageTelemetryContent.classList.add('hidden');
           if (usageTelemetryEmpty) usageTelemetryEmpty.classList.add('hidden');
@@ -573,6 +575,8 @@ export const usageTelemetryStateFragment: WebviewFragment = {
         }
         var data = message.data || null;
         if (data && data.range && data.range !== usageTelemetryState.range) return;
+        if (!data) return;
+        if (usageTelemetryLoading) usageTelemetryLoading.classList.add('hidden');
         usageTelemetryState.data = data;
         usageTelemetryRender();
       }
