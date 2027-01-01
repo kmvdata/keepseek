@@ -86,7 +86,9 @@ export interface ContextEpochState {
   commandRecoveryDsmlResultHashes?: string[];
   noProgress?: { fingerprint: string; repeats: number; strategyWarningIssued: boolean; recent?: string[];
     /** Automatic in-run strategy recoveries already spent for this epoch. */
-    strategyRecoveries?: number };
+    strategyRecoveries?: number;
+    /** The single extra read-only probe spent outside the strategy budget. */
+    noContentRecoveries?: number };
   /**
    * Boundary of the original request history retained after a capacity-trimmed
    * rollover. Persisted so a resumed run cannot resurrect dropped recent turns.
@@ -399,32 +401,116 @@ export function createTaskPlanProgressHash(plan: TaskPlan): string {
 
 export const DEFAULT_MAX_STRATEGY_RECOVERIES = 1;
 export const MAX_STRATEGY_RECOVERIES = 2;
+/** One extra read-only probe is allowed on top of the strategy budget, and it
+ * is tracked separately so the strategy cap above stays an exact bound. */
+export const MAX_NO_CONTENT_RECOVERIES = 1;
+
+/** `no_body_delivery` is the canonical "nothing usable was delivered" marker:
+ * it deliberately has no hash of its own, so an envelope without a body never
+ * fabricates a distinct fact. */
+export const NO_BODY_DELIVERY_FACT = 'no_body_delivery';
+
+/** What kind of observation a fact is. The stop condition reads this instead of
+ * comparing result bytes, so "the same bytes came back again" and "nothing new
+ * was delivered" stop sharing one meaning. */
+export type ProgressFactCategory = 'delivered' | 'read_result' | 'empty_result' | 'failure' | 'no_body_delivery';
+
+export interface ProgressFact {
+  fingerprint: string;
+  category: ProgressFactCategory;
+}
+
+/** Bare strings come from persisted windows and older callers; they carry no
+ * category, so they are never treated as "nothing delivered" or "pure read". */
+export function progressFactCategory(fact: string | ProgressFact): ProgressFactCategory | undefined {
+  return typeof fact === 'string' ? undefined : fact.category;
+}
+
+function progressFactFingerprint(fact: string | ProgressFact): string {
+  return typeof fact === 'string' ? fact : fact.fingerprint;
+}
+
+/** Tools whose result is only information read back, never a new effect. */
+const READ_ONLY_PROGRESS_TOOLS = new Set([
+  'keepseek_search_workspace', 'keepseek_search_session_archive',
+  'keepseek_read_workspace_file', 'keepseek_read_workspace_file_range',
+  'keepseek_read_workspace_diagnostics', 'keepseek_list_workspace_files',
+  'keepseek_list_workspace_directory', 'keepseek_find_symbol', 'keepseek_find_references',
+  'keepseek_get_document_symbols', 'keepseek_get_workspace_symbols',
+  'keepseek_git_status', 'keepseek_git_current_branch', 'keepseek_git_diff',
+  'keepseek_git_create_patch', 'keepseek_git_suggest_commit_message',
+  'keepseek_read_evidence', 'keepseek_read_subagent_result', 'keepseek_read_plugin_skill',
+  'keepseek_browser_list_tabs', 'keepseek_browser_tabs', 'keepseek_browser_read'
+]);
+
+/** Retrieval tools whose result is described by the normalized query and count,
+ * so two empty answers to the same query are one fact and an empty answer is
+ * still distinguishable from "the same bytes came back again". */
+const RETRIEVAL_PROGRESS_TOOLS = new Set([
+  'keepseek_search_workspace', 'keepseek_search_session_archive',
+  'keepseek_find_symbol', 'keepseek_find_references',
+  'keepseek_get_document_symbols', 'keepseek_get_workspace_symbols',
+  'keepseek_list_workspace_files', 'keepseek_list_workspace_directory',
+  'keepseek_browser_list_tabs'
+]);
+
+/** Query spelling is not progress: only its normalized form enters a fact. */
+function normalizeProgressQuery(value: unknown): string {
+  return typeof value === 'string' ? value.toLowerCase().replace(/\s+/gu, ' ').trim().slice(0, 200) : '';
+}
 
 export function observeNoProgress(
   previous: ContextEpochState['noProgress'],
-  observation: string | readonly string[],
-  maxStrategyRecoveries: number = DEFAULT_MAX_STRATEGY_RECOVERIES
+  observation: string | ProgressFact | readonly (string | ProgressFact)[],
+  maxStrategyRecoveries: number = DEFAULT_MAX_STRATEGY_RECOVERIES,
+  options: { allowReadOnlyProbe?: boolean } = {}
 ): { state: NonNullable<ContextEpochState['noProgress']>; action: 'none' | 'warn' | 'recover' | 'stop' } {
-  const facts = [...new Set(typeof observation === 'string' ? [observation] : observation)].filter(x => x !== 'no_body_delivery');
+  const entries: Array<string | ProgressFact> = typeof observation === 'string'
+    ? [observation]
+    : Array.isArray(observation) ? (observation as readonly (string | ProgressFact)[]).slice() : [observation as ProgressFact];
+  const byFingerprint = new Map<string, ProgressFactCategory | undefined>();
+  for (const entry of entries) {
+    const value = progressFactFingerprint(entry);
+    if (!value || value === NO_BODY_DELIVERY_FACT) continue;
+    byFingerprint.set(value, progressFactCategory(entry));
+  }
+  const facts = [...byFingerprint.keys()];
+  const categories = [...byFingerprint.values()];
   const recent = [...(previous?.recent ?? (previous ? [previous.fingerprint] : []))];
   const repeated = !facts.length || facts.every(fact => recent.includes(fact));
-  const fingerprint = facts.length === 1 ? facts[0] : facts.length ? createHash('sha256').update(facts.slice().sort().join(':')).digest('hex') : 'no_body_delivery';
+  const fingerprint = facts.length === 1 ? facts[0]! : facts.length
+    ? createHash('sha256').update(facts.slice().sort().join(':')).digest('hex') : NO_BODY_DELIVERY_FACT;
   for (const fact of facts) { const index = recent.indexOf(fact); if (index >= 0) recent.splice(index, 1); recent.push(fact); }
   const repeats = repeated ? (previous?.repeats ?? 0) + 1 : 0;
   const warned = repeated && (previous?.strategyWarningIssued ?? false);
   const recoveries = previous?.strategyRecoveries ?? 0;
+  const noContentRecoveries = previous?.noContentRecoveries ?? 0;
+  // A byte-identical pure read is not a loop: budgets and the existing loop
+  // detectors own that case, so it can warn but never recover or stop.
+  const readOnlyOnly = facts.length > 0 && categories.every(category => category === 'read_result');
+  // "Nothing new was delivered" is a different fact from "the same bytes came
+  // back again". It earns one extra read-only probe, tracked apart from the
+  // strategy budget, so a legitimate empty answer cannot end the task.
+  const noContent = !facts.length || categories.every(category =>
+    category === 'empty_result' || category === 'no_body_delivery');
   // Repeats stay monotonic: an automatic strategy change never resets the
   // window or grants budget, so the next identical batch still counts as one.
   const recoveryBudget = Number.isSafeInteger(maxStrategyRecoveries) && maxStrategyRecoveries > 0
     ? Math.min(maxStrategyRecoveries, MAX_STRATEGY_RECOVERIES) : DEFAULT_MAX_STRATEGY_RECOVERIES;
-  const action = !repeated ? 'none' : warned && repeats >= 2
-    ? (recoveries < recoveryBudget ? 'recover' : 'stop') : 'warn';
+  const probe = options.allowReadOnlyProbe !== false && noContent && noContentRecoveries < MAX_NO_CONTENT_RECOVERIES;
+  const action = !repeated ? 'none' : readOnlyOnly ? 'warn' : warned && repeats >= 2
+    ? (probe || recoveries < recoveryBudget ? 'recover' : 'stop') : 'warn';
+  const spentProbe = action === 'recover' && probe && !(recoveries < recoveryBudget);
   return { state: { fingerprint, repeats, recent: recent.slice(-64), strategyWarningIssued: action !== 'none',
-    strategyRecoveries: action === 'recover' ? recoveries + 1 : recoveries }, action };
+    strategyRecoveries: action === 'recover' && !spentProbe ? recoveries + 1 : recoveries,
+    noContentRecoveries: spentProbe ? noContentRecoveries + 1 : noContentRecoveries }, action };
 }
 
 /** Version 1 extension fields are optional for old checkpoints; malformed new
- * state fails closed so restart cannot erase a loop or fabricate a gain. */
+ * state fails closed so restart cannot erase a loop or fabricate a gain.
+ * `strategyRecoveries` uses the same cap `observeNoProgress` applies to its
+ * budget, and a recovered user turn resets it to 0, so a valid record never
+ * exceeds this bound. */
 export function validEpochProgressState(epoch: ContextEpochState): boolean {
   const progress = epoch.noProgress, compression = epoch.compression;
   return (!progress || (typeof progress.fingerprint === 'string' && Number.isSafeInteger(progress.repeats) && progress.repeats >= 0
@@ -432,6 +518,9 @@ export function validEpochProgressState(epoch: ContextEpochState): boolean {
     && (progress.strategyRecoveries === undefined
       || (Number.isSafeInteger(progress.strategyRecoveries) && progress.strategyRecoveries >= 0
         && progress.strategyRecoveries <= MAX_STRATEGY_RECOVERIES))
+    && (progress.noContentRecoveries === undefined
+      || (Number.isSafeInteger(progress.noContentRecoveries) && progress.noContentRecoveries >= 0
+        && progress.noContentRecoveries <= MAX_NO_CONTENT_RECOVERIES))
     && (!progress.recent || (Array.isArray(progress.recent)
       && progress.recent.length <= 64 && progress.recent.every(x => typeof x === 'string' && x.length <= 128)))))
     && (!compression || (/^[a-f0-9]{64}$/u.test(compression.fingerprint)
@@ -450,6 +539,17 @@ export function validEpochProgressState(epoch: ContextEpochState): boolean {
       && epoch.commandRecoveryDsmlResultHashes.every(hash => typeof hash === 'string' && /^[a-f0-9]{64}$/u.test(hash))));
 }
 
+/** A failed tool result is compared by what failed, never by its whole payload:
+ * the same tool rejecting for the same reason stays one repeated observation,
+ * while another tool or another rejection is new information for the model. */
+function failureProgressFingerprint(toolName: string, record: Record<string, unknown>): string | undefined {
+  if (record.ok !== false) return undefined;
+  const errorType = typeof record.errorType === 'string' && record.errorType ? record.errorType : undefined;
+  if (!errorType) return undefined;
+  const error = typeof record.error === 'string' ? record.error.replace(/\s+/gu, ' ').trim().slice(0, 200) : '';
+  return createHash('sha256').update(stableStringify({ failure: { toolName, errorType, error } })).digest('hex');
+}
+
 /** Information actually delivered, independent of evidence IDs, query spelling
  * and self-reported plan completion. Scope is the enclosing logical task. */
 export function visibleProgressFingerprint(toolName: string, content: string): string | undefined {
@@ -459,6 +559,8 @@ export function visibleProgressFingerprint(toolName: string, content: string): s
   if (value && typeof value === 'object' && !Array.isArray(value)) {
     const record = value as Record<string, unknown>;
     if (record.bodyDelivered === false || record.errorType === 'evidence_capacity_blocked') return undefined;
+    const failure = failureProgressFingerprint(toolName, record);
+    if (failure) return failure;
     if (toolName === 'keepseek_read_subagent_result' && typeof record.content === 'string') {
       if (!record.content || record.ok !== true) return undefined;
       return createHash('sha256').update(stableStringify({
@@ -489,4 +591,42 @@ export function visibleProgressFingerprint(toolName: string, content: string): s
     ].includes(key)).map(([key, child]) => [key, normalize(child)]));
   };
   return createHash('sha256').update(stableStringify(normalize(value))).digest('hex');
+}
+
+/** The same observation as `visibleProgressFingerprint`, but tagged with what
+ * kind of fact it is. Callers that observe progress use this, so the stop
+ * condition can tell an unchanged read from an empty retrieval.
+ *
+ * An empty retrieval keeps its normalized query and count: `count: 0` is marked
+ * as its own category instead of collapsing into `no_body_delivery`, and an
+ * envelope without a body still returns `undefined` (the caller substitutes the
+ * canonical no-body fact). */
+export function visibleProgressFact(toolName: string, content: string): ProgressFact | undefined {
+  if (toolName === 'keepseek_update_plan' || toolName === 'keepseek_delegation_checkpoint') return undefined;
+  let value: unknown;
+  try { value = JSON.parse(content); } catch { value = content; }
+  const record = value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown> : undefined;
+  if (record) {
+    const failure = failureProgressFingerprint(toolName, record);
+    if (failure) return { fingerprint: failure, category: 'failure' };
+    if (RETRIEVAL_PROGRESS_TOOLS.has(toolName)) {
+      const count = typeof record.count === 'number' && Number.isFinite(record.count) ? record.count : undefined;
+      const empty = record.emptyResult === true || count === 0;
+      const delivered = visibleProgressFingerprint(toolName, content);
+      const fingerprint = createHash('sha256').update(stableStringify({
+        retrieval: {
+          toolName,
+          query: normalizeProgressQuery(record.query ?? record.symbolName ?? record.path ?? record.pattern),
+          count,
+          empty,
+          delivered
+        }
+      })).digest('hex');
+      return { fingerprint, category: empty ? 'empty_result' : 'read_result' };
+    }
+  }
+  const fingerprint = visibleProgressFingerprint(toolName, content);
+  if (!fingerprint) return undefined;
+  return { fingerprint, category: READ_ONLY_PROGRESS_TOOLS.has(toolName) ? 'read_result' : 'delivered' };
 }

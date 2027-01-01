@@ -39,6 +39,9 @@ export const DEFAULT_AGENT_MAX_TOOL_CALLS = 0;
 export const DEFAULT_AGENT_MAX_MODEL_REQUESTS = 0;
 export const DEFAULT_SUBAGENT_MAX_MODEL_REQUESTS = 12;
 export const DEFAULT_AGENT_MAX_CONTINUATIONS = 1;
+/** Automatic in-run strategy recoveries before a no-progress loop stops. */
+export const DEFAULT_AGENT_MAX_NO_PROGRESS_RECOVERIES = 2;
+export const MAX_AGENT_MAX_NO_PROGRESS_RECOVERIES = 2;
 export const DEFAULT_AGENT_MAX_CONTEXT_EPOCH_ROLLOVERS = 0;
 export const DEFAULT_SUBAGENT_MAX_CONTEXT_EPOCH_ROLLOVERS = 3;
 export const DEFAULT_AGENT_MAX_TREE_UPSTREAM_TOKENS = 0;
@@ -378,6 +381,12 @@ export function getConfiguredAgentMaxModelRequests(subagent = false): number {
 export function getConfiguredAgentMaxContinuations(): number {
   return normalizeIntegerInRange(vscode.workspace.getConfiguration(KEEPSEEK_CONFIGURATION_NAMESPACE).get(
     'agent.maxContinuations', DEFAULT_AGENT_MAX_CONTINUATIONS), 0, 8, DEFAULT_AGENT_MAX_CONTINUATIONS);
+}
+
+export function getConfiguredAgentMaxNoProgressRecoveries(): number {
+  return normalizeIntegerInRange(vscode.workspace.getConfiguration(KEEPSEEK_CONFIGURATION_NAMESPACE).get(
+    'agent.maxNoProgressRecoveries', DEFAULT_AGENT_MAX_NO_PROGRESS_RECOVERIES),
+    1, MAX_AGENT_MAX_NO_PROGRESS_RECOVERIES, DEFAULT_AGENT_MAX_NO_PROGRESS_RECOVERIES);
 }
 
 export function getConfiguredAgentMaxContextEpochRollovers(): number {

@@ -65,6 +65,10 @@
         "title": "KeepSeek: Open Chat"
       },
       {
+        "command": "keepseek.openUsageTelemetry",
+        "title": "KeepSeek: Usage Telemetry / 用量遥测台"
+      },
+      {
         "command": "keepseek.addCurrentFileToContext",
         "title": "KeepSeek: Add Current File to Context"
       },
@@ -400,6 +404,14 @@
           "maximum": 8,
           "scope": "window",
           "markdownDescription": "Maximum automatic continuations after length or pause_turn stops. / length 或 pause_turn 后自动续写的次数上限。"
+        },
+        "kmvdata.keepseek.agent.maxNoProgressRecoveries": {
+          "type": "integer",
+          "default": 2,
+          "minimum": 1,
+          "maximum": 2,
+          "scope": "window",
+          "markdownDescription": "Automatic in-run strategy recoveries before a no-progress loop stops the task. Repeated byte-identical read-only results warn only and never stop; an envelope that delivered no body gets one extra read-only probe. / 无进展循环终止任务前自动允许的换策略次数；纯只读的逐字节相同结果只提醒不终止，未交付正文的信封额外允许一次只读探查。"
         },
         "kmvdata.keepseek.agent.maxContextEpochRollovers": {
           "type": "integer",

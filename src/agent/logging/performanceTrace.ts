@@ -71,7 +71,7 @@ export function subscribeLocalPerformance(listener: (event: InteractionTraceEven
 }
 const KEYS = new Set(['activationId', 'runtimeMarker', 'packageVersion', 'requestProtocolVersion', 'supportedRequestProtocolVersion', 'supportedToolSchemaVersion', 'supportedToolSchemaSha256',
   'sessionId', 'taskId', 'epochIndex', 'requestId', 'attempt', 'attemptIndex', 'phase', 'status', 'ok', 'reason',
-  'stopReason', 'finishReason', 'toolName', 'durationMs', 'elapsedMs', 'headersMs', 'firstContentMs', 'firstChunkMs',
+  'stopReason', 'finishReason', 'toolName', 'toolNames', 'factCategories', 'action', 'durationMs', 'elapsedMs', 'headersMs', 'firstContentMs', 'firstChunkMs',
   'estimatedPromptTokens', 'afterEstimatedPromptTokens', 'netReleasedTokens', 'summaryInputTokens', 'summaryOutputTokens',
   'protectedMessageCount', 'compressibleMessageCount', 'bytesWritten', 'objectsWritten', 'snapshotMs', 'encodeMs', 'commitMs',
   'loadMs', 'queueMs', 'processingMs', 'queueDepth', 'childId', 'nodesVisited', 'hashMs', 'objectIoMs', 'eventLoopMaxMs', 'eventLoopP95Ms', 'droppedEvents', 'bodyDelivered', 'envelopeBytes', 'modelMaxOutputTokens', 'costKnown',

@@ -64,6 +64,7 @@ import { refusesNewImages, resolveImageLaneCapability } from './multimodal/image
 import {
   getConfiguredMaxRepairIterations,
   getConfiguredMaxValidationRuns,
+  getConfiguredAgentMaxNoProgressRecoveries,
   getConfiguredModelUsagePricing,
   getConfiguredRequestRetryBaseMs
 } from '../shared/config';
@@ -155,7 +156,8 @@ import {
   isValidationAuthorizationValid,
   validationAuthorizationRegistry
 } from './tools/toolAuthorization';
-import type { KeepseekLanguage } from '../shared/i18n';
+import { localize, type KeepseekLanguage } from '../shared/i18n';
+import { redactSensitiveReviewText } from '../approvals/sensitiveText';
 import { isReadableTextContent, shouldSkipTextUri } from '../shared/textFileGuards';
 import {
   createDeleteDraftEdit as createDeleteDraftEditV1,
@@ -249,11 +251,18 @@ import {
   createHostFallbackSummary,
   createTaskPlanProgressHash,
   createWorkFingerprint,
+  NO_BODY_DELIVERY_FACT,
   observeNoProgress,
+  visibleProgressFact,
   visibleProgressFingerprint,
   shouldRolloverForSoftContextPressure,
-  type ContextEpochRolloverReason
+  type ContextEpochRolloverReason,
+  type ProgressFact
 } from './contextEpoch';
+
+/** Scope-free name: which tool repeated is auditable without its arguments. */
+const normalizedProgressToolName = (name: string): string => name.replace(/^keepseek_/u, '').slice(0, 64);
+const NO_BODY_DELIVERY_PROGRESS_FACT: ProgressFact = { fingerprint: NO_BODY_DELIVERY_FACT, category: 'no_body_delivery' };
 
 const CONTEXT_BUDGET_SAFETY_RESERVE_TOKENS = 2_048;
 
@@ -2104,11 +2113,14 @@ export class AgentLoop {
       const responseFunctionOutputs: OpenAiResponsesItem[] = [];
       const anthropicToolResults: AnthropicUserContentBlock[] = [];
       const acceptedEmulatedHandoffs: Array<{ toolCallId: string; toolName: string }> = [];
-      const batchWorkFingerprints: string[] = [];
+      const batchProgressFacts: ProgressFact[] = [];
+      const batchProgressTools: string[] = [];
+      const batchFailureNotes: string[] = [];
       let rolloverAfterBatchReason: ContextEpochRolloverReason | undefined;
       let strategyWarningAfterBatch = false;
       let noProgressStopAfterBatch = false;
       let noProgressRecoverAfterBatch = false;
+      let noProgressRepeatTools: string[] = [];
       const performToolCall = async (toolCall: DeepSeekToolCall): Promise<string> => {
         const toolStarted = performance.now();
         this.throwIfAborted(request.signal, request.language);
@@ -2401,6 +2413,8 @@ export class AgentLoop {
             errorType: readToolResultErrorType(rawToolResult)
           });
           if (epoch.failures.length > 200) epoch.failures.splice(0, epoch.failures.length - 200);
+          const failureNote = readToolResultFailureNote(rawToolResult);
+          if (failureNote) batchFailureNotes.push(`${toolCall.function.name}: ${failureNote}`);
         }
         runDetailsBuilderRef.current?.recordToolResult(toolCall.id, toolCall.function.name, rawToolResult);
         taskPlan.finishTool(toolCall.function.name, rawToolResult);
@@ -2517,7 +2531,12 @@ export class AgentLoop {
         });
         epoch.idempotency.push(fingerprint);
         if (epoch.idempotency.length > 2_000) epoch.idempotency.splice(0, epoch.idempotency.length - 2_000);
-        batchWorkFingerprints.push(visibleProgressFingerprint(toolCall.function.name, shapedToolResult.content) ?? 'no_body_delivery');
+        // The fact category is kept beside the hash: "same bytes again" and
+        // "nothing new was delivered" are different observations even though
+        // both are evidence, and equivalent arguments must warn about a repeat.
+        batchProgressFacts.push(visibleProgressFact(toolCall.function.name, shapedToolResult.content)
+          ?? NO_BODY_DELIVERY_PROGRESS_FACT);
+        batchProgressTools.push(normalizedProgressToolName(toolCall.function.name));
         if (shapedToolResult.content !== rawToolResult) {
           runDetailsBuilderRef.current?.recordToolResult(toolCall.id, toolCall.function.name, shapedToolResult.content, { deliveryOnly: true });
         }
@@ -2731,10 +2750,18 @@ export class AgentLoop {
       // A model has no opportunity to react between parallel calls from the
       // same response. Observe one canonical fingerprint per completed batch,
       // so duplicate calls inside that batch cannot manufacture a warning.
-      if (batchWorkFingerprints.length) {
-        const progress = observeNoProgress(epoch.noProgress, batchWorkFingerprints);
+      if (batchProgressFacts.length) {
+        const progress = observeNoProgress(epoch.noProgress, batchProgressFacts,
+          getConfiguredAgentMaxNoProgressRecoveries());
         epoch.noProgress = progress.state;
-        trace.record({ type: 'progress_observation', epochIndex: epoch.index, status: progress.action });
+        noProgressRepeatTools = progress.action === 'none'
+          ? [] : [...new Set(batchProgressTools)].slice(0, 6);
+        // Auditable scalars only: the action, the normalized tool names and the
+        // fact categories, never query text, arguments or result bodies.
+        trace.record({ type: 'progress_observation', epochIndex: epoch.index, status: progress.action,
+          action: progress.action,
+          toolNames: noProgressRepeatTools.join(','),
+          factCategories: [...new Set(batchProgressFacts.map(fact => fact.category))].join(',') });
         strategyWarningAfterBatch = progress.action === 'warn';
         noProgressRecoverAfterBatch = progress.action === 'recover';
         noProgressStopAfterBatch = progress.action === 'stop';
@@ -2753,10 +2780,19 @@ export class AgentLoop {
       committedProvider = structuredClone(providerRunState);
       checkpoint.lastStepAt = new Date().toISOString();
       await saveStep();
+      // Name the concrete failures behind a repeated batch so the injected
+      // warning asks for a correction instead of another repetition. Text only:
+      // the stop condition, budget, approvals and idempotency are untouched.
+      const repeatDetail = noProgressRepeatTools.length
+        ? localize(request.language, 'noProgressRepeatToolNote', { tools: noProgressRepeatTools.join(', ') })
+        : '';
+      const failureDetail = (batchFailureNotes.length
+        ? localize(request.language, 'noProgressFailureNote', { failures: summarizeBatchFailures(batchFailureNotes) })
+        : '') + repeatDetail;
       if (noProgressStopAfterBatch) {
         throw new AgentInterruptedError('no_progress_loop', request.language === 'en'
           ? 'The task stopped because the same tool work and unchanged result repeated after an automatic strategy change.'
-          : '自动换策略一次后仍重复相同工具操作和未变化结果，已按无进展循环停止。');
+          : '自动换策略后仍重复相同工具操作和未变化结果，已按无进展循环停止。');
       }
       if (noProgressRecoverAfterBatch) {
         // One automatic strategy change per epoch: only a user message is
@@ -2764,8 +2800,8 @@ export class AgentLoop {
         const recovery = request.language === 'en'
           ? 'No-progress recovery: the previous strategy repeated the same tool operation and evidence. Propose a new verifiable strategy inside the current task: use a different tool, a different parameter scope, advance from existing evidence, or finish now; do not repeat the same operation.'
           : '无进展恢复：上一策略重复了相同的工具操作和证据。请在当前任务内明确提出一个新的、可验证的策略：换用不同的工具或参数范围、依据已有证据推进，或直接收尾；不要重复相同操作。';
-        messages.push({ role: 'user', content: recovery });
-        this.appendProviderUserText(providerRunState, recovery);
+        messages.push({ role: 'user', content: recovery + failureDetail });
+        this.appendProviderUserText(providerRunState, recovery + failureDetail);
         committedMessages = structuredClone(messages);
         committedProvider = structuredClone(providerRunState);
         await saveStep();
@@ -2774,8 +2810,8 @@ export class AgentLoop {
         const warning = request.language === 'en'
           ? 'No-progress warning: the same normalized tool operation produced the same evidence with no TaskPlan progress. Change strategy, use existing evidence, or finish now; do not repeat it again.'
           : '无进展提醒：相同规范化工具操作在 TaskPlan 无进展时产生了相同证据。请改变策略、使用已有证据或立即收尾，不要再次重复。';
-        messages.push({ role: 'user', content: warning });
-        this.appendProviderUserText(providerRunState, warning);
+        messages.push({ role: 'user', content: warning + failureDetail });
+        this.appendProviderUserText(providerRunState, warning + failureDetail);
         committedMessages = structuredClone(messages);
         committedProvider = structuredClone(providerRunState);
         await saveStep();
@@ -4697,8 +4733,8 @@ export class AgentLoop {
     const reason = this.readRequiredString(args, 'reason');
     const document = parseKeepseekPatch(this.readRequiredString(args, 'patch'), this.getTextPatchLimits());
     const staged: DraftEdit[] = [];
-    for (const operation of document.operations) {
-      const created = await this.createPatchOperationDraft(operation, reason, [...draftEdits, ...staged], language);
+    for (const [operationIndex, operation] of document.operations.entries()) {
+      const created = await this.createPatchOperationDraft(operation, reason, [...draftEdits, ...staged], language, operationIndex);
       staged.push(created);
     }
     const changedBytes = staged.reduce((total, edit) => {
@@ -4735,7 +4771,8 @@ export class AgentLoop {
     operation: KeepseekPatchOperation,
     reason: string,
     existing: readonly DraftEdit[],
-    language: KeepseekLanguage
+    language: KeepseekLanguage,
+    operationIndex: number
   ): Promise<DraftEdit> {
     const uri = this.workspaceTools.resolveTargetUri(operation.path);
     const conflict = this.findDraftEditConflict(uri, existing);
@@ -4774,7 +4811,8 @@ export class AgentLoop {
     }
     const patch = prepareTextPatch({
       targetUri: uri.toString(), baseBytes: bytes, edits: operation.edits,
-      limits: this.getTextPatchLimits(), normalizeReplacementEol: false
+      limits: this.getTextPatchLimits(), normalizeReplacementEol: false,
+      editLabelPrefix: `operations[${operationIndex}].`
     });
     return {
       id: randomUUID(), uri: uri.toString(), label, kind: 'text_patch_v1', action: 'modify', reason, patch
@@ -5770,6 +5808,29 @@ function readToolResultErrorType(rawResult: string): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** Bounded, redacted one-line failure identity for the no-progress prompts.
+ * Only a failed result contributes; everything else is not a failure. */
+function readToolResultFailureNote(rawResult: string): string | undefined {
+  try {
+    const parsed: unknown = JSON.parse(rawResult);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    const record = parsed as Record<string, unknown>;
+    if (record.ok !== false) return undefined;
+    const errorType = typeof record.errorType === 'string' && record.errorType ? record.errorType.slice(0, 120) : 'tool_failure';
+    const error = typeof record.error === 'string' ? record.error.replace(/\s+/gu, ' ').trim() : '';
+    return redactSensitiveReviewText(error ? `${errorType}: ${error}` : errorType, 200);
+  } catch {
+    return undefined;
+  }
+}
+
+function summarizeBatchFailures(notes: readonly string[]): string {
+  const unique: string[] = [];
+  for (const note of notes) if (!unique.includes(note)) unique.push(note);
+  const joined = unique.slice(0, 4).join(' | ');
+  return joined.length > 600 ? `${joined.slice(0, 597)}...` : joined;
 }
 
 function isGitToolName(toolName: string): boolean {

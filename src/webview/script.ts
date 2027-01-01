@@ -2,7 +2,9 @@ import { getInputScript } from './input/script';
 import { getNewAccountDialogScript } from './input/newAccountDialog';
 import { getRichTextShortcutsScript } from './richTextShortcuts';
 import { conversationsStateFragment } from './conversations/script/state';
-import { conversationsMenuBindingsFragment } from './conversations/script/menuBindings';import { conversationsTitleRefreshFragment } from './conversations/script/titleRefresh';
+import { conversationsMenuBindingsFragment } from './conversations/script/menuBindings';
+import { conversationsTitleContextMenuFragment } from './conversations/script/titleContextMenu';
+import { conversationsTitleRefreshFragment } from './conversations/script/titleRefresh';
 import { conversationsSessionListFragment } from './conversations/script/sessionList';
 import { conversationsSessionStatusFragment } from './conversations/script/sessionStatus';
 import { WEBVIEW_TRANSLATIONS } from '../shared/i18n';
@@ -660,6 +662,7 @@ export function getScript(): string {
     let pendingModelRequestTimeoutSeconds = null;
     let pendingModelRequestTimeoutFocus = false;
     const settingsAboutMenuItem = document.getElementById('settingsAboutMenuItem');
+    const settingsUsageTelemetryMenuItem = document.getElementById('settingsUsageTelemetryMenuItem');
     const settingsAboutVersionValue = document.getElementById('settingsAboutVersionValue');
     const settingsDebugMenuItem = document.getElementById('settingsDebugMenuItem');
     const settingsDebugValue = document.getElementById('settingsDebugValue');
@@ -1296,6 +1299,17 @@ ${conversationsStateFragment.source}
       });
     }
 
+    if (settingsUsageTelemetryMenuItem) {
+      settingsUsageTelemetryMenuItem.addEventListener('click', function(event) {
+        event.preventDefault();
+        event.stopPropagation();
+        closeSettingsMenu();
+        if (window.keepseekInputControls && window.keepseekInputControls.showUsageTelemetryDialog) {
+          window.keepseekInputControls.showUsageTelemetryDialog();
+        }
+      });
+    }
+
     if (settingsAboutMenuItem) {
       settingsAboutMenuItem.addEventListener('click', function(event) {
         event.preventDefault();
@@ -1378,6 +1392,8 @@ ${conversationsStateFragment.source}
     }
 
 ${conversationsMenuBindingsFragment.source}
+
+${conversationsTitleContextMenuFragment.source}
 
     document.addEventListener('mousedown', function(event) {
       if (!settingsMenuOpen) return;
@@ -1642,6 +1658,14 @@ ${conversationsMenuBindingsFragment.source}
       } else if (message.type === 'showSettingsDialog') {
         if (window.keepseekInputControls && window.keepseekInputControls.showSettingsDialog) {
           window.keepseekInputControls.showSettingsDialog(message);
+        }
+      } else if (message.type === 'showUsageTelemetryDialog') {
+        if (window.keepseekInputControls && window.keepseekInputControls.showUsageTelemetryDialog) {
+          window.keepseekInputControls.showUsageTelemetryDialog();
+        }
+      } else if (message.type === 'usageTelemetry') {
+        if (window.keepseekInputControls && window.keepseekInputControls.onUsageTelemetryMessage) {
+          window.keepseekInputControls.onUsageTelemetryMessage(message);
         }
       } else if (message.type === 'showHistorySettingsDialog') {
         if (window.keepseekInputControls && window.keepseekInputControls.showHistorySettingsDialog) {

@@ -1213,6 +1213,21 @@ export class ChatSessionStore {
     return sessions.filter(session => session.messages.length > 0).map((session) => toSessionSummary(session, this.language));
   }
 
+  /** Display-only summary listing for any project, including the current one.
+   * Read-only: never loads a session body or writes storage. */
+  public async getWorkspaceSessionSummaries(workspaceKey: string): Promise<ChatSessionSummary[]> {
+    const normalizedWorkspaceKey = workspaceKey.trim();
+    if (!normalizedWorkspaceKey) return [];
+    if (this.sessionStorage.listWorkspaceSessionSummaries) {
+      return await this.sessionStorage.listWorkspaceSessionSummaries(normalizedWorkspaceKey);
+    }
+    if (normalizedWorkspaceKey !== this.workspaceScope.key) {
+      const sessions = await this.sessionStorage.loadWorkspaceSessions(normalizedWorkspaceKey);
+      return sessions.filter(session => session.messages.length > 0).map((session) => toSessionSummary(session, this.language));
+    }
+    return this.getSessionSummaries();
+  }
+
   public async deleteOtherWorkspaceSessions(workspaceKey: string, sessionIds: string[]): Promise<number> {
     const normalizedWorkspaceKey = workspaceKey.trim();
     if (!normalizedWorkspaceKey || normalizedWorkspaceKey === this.workspaceScope.key) {
