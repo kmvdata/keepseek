@@ -4689,8 +4689,9 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     await this.usageArchiveStore.anonymizeSession(sessionId);
   }
 
-  /** One-time, resumable copy of existing session ledgers into the archive.
-   * Runs off the startup path; a failed or interrupted run retries later. */
+  /** Resumable copy of existing session ledgers into the archive. Runs off the
+   * startup path; the unfinished workspaces are retried on the next panel
+   * refresh or launch. */
   private startUsageArchiveBackfill(): Promise<void> {
     return this.usageArchiveBackfill ??= backfillUsageArchive({
       archive: this.usageArchiveStore,

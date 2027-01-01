@@ -56,6 +56,13 @@ export interface StoredUsageArchiveSessionIndex {
 export interface StoredUsageArchiveMeta {
   version: typeof USAGE_ARCHIVE_SCHEMA_VERSION;
   backfill?: { completedAt: string; scannedSessions: number };
+  /** Progress of the resumable ledger-to-archive copy, per workspace. */
+  backfillProgress?: {
+    /** `workspaceKey` values already walked. */
+    completedWorkspaces: string[];
+    scannedSessions: number;
+    updatedAt: string;
+  };
   counters: { historicalSessionCount: number };
 }
 
@@ -307,6 +314,36 @@ export class UsageArchiveStore {
     return empty;
   }
 
+  /** Records that one workspace's ledgers have been walked. The marker stays
+   * resumable: a run that stops halfway only repeats the unfinished
+   * workspaces, and the archive identity `(requestId, attemptIndex)` makes the
+   * repetition a no-op per record. */
+  public async markWorkspaceBackfilled(
+    workspaceKey: string,
+    scannedSessions: number
+  ): Promise<{ scannedSessions: number }> {
+    if (!this.globalStorageUri || !workspaceKey.trim()) return { scannedSessions };
+    return await this.withMetaGate(async () => {
+      const meta = await this.readMeta();
+      const completed = new Set(meta.backfillProgress?.completedWorkspaces ?? []);
+      completed.add(workspaceKey);
+      const next: StoredUsageArchiveMeta = {
+        version: USAGE_ARCHIVE_SCHEMA_VERSION,
+        ...(meta.backfill ? { backfill: meta.backfill } : {}),
+        backfillProgress: {
+          completedWorkspaces: [...completed],
+          scannedSessions: Math.max(meta.backfillProgress?.scannedSessions ?? 0, scannedSessions),
+          updatedAt: new Date().toISOString()
+        },
+        counters: { historicalSessionCount: Math.max(meta.counters.historicalSessionCount, scannedSessions) }
+      };
+      await writeJsonAtomic(this.metaUri(), next);
+      return { scannedSessions: next.backfillProgress!.scannedSessions };
+    });
+  }
+
+  /** Only call once every workspace's ledgers were walked in this run (or in
+   * an earlier, interrupted run). Earlier progress is kept, never reset. */
   public async markBackfillCompleted(scannedSessions: number): Promise<void> {
     if (!this.globalStorageUri) return;
     await this.withMetaGate(async () => {
@@ -314,6 +351,7 @@ export class UsageArchiveStore {
       const next: StoredUsageArchiveMeta = {
         version: USAGE_ARCHIVE_SCHEMA_VERSION,
         backfill: { completedAt: new Date().toISOString(), scannedSessions },
+        ...(meta.backfillProgress ? { backfillProgress: meta.backfillProgress } : {}),
         counters: { historicalSessionCount: Math.max(meta.counters.historicalSessionCount, scannedSessions) }
       };
       await writeJsonAtomic(this.metaUri(), next);
@@ -327,6 +365,7 @@ export class UsageArchiveStore {
       const next: StoredUsageArchiveMeta = {
         version: USAGE_ARCHIVE_SCHEMA_VERSION,
         ...(meta.backfill ? { backfill: meta.backfill } : {}),
+        ...(meta.backfillProgress ? { backfillProgress: meta.backfillProgress } : {}),
         counters: { historicalSessionCount: meta.counters.historicalSessionCount + 1 }
       };
       await writeJsonAtomic(this.metaUri(), next);
@@ -537,9 +576,25 @@ function normalizeMeta(value: unknown): StoredUsageArchiveMeta | undefined {
     }
     backfill = { completedAt: raw.completedAt, scannedSessions: raw.scannedSessions };
   }
+  let backfillProgress: StoredUsageArchiveMeta['backfillProgress'];
+  if (value.backfillProgress !== undefined) {
+    const raw = value.backfillProgress;
+    if (!isRecord(raw) || !Array.isArray(raw.completedWorkspaces)
+      || raw.completedWorkspaces.some((key) => typeof key !== 'string' || !key.trim())
+      || typeof raw.scannedSessions !== 'number' || !Number.isSafeInteger(raw.scannedSessions) || raw.scannedSessions < 0
+      || typeof raw.updatedAt !== 'string' || !Number.isFinite(Date.parse(raw.updatedAt))) {
+      return undefined;
+    }
+    backfillProgress = {
+      completedWorkspaces: [...new Set(raw.completedWorkspaces)],
+      scannedSessions: raw.scannedSessions,
+      updatedAt: raw.updatedAt
+    };
+  }
   return {
     version: USAGE_ARCHIVE_SCHEMA_VERSION,
     ...(backfill ? { backfill } : {}),
+    ...(backfillProgress ? { backfillProgress } : {}),
     counters: { historicalSessionCount: historical }
   };
 }
