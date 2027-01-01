@@ -2,7 +2,9 @@ import { getInputScript } from './input/script';
 import { getNewAccountDialogScript } from './input/newAccountDialog';
 import { getRichTextShortcutsScript } from './richTextShortcuts';
 import { conversationsStateFragment } from './conversations/script/state';
-import { conversationsMenuBindingsFragment } from './conversations/script/menuBindings';import { conversationsTitleRefreshFragment } from './conversations/script/titleRefresh';
+import { conversationsMenuBindingsFragment } from './conversations/script/menuBindings';
+import { conversationsTitleContextMenuFragment } from './conversations/script/titleContextMenu';
+import { conversationsTitleRefreshFragment } from './conversations/script/titleRefresh';
 import { conversationsSessionListFragment } from './conversations/script/sessionList';
 import { conversationsSessionStatusFragment } from './conversations/script/sessionStatus';
 import { WEBVIEW_TRANSLATIONS } from '../shared/i18n';
@@ -1390,6 +1392,8 @@ ${conversationsStateFragment.source}
     }
 
 ${conversationsMenuBindingsFragment.source}
+
+${conversationsTitleContextMenuFragment.source}
 
     document.addEventListener('mousedown', function(event) {
       if (!settingsMenuOpen) return;

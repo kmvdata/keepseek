@@ -909,6 +909,9 @@ export function getRichTextShortcutsScript(): string {
 
       return {
         createController: createController,
+        openContextMenu: function(event, config) {
+          return createSimpleContextMenu().open(event, config);
+        },
         writeClipboardText: writeClipboardText,
         readClipboardText: readClipboardText
       };

@@ -15,6 +15,12 @@ export function getRichTextContextMenuStyles(): string {
       box-shadow: 0 2px 8px var(--vscode-widget-shadow);
       font-size: 12px;
     }
+    .emacs-editor-context-menu:focus {
+      outline: none;
+    }
+    .emacs-editor-context-menu.is-compact {
+      min-width: min(160px, calc(100vw - 8px));
+    }
     .emacs-editor-context-item {
       display: flex;
       align-items: center;
