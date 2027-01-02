@@ -9051,80 +9051,115 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     if (!settled.size) return;
     const session = this.sessionStore.getSessionById(sessionId);
     if (!session) return;
-    let changed = false;
+
+    // Both next states are computed first, from the live state but without
+    // touching it. A throw here (for instance an oversized checkpoint) leaves
+    // memory and disk exactly as they were.
 
     // 1. Repair loop: only an apply can make a waiting repair ready; a discard or
     //    a revert abandons it. Both must drop the id from the pending list.
+    const applied = new Set(change.applied ?? []);
     const repairLoop = this.repairLoopsBySession.get(sessionId) ?? session.repairLoop;
+    let nextRepairLoop: RepairLoopState | undefined;
+    let readyForValidation = false;
+    let abandonedRepair = false;
     if (repairLoop && repairLoop.pendingDraftEditIds.some((id) => settled.has(id))) {
-      const applied = new Set(change.applied ?? []);
       const pendingDraftEditIds = repairLoop.pendingDraftEditIds.filter((id) => !settled.has(id));
-      const abandoned = (change.discarded ?? []).some((id) => repairLoop.pendingDraftEditIds.includes(id))
+      abandonedRepair = (change.discarded ?? []).some((id) => repairLoop.pendingDraftEditIds.includes(id))
         || (change.reverted ?? []).some((id) => repairLoop.pendingDraftEditIds.includes(id));
       // Only a real write can make a waiting repair ready. An id cleared because
       // its draft was replaced proves nothing reached the disk, so the recorded
       // status stands instead of claiming validation may run; the replacement
       // draft carries its own id and its own boundary.
       const advancedByApply = (change.applied ?? []).some((id) => repairLoop.pendingDraftEditIds.includes(id));
-      const next: RepairLoopState = abandoned
+      nextRepairLoop = abandonedRepair
         ? { ...repairLoop, pendingDraftEditIds, status: 'blocked', stopReason: 'repair_discarded' }
         : pendingDraftEditIds.length
           ? { ...repairLoop, pendingDraftEditIds, status: 'waiting_for_apply', stopReason: 'waiting_for_apply' }
           : advancedByApply
             ? { ...repairLoop, pendingDraftEditIds, status: 'ready_for_validation', stopReason: undefined }
             : { ...repairLoop, pendingDraftEditIds };
-      this.repairLoopsBySession.set(sessionId, next);
-      session.repairLoop = next;
-      changed = true;
-      if (!pendingDraftEditIds.length && applied.size) {
-        const plan = this.taskPlansBySession.get(sessionId);
-        if (plan) {
-          this.taskPlansBySession.set(sessionId, markTaskPlanReadyForValidation(plan, this.language));
-          this.appendRepairTrace(plan, {
-            type: 'repair_loop_ready_for_validation',
-            iteration: next.iteration,
-            appliedEditIds: [...applied]
-          });
-        }
-      }
-      if (abandoned) {
-        const plan = this.taskPlansBySession.get(sessionId);
-        if (plan) {
-          const detail = this.language === 'en'
-            ? 'The pending repair was discarded. Start a new repair request to continue.'
-            : '待确认修复已被放弃。请发起新的修复请求后继续。';
-          this.taskPlansBySession.set(sessionId, {
-            ...plan,
-            status: 'blocked',
-            currentStepId: undefined,
-            blockers: [...plan.blockers.filter((blocker) => !/apply|应用/iu.test(blocker)), detail],
-            updatedAt: new Date().toISOString()
-          });
-          this.appendRepairTrace(plan, { type: 'repair_loop_stopped', reason: 'repair_discarded' });
-        }
+      readyForValidation = !pendingDraftEditIds.length && applied.size > 0;
+    }
+
+    const priorPlan = this.taskPlansBySession.get(sessionId);
+    let nextPlan: TaskPlan | undefined;
+    if (nextRepairLoop && priorPlan) {
+      if (abandonedRepair) {
+        const detail = this.language === 'en'
+          ? 'The pending repair was discarded. Start a new repair request to continue.'
+          : '待确认修复已被放弃。请发起新的修复请求后继续。';
+        nextPlan = {
+          ...priorPlan,
+          status: 'blocked',
+          currentStepId: undefined,
+          blockers: [...priorPlan.blockers.filter((blocker) => !/apply|应用/iu.test(blocker)), detail],
+          updatedAt: new Date().toISOString()
+        };
+      } else if (readyForValidation) {
+        nextPlan = markTaskPlanReadyForValidation(priorPlan, this.language);
       }
     }
 
     // 2. Checkpoint-level validation state. The runner seeds its pending set from
     //    here on recovery, so leaving an applied id behind would resurrect it.
+    //    The live checkpoint is a frozen snapshot, so the change goes through
+    //    updateCheckpointSnapshot and produces a new frozen snapshot.
     const latest = [...session.messages].reverse().find((message) => message.runCheckpoint?.state?.validationState);
     const validationState = latest?.runCheckpoint?.state?.validationState;
-    if (latest && validationState && validationState.pendingDraftEditIds.some((id) => settled.has(id))) {
-      const pendingDraftEditIds = validationState.pendingDraftEditIds.filter((id) => !settled.has(id));
-      const checkpointState = latest.runCheckpoint!.state!;
-      checkpointState.validationState = { ...validationState, pendingDraftEditIds };
-      changed = true;
-      // A checkpoint persisted mid-run must not be resurrected as `running`; the
-      // normalizer only rewrites status on load, so mirror what it would do.
-      if (latest.runCheckpoint!.status === 'running') {
-        latest.runCheckpoint!.status = 'interrupted';
-        latest.runCheckpoint!.stopReason = latest.runCheckpoint!.stopReason ?? 'waiting_for_user';
+    const nextValidationState = latest && validationState
+      ? settlePendingDraftEditIds(validationState, settled)
+      : undefined;
+    const priorCheckpoint = latest?.runCheckpoint;
+    const nextCheckpoint = latest && priorCheckpoint && nextValidationState
+      ? updateCheckpointSnapshot(priorCheckpoint, (draft) => {
+          if (draft.state) draft.state.validationState = nextValidationState;
+          // A checkpoint persisted mid-run must not be resurrected as `running`;
+          // the normalizer only rewrites status on load, so mirror what it does.
+          if (draft.status === 'running') {
+            draft.status = 'interrupted';
+            draft.stopReason = draft.stopReason ?? 'waiting_for_user';
+          }
+        })
+      : undefined;
+
+    if (!nextRepairLoop && !nextPlan && !nextCheckpoint) return;
+
+    // Commit in memory, persist once, and roll the in-memory next states back if
+    // the durable write fails, so no un-persisted change is left behind.
+    if (nextRepairLoop) {
+      this.repairLoopsBySession.set(sessionId, nextRepairLoop);
+      session.repairLoop = nextRepairLoop;
+    }
+    if (nextPlan) this.taskPlansBySession.set(sessionId, nextPlan);
+    if (nextCheckpoint && latest) latest.runCheckpoint = nextCheckpoint;
+    try {
+      await this.persistMainState(() => this.sessionStore.persist());
+    } catch (error) {
+      if (nextRepairLoop) {
+        this.repairLoopsBySession.set(sessionId, repairLoop!);
+        session.repairLoop = repairLoop;
+      }
+      if (nextPlan) {
+        if (priorPlan) this.taskPlansBySession.set(sessionId, priorPlan);
+        else this.taskPlansBySession.delete(sessionId);
+      }
+      if (nextCheckpoint && latest) latest.runCheckpoint = priorCheckpoint;
+      throw error;
+    }
+    this.postState({ immediate: true });
+    // Traces are derived views; they are written only after the durable state.
+    if (nextRepairLoop && priorPlan) {
+      if (abandonedRepair) {
+        this.appendRepairTrace(priorPlan, { type: 'repair_loop_stopped', reason: 'repair_discarded' });
+      } else if (readyForValidation) {
+        this.appendRepairTrace(priorPlan, {
+          type: 'repair_loop_ready_for_validation',
+          iteration: nextRepairLoop.iteration,
+          appliedEditIds: [...applied]
+        });
       }
     }
-
-    if (!changed) return;
-    await this.persistMainState(() => this.sessionStore.persist());
-    this.postState({ immediate: true });
   }
 
   /**
@@ -9263,8 +9298,17 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
     };
   }
 
-  private async handleAppliedRepairEdits(appliedEditIds: readonly string[]): Promise<void> {
-    await this.reconcilePendingDrafts({ applied: appliedEditIds });
+  /** A completed Apply is not undone by bookkeeping: a reconcile failure is
+   * reported next to the successful write instead of replacing it. */
+  private async reconcileAppliedDraftsQuietly(sessionId: string, appliedEditIds: readonly string[]): Promise<string | undefined> {
+    try {
+      await this.reconcilePendingDrafts({ applied: appliedEditIds }, sessionId);
+      return undefined;
+    } catch (error) {
+      const detail = getErrorMessage(error);
+      diag('reconcile:pending-drafts:failed', { message: detail });
+      return detail;
+    }
   }
 
   private async markActiveRepairDiscarded(editId?: string): Promise<void> {
