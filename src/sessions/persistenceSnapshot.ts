@@ -1,4 +1,4 @@
-import { MAX_CHECKPOINT_BYTES, type RunCheckpoint } from '../agent/runCheckpoint';
+import { MAX_CHECKPOINT_BYTES, checkpointCopy, type RunCheckpoint } from '../agent/runCheckpoint';
 import type { ChatMessage, ChatSession } from '../shared/types';
 
 // Only fields whose producers replace rather than mutate are memoized. Header,
@@ -68,7 +68,8 @@ export function persistenceMessageBody(message: object, current: object): object
   return body && samePersistenceValue(current, body) ? body : current;
 }
 
-/** Snapshot used only at persistence barriers. Mutable recovery uses checkpointCopy. */
+/** Snapshot used only at persistence barriers. Mutable recovery uses checkpointCopy;
+ * the host changes a live message's checkpoint only through updateCheckpointSnapshot. */
 export function snapshotCheckpoint(cp: RunCheckpoint): RunCheckpoint {
   const { request, state, ...header } = cp;
   const { history, ...requestHeader } = request;
@@ -82,11 +83,24 @@ export function snapshotCheckpoint(cp: RunCheckpoint): RunCheckpoint {
       completedReplay: completedReplay ? immutableCopy(completedReplay) : undefined,
       toolRounds: toolRounds.map(round => immutableCopy(round)) };
   }
-  // The host may update liveness timestamps on the header, never these trees.
+  // The host may update liveness timestamps on the header, never these trees;
+  // any other change goes through updateCheckpointSnapshot().
   freezeTree(snapshot.request);
   freezeTree(snapshot.state);
   if (jsonSize(snapshot) > MAX_CHECKPOINT_BYTES) throw new Error('Checkpoint resource limit (32 MiB) / 检查点资源上限（32 MiB）');
   return snapshot;
+}
+
+/** The only supported way for the host to change a checkpoint that lives on a live
+ * message. `snapshotCheckpoint` freezes the `request` and `state` trees, so an
+ * in-place write anywhere below them throws; header fields stay writable, but a
+ * durable change must go through this entry so the stored tree is re-frozen and
+ * the 32 MiB bound is re-checked. The copy is a fresh mutable working copy; the
+ * input snapshot is never touched, and no half-frozen result is ever returned. */
+export function updateCheckpointSnapshot(checkpoint: RunCheckpoint, update: (draft: RunCheckpoint) => void): RunCheckpoint {
+  const draft = checkpointCopy(checkpoint);
+  update(draft);
+  return snapshotCheckpoint(draft);
 }
 
 export function snapshotSession(session: ChatSession): ChatSession {

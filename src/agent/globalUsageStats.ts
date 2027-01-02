@@ -24,11 +24,13 @@ export const USAGE_TELEMETRY_RANGES: readonly UsageTelemetryRange[] = ['today', 
 export const DEFAULT_USAGE_TELEMETRY_RANGE: UsageTelemetryRange = '7d';
 /** Global throttle: every project and window shares one scan per window. */
 export const USAGE_TELEMETRY_MIN_AGGREGATION_INTERVAL_MS = 60_000;
-export const USAGE_TELEMETRY_SNAPSHOT_VERSION = 2;
+export const USAGE_TELEMETRY_SNAPSHOT_VERSION = 3;
 /** Snapshot document version; the snapshot store shares this value. */
 export const USAGE_TELEMETRY_STORE_VERSION = USAGE_TELEMETRY_SNAPSHOT_VERSION;
 
 const HOURS_PER_DAY = 24;
+const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = HOURS_PER_DAY * HOUR_MS;
 const HEATMAP_DAYS = 365;
 const MODEL_TOP_LIMIT = 5;
 const SESSION_TITLE_SOURCE_KEY = 'session_title';
@@ -84,7 +86,10 @@ export interface UsageTelemetryDailySeries {
 }
 
 export interface UsageTelemetryHourlyPoint {
+  /** Local hour of day (0-23) of the bucket start; the window may cross midnight. */
   hour: number;
+  /** ISO start of the one-hour bucket; buckets tile the trailing 24 hours. */
+  startAt: string;
   tokens: number;
   requests: number;
 }
@@ -378,8 +383,15 @@ export function localDateKey(date: Date): string {
   return `${year}-${month}-${day}`;
 }
 
+/**
+ * `today` is a rolling window: the trailing 24 hours ending at `now`, so just
+ * after local midnight the range still covers yesterday and the hourly chart
+ * keeps 24 hour-wide columns instead of a single bar. Wider ranges stay
+ * aligned to local calendar days.
+ */
 export function usageTelemetryRangeStart(range: UsageTelemetryRange, now: Date): Date {
-  const days = range === 'today' ? 1 : range === '7d' ? 7 : range === '30d' ? 30 : HEATMAP_DAYS;
+  if (range === 'today') return new Date(now.getTime() - DAY_MS);
+  const days = range === '7d' ? 7 : range === '30d' ? 30 : HEATMAP_DAYS;
   const start = startOfLocalDay(now);
   start.setDate(start.getDate() - (days - 1));
   return start;
@@ -412,6 +424,10 @@ export function aggregateUsageTelemetry(input: {
   }
   const daily = new Map<string, { accumulator: Accumulator; sessions: Set<string> }>();
   for (const key of dayKeys) daily.set(key, { accumulator: createAccumulator(), sessions: new Set<string>() });
+  // Hourly buckets always describe the trailing 24 hours ending at `now`, one
+  // hour wide each and independent of the selected range: index i covers
+  // [hourlyStartMs + i * HOUR_MS, hourlyStartMs + (i + 1) * HOUR_MS).
+  const hourlyStartMs = nowMs - DAY_MS;
   const hourly: Accumulator[] = Array.from({ length: HOURS_PER_DAY }, createAccumulator);
 
   const heatCells = new Map<string, UsageTelemetryHeatmapCell>();
@@ -537,7 +553,13 @@ export function aggregateUsageTelemetry(input: {
         addUsageRecord(dayBucket.accumulator, pricedRecord);
         if (usage) dayBucket.sessions.add(sessionKey);
       }
-      addUsageRecord(hourly[startedAt.getHours()]!, pricedRecord);
+      if (startedMs >= hourlyStartMs) {
+        const hourlySlot = Math.min(
+          HOURS_PER_DAY - 1,
+          Math.max(0, Math.floor((startedMs - hourlyStartMs) / HOUR_MS))
+        );
+        addUsageRecord(hourly[hourlySlot]!, pricedRecord);
+      }
       if (project) {
         addUsageRecord(project.accumulator, pricedRecord);
         if (usage) project.activeSessions.add(sessionKey);
@@ -685,11 +707,15 @@ export function aggregateUsageTelemetry(input: {
       costByCurrency: totalCosts
     },
     daily: { costCurrency: displayCurrency, points: dailyPoints },
-    hourly: hourly.map((accumulator, hour) => ({
-      hour,
-      tokens: accumulator.totalTokens,
-      requests: accumulator.requestCount
-    })),
+    hourly: hourly.map((accumulator, index) => {
+      const bucketStartMs = hourlyStartMs + index * HOUR_MS;
+      return {
+        hour: new Date(bucketStartMs).getHours(),
+        startAt: new Date(bucketStartMs).toISOString(),
+        tokens: accumulator.totalTokens,
+        requests: accumulator.requestCount
+      };
+    }),
     heatmap: {
       startDate: heatmapCells[0]?.date ?? localDateKey(heatStartDate),
       endDate: heatmapCells[heatmapCells.length - 1]?.date ?? localDateKey(input.now),
@@ -876,6 +902,9 @@ function isUsageTelemetryRangeResult(
     && Boolean(result.daily) && typeof result.daily === 'object'
     && Array.isArray(result.daily.points)
     && Array.isArray(result.hourly)
+    && result.hourly.every((point) => Boolean(point) && typeof point === 'object'
+      && typeof point.hour === 'number'
+      && typeof point.startAt === 'string')
     && Boolean(result.heatmap) && typeof result.heatmap === 'object'
     && Array.isArray(result.heatmap.cells)
     && Array.isArray(result.models)

@@ -55,7 +55,8 @@ import type { SubagentModelSetting, SubagentProgressState } from '../agent/subag
 import { AgentRequestCoordinator, type BackgroundContextCompressionRefreshUpdate } from '../agent/agentRequestCoordinator';
 import { HistoryCompressor, type HistoryCompressionRefreshResult } from '../agent/historyCompressor';
 import { createProtectedContextMeta } from '../agent/historyProjection';
-import { snapshotCheckpoint } from '../sessions/persistenceSnapshot';
+import { snapshotCheckpoint, updateCheckpointSnapshot } from '../sessions/persistenceSnapshot';
+import { settlePendingDraftEditIds } from '../agent/repairLoop';
 import { deriveHistoryProtection } from '../agent/historyProtection';
 import {
   archiveContextSourcesBeyondBudget,
@@ -446,6 +447,9 @@ interface ChangeApplyOutcome {
   reason?: string;
   /** Per-file failures, so a conflict can be told apart from a refusal. */
   failed?: readonly ChangeSetApplyFailure[];
+  /** Bookkeeping failure after a completed write: the files are on disk and the
+   * pending set could not be reconciled. Never reported as a failed Apply. */
+  reconcileError?: string;
   /**
    * Set when a stale base was answered with a rebuilt draft round instead of a
    * refusal. The caller must not latch or warn about this batch: the host already
@@ -3664,6 +3668,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         if (normalizeApprovalMode(this.sessionStore.getActiveSession().approvalMode) !== 'ask') return;
         const feedbackMessage = { ...message, id: 'latest' };
         let work: ReturnType<UserTaskClock['enter']> | undefined;
+        let applied = false;
         if (this.isBusy || this.isStartingRun || this.runContextRefreshInFlight || this.activeChangeActions.size) {
           this.postChangeActionFeedback(feedbackMessage, 'busy', this.t('changeActionBusy'));
           return;
@@ -3699,10 +3704,12 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
             this.postChangeActionFeedback(feedbackMessage, 'not_found', this.t('changeActionNotFound'));
             return;
           }
+          applied = result.appliedEditIds.length > 0;
+          let reconcileError: string | undefined;
           if (result.appliedEditIds.length) {
             this.postState({ immediate: true, omitMessages: true });
             this.scheduleRunContextRefresh(targetUris);
-            await this.handleAppliedRepairEdits(result.appliedEditIds);
+            reconcileError = await this.reconcileAppliedDraftsQuietly(session.id, result.appliedEditIds);
           }
           // A stale base is the host's own job, never a warning: the draft is
           // rebuilt from the current content, and a refusal is what gets reported.
@@ -3711,14 +3718,16 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
           this.showChangeSetFailures(result.failed.filter(failure => !failure.conflict));
           const failed = result.failed.length > 0 && result.appliedEditIds.length === 0;
           if (!result.failed.length) this.resetConflictRegenerationBudget(session.id);
-          this.postChangeActionFeedback(feedbackMessage, failed ? 'failed' : 'complete', failed ? result.failed[0]?.error : undefined);
+          this.postChangeActionFeedback(feedbackMessage, failed ? 'failed' : 'complete',
+            failed ? result.failed[0]?.error : reconcileError);
           this.postState({ immediate: true, omitMessages: true });
           if (rebuildable.length) {
             await this.requestConflictRegeneration(session, conflicts, 'manual', operation);
           }
         } catch (error) {
           const detail = getErrorMessage(error);
-          this.postChangeActionFeedback(feedbackMessage, 'failed', detail);
+          // A write that already reached the disk is not undone by bookkeeping.
+          this.postChangeActionFeedback(feedbackMessage, applied ? 'complete' : 'failed', detail);
           this.postState({ immediate: true, omitMessages: true });
         } finally {
           this.activeChangeActions.delete('applyAllDraftEdits:latest');
@@ -4008,9 +4017,10 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       }
       applied = result.appliedEditIds.length > 0;
       this.postState({ immediate: true, omitMessages: true });
+      let reconcileError: string | undefined;
       if (result.appliedEditIds.length) {
         this.scheduleRunContextRefresh(targetUris);
-        await this.handleAppliedRepairEdits(result.appliedEditIds);
+        reconcileError = await this.reconcileAppliedDraftsQuietly(session.id, result.appliedEditIds);
       }
       // A stale base is the host's own job, never a warning: the draft is rebuilt
       // from the current content, and a refusal is the only thing worth telling.
@@ -4021,7 +4031,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       const failed = result.failed.length > 0 && result.appliedEditIds.length === 0;
       reason = failed ? result.failed[0]?.error : undefined;
       if (!result.failed.length) this.resetConflictRegenerationBudget(session.id);
-      this.finishChangeAction(message, key, failed ? 'failed' : 'complete', reason);
+      this.finishChangeAction(message, key, failed ? 'failed' : 'complete', reason ?? reconcileError);
       // The batch already ended, so the rebuilt round is the only thing pending.
       // The change action's own reservation is handed over: the send path would
       // refuse a turn that has to take a slot this action still holds.
@@ -4029,12 +4039,15 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         await this.requestConflictRegeneration(session, conflicts, 'manual',
           this.changeInteractionOperations?.get(key));
       }
-      return { started: true, applied, reason, failed: result.failed };
+      return { started: true, applied, reason, failed: result.failed, reconcileError };
     } catch (error) {
       const detail = getErrorMessage(error);
       vscode.window.showErrorMessage(detail);
-      this.finishChangeAction(message, key, 'failed', detail);
-      return { started: true, applied, reason: detail };
+      // The files are already on disk: a later bookkeeping failure is reported
+      // on its own instead of calling a completed Apply failed.
+      this.finishChangeAction(message, key, applied ? 'complete' : 'failed', detail);
+      return { started: true, applied, reason: applied ? undefined : detail,
+        reconcileError: applied ? detail : undefined };
     } finally {
       if (this.changeActionAbortController === controller) this.changeActionAbortController = undefined;
       work?.finish();
@@ -4084,9 +4097,10 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       }
       applied = result.appliedEditIds.length > 0;
       this.postState({ immediate: true, omitMessages: true });
+      let reconcileError: string | undefined;
       if (result.appliedEditIds.length) {
         this.scheduleRunContextRefresh(targetUris);
-        await this.handleAppliedRepairEdits(result.appliedEditIds);
+        reconcileError = await this.reconcileAppliedDraftsQuietly(session.id, result.appliedEditIds);
       }
       // A stale base is the host's own job, never a warning: the draft is rebuilt
       // from the current content, and a refusal is the only thing worth telling.
@@ -4097,7 +4111,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
       const failed = result.failed.length > 0 && result.appliedEditIds.length === 0;
       reason = failed ? result.failed[0]?.error : undefined;
       if (!result.failed.length) this.resetConflictRegenerationBudget(session.id);
-      this.finishChangeAction(message, key, failed ? 'failed' : 'complete', reason);
+      this.finishChangeAction(message, key, failed ? 'failed' : 'complete', reason ?? reconcileError);
       // The batch already ended, so the rebuilt round is the only thing pending.
       // An unattended (approve-all) apply leaves the decision to its caller: the
       // pass must not be held open for a whole model turn.
@@ -4105,12 +4119,15 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         await this.requestConflictRegeneration(session, conflicts, 'manual',
           this.changeInteractionOperations?.get(key));
       }
-      return { started: true, applied, reason, failed: result.failed };
+      return { started: true, applied, reason, failed: result.failed, reconcileError };
     } catch (error) {
       const detail = getErrorMessage(error);
       vscode.window.showErrorMessage(detail);
-      this.finishChangeAction(message, key, 'failed', detail);
-      return { started: true, applied, reason: detail };
+      // The files are already on disk: a later bookkeeping failure is reported
+      // on its own instead of calling a completed Apply failed.
+      this.finishChangeAction(message, key, applied ? 'complete' : 'failed', detail);
+      return { started: true, applied, reason: applied ? undefined : detail,
+        reconcileError: applied ? detail : undefined };
     } finally {
       if (this.changeActionAbortController === controller) this.changeActionAbortController = undefined;
       work?.finish();

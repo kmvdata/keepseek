@@ -12,6 +12,25 @@ export interface RunValidationState {
   }>;
 }
 
+/**
+ * Remove settled DraftEdit ids from a persisted pending set.
+ *
+ * Returns the next state when at least one settled id is still pending, and
+ * `undefined` when nothing changes, so a caller can treat "no change" and "no
+ * settlement" alike. The result keeps the shape `normalizeRunValidationState`
+ * accepts: trimmed string ids under the cap and only known validation records.
+ */
+export function settlePendingDraftEditIds(
+  state: RunValidationState,
+  settled: ReadonlySet<string>
+): RunValidationState | undefined {
+  if (!state.pendingDraftEditIds.some((id) => settled.has(id))) return undefined;
+  return {
+    pendingDraftEditIds: state.pendingDraftEditIds.filter((id) => !settled.has(id)),
+    validations: state.validations.map((validation) => ({ scope: validation.scope, outcome: validation.outcome }))
+  };
+}
+
 /** Host-side state of one draft that still blocks validation. */
 export interface HostPendingDraftEdit {
   changeSetId: string;

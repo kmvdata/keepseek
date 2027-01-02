@@ -93,6 +93,7 @@ eval/                  行为评估用例与说明（agent-behavior/）
 ### 3.3 文件与命令副作用
 
 - create/modify/delete/move 只能生成版本化 DraftEdit → ChangeSet → `SafeFileEditor`。Runner/Provider 不得直接写工作区。
+- 持久化快照（`sessions/persistenceSnapshot.ts` 的 `snapshotCheckpoint`）把 `request` 与 `state` 两棵子树整体冻结，只有 header 字段可写。宿主修改活消息上的 checkpoint 只能经 `updateCheckpointSnapshot(checkpoint, update)`（在可写工作副本上修改后重新冻结并校验 32 MiB 上限），不得对快照的 `request`/`state` 深层就地赋值；恢复仍以快照为种子。
 - 局部修改以 canonical `text_patch_v1` 的 URI、base/result hash/size、encoding/EOL 和非重叠 byte hunks 为权威；行号、模糊匹配和原始 patch 文本不是 Apply 权威。
 - Apply 必须经过 preflight、prepared journal、base 复核、原子替换和 read-back hash；未知副作用绝不重试。大正文放 content-addressed blob。
 - `keepseek_run_draft` 只准备不可变 DraftRun。模型提交一条命令字符串；宿主在提案期解析平台 shell（Windows `pwsh`→`powershell`→`cmd`，Linux/macOS `bash`→`sh`），把 shell 绝对路径与 sha256 写入 spec 与卡片，并在派发前复核该身份未变，再由该 shell 以 `-c` / `-EncodedCommand` 执行命令原文。执行须持有绑定 `draftRunId + specHash` 的短时一次性 permit。审计保留原提案、实际执行边界、shell 身份与命令原文；argv 形态只保留给旧草稿与已核实的 Git 传输，且不再由工具 schema 接受。

@@ -25,6 +25,7 @@ export const usageTelemetryDeclarationFragment: WebviewFragment = {
       var usageTelemetryDailyChart = document.getElementById('usageTelemetryDailyChart');
       var usageTelemetryDailyCaption = document.getElementById('usageTelemetryDailyCaption');
       var usageTelemetryHourlyChart = document.getElementById('usageTelemetryHourlyChart');
+      var usageTelemetryHourlyCaption = document.getElementById('usageTelemetryHourlyCaption');
       var usageTelemetryHeatmap = document.getElementById('usageTelemetryHeatmap');
       var usageTelemetryHeatmapCaption = document.getElementById('usageTelemetryHeatmapCaption');
       var usageTelemetryModelDonut = document.getElementById('usageTelemetryModelDonut');
@@ -132,7 +133,7 @@ export const usageTelemetryStateFragment: WebviewFragment = {
         return key2 ? t(key2) : (String(key || '') || t('usageTelemetrySourceUnknown'));
       }
 
-      function usageTelemetryBars(container, points, valueOf, labelOf, formatValue) {
+      function usageTelemetryBars(container, points, valueOf, labelOf, formatValue, titleOf) {
         if (!container) return;
         usageTelemetryClear(container);
         if (!Array.isArray(points) || !points.length) {
@@ -146,7 +147,9 @@ export const usageTelemetryStateFragment: WebviewFragment = {
           var value = valueOf(point);
           var label = labelOf(point);
           var column = usageTelemetryNode('div', 'usage-telemetry-bar-column');
-          column.title = (label ? label + ' · ' : '') + formatValue(value);
+          var caption = typeof titleOf === 'function' ? String(titleOf(point) || '') : '';
+          if (!caption) caption = label;
+          column.title = (caption ? caption + ' · ' : '') + formatValue(value);
           var track = usageTelemetryNode('div', 'usage-telemetry-bar-track');
           var fill = usageTelemetryNode('div', 'usage-telemetry-bar-fill');
           var ratio = max > 0 ? (value > 0 ? Math.max(0.08, value / max) : 0) : 0;
@@ -206,6 +209,24 @@ export const usageTelemetryStateFragment: WebviewFragment = {
         }
       }
 
+      function usageTelemetryPad2(value) {
+        var text = String(value);
+        return text.length < 2 ? '0' + text : text;
+      }
+
+      function usageTelemetryClockText(ms) {
+        var date = new Date(ms);
+        if (isNaN(date.getTime())) return '';
+        return usageTelemetryPad2(date.getHours()) + ':' + usageTelemetryPad2(date.getMinutes());
+      }
+
+      function usageTelemetryDateTimeText(ms) {
+        var date = new Date(ms);
+        if (isNaN(date.getTime())) return '';
+        return usageTelemetryPad2(date.getMonth() + 1) + '-' + usageTelemetryPad2(date.getDate())
+          + ' ' + usageTelemetryClockText(ms);
+      }
+
       function usageTelemetryRenderHourly(data) {
         var points = Array.isArray(data.hourly) ? data.hourly : [];
         usageTelemetryBars(usageTelemetryHourlyChart, points, function(point) {
@@ -213,7 +234,22 @@ export const usageTelemetryStateFragment: WebviewFragment = {
         }, function(point) {
           var hour = Math.round(usageTelemetryNumber(point.hour));
           return hour % 3 === 0 ? String(hour) : '';
-        }, function(value) { return usageTelemetryTokens(value); });
+        }, function(value) { return usageTelemetryTokens(value); }, function(point) {
+          var bucketStart = Date.parse(point.startAt);
+          if (isNaN(bucketStart)) return '';
+          return usageTelemetryClockText(bucketStart) + '–' + usageTelemetryClockText(bucketStart + 3600000);
+        });
+        usageTelemetryScrollToLatest(usageTelemetryHourlyChart);
+        if (usageTelemetryHourlyCaption) {
+          var windowStart = Date.parse(data.rangeStart);
+          var windowEnd = Date.parse(data.rangeEnd);
+          usageTelemetryHourlyCaption.textContent = isNaN(windowStart) || isNaN(windowEnd)
+            ? ''
+            : t('usageTelemetryHourlyWindowCaption', {
+                start: usageTelemetryDateTimeText(windowStart),
+                end: usageTelemetryDateTimeText(windowEnd)
+              });
+        }
       }
 
       function usageTelemetryHeatLevel(tokens, maxTokens) {
