@@ -54,7 +54,7 @@ export type WebviewMessage =
   | { type: 'regenerateSessionTitle'; sessionId: string; requestId: string }
   | { type: 'deleteSessions'; sessionIds: string[] }
   | { type: 'listOtherWorkspaces' }
-  | { type: 'getUsageTelemetry'; requestId: string; range: string; refresh?: boolean }
+  | { type: 'getUsageTelemetry'; requestId: string; range: string }
   | { type: 'loadOtherWorkspaceSessions'; workspaceKey: string }
   | { type: 'copyOtherWorkspaceSession'; workspaceKey: string; sessionId: string }
   | { type: 'deleteOtherWorkspaceSessions'; workspaceKey: string; sessionIds: string[] }

@@ -5,7 +5,6 @@ export const usageTelemetryDeclarationFragment: WebviewFragment = {
   source: `
       var usageTelemetryOverlay = document.getElementById('usageTelemetryDialogOverlay');
       var usageTelemetryRangeGroup = document.getElementById('usageTelemetryRangeGroup');
-      var usageTelemetryRefreshBtn = document.getElementById('usageTelemetryRefreshBtn');
       var usageTelemetryNotice = document.getElementById('usageTelemetryNotice');
       var usageTelemetryAttemptsNotice = document.getElementById('usageTelemetryAttemptsNotice');
       var usageTelemetryLoading = document.getElementById('usageTelemetryLoading');
@@ -229,15 +228,22 @@ export const usageTelemetryStateFragment: WebviewFragment = {
 
       function usageTelemetryRenderHourly(data) {
         var points = Array.isArray(data.hourly) ? data.hourly : [];
+        var lastIndex = points.length - 1;
         usageTelemetryBars(usageTelemetryHourlyChart, points, function(point) {
           return usageTelemetryNumber(point.tokens);
         }, function(point) {
-          var hour = Math.round(usageTelemetryNumber(point.hour));
-          return hour % 3 === 0 ? String(hour) : '';
+          var index = points.indexOf(point);
+          if (index !== lastIndex && index % 3 !== 0) return '';
+          return String(Math.round(usageTelemetryNumber(point.hour)));
         }, function(value) { return usageTelemetryTokens(value); }, function(point) {
           var bucketStart = Date.parse(point.startAt);
           if (isNaN(bucketStart)) return '';
-          return usageTelemetryClockText(bucketStart) + '–' + usageTelemetryClockText(bucketStart + 3600000);
+          var index = points.indexOf(point);
+          var bucketEnd = index === lastIndex
+            ? Date.parse(data.rangeEnd)
+            : Date.parse(points[index + 1].startAt);
+          if (isNaN(bucketEnd)) bucketEnd = bucketStart + 3600000;
+          return usageTelemetryClockText(bucketStart) + '–' + usageTelemetryClockText(bucketEnd);
         });
         usageTelemetryScrollToLatest(usageTelemetryHourlyChart);
         if (usageTelemetryHourlyCaption) {
@@ -562,9 +568,9 @@ export const usageTelemetryStateFragment: WebviewFragment = {
         });
       }
 
-      function usageTelemetryRequest(refresh) {
+      function usageTelemetryRequest() {
         usageTelemetryState.requestId = usageTelemetryNextRequestId();
-        // Switching ranges or refreshing re-renders over the existing panel:
+        // Switching ranges or reopening re-renders over the existing panel:
         // hiding the content here makes the whole dialog blank out for a frame
         // and reads as a flash. Only the very first load shows the loading row.
         if (!usageTelemetryState.data) {
@@ -575,8 +581,7 @@ export const usageTelemetryStateFragment: WebviewFragment = {
         vscode.postMessage({
           type: 'getUsageTelemetry',
           requestId: usageTelemetryState.requestId,
-          range: usageTelemetryState.range,
-          refresh: refresh === true
+          range: usageTelemetryState.range
         });
       }
 
@@ -590,10 +595,7 @@ export const usageTelemetryStateFragment: WebviewFragment = {
         // Keep the request open until the final message so the scan result is
         // applied instead of being dropped as a stale request.
         var settled = message.refreshing !== true;
-        if (settled) {
-          usageTelemetryState.requestId = '';
-          if (usageTelemetryRefreshBtn) usageTelemetryRefreshBtn.disabled = false;
-        }
+        if (settled) usageTelemetryState.requestId = '';
         if (message.error) {
           if (usageTelemetryLoading) usageTelemetryLoading.classList.add('hidden');
           usageTelemetryState.data = null;
@@ -611,7 +613,16 @@ export const usageTelemetryStateFragment: WebviewFragment = {
         }
         var data = message.data || null;
         if (data && data.range && data.range !== usageTelemetryState.range) return;
-        if (!data) return;
+        if (!data) {
+          // A settled answer with nothing to show (e.g. a throttled cold cache)
+          // must drop the loading row and fall back to the existing empty state.
+          if (settled) {
+            if (usageTelemetryLoading) usageTelemetryLoading.classList.add('hidden');
+            usageTelemetryState.data = null;
+            usageTelemetryRender();
+          }
+          return;
+        }
         if (usageTelemetryLoading) usageTelemetryLoading.classList.add('hidden');
         usageTelemetryState.data = data;
         usageTelemetryRender();
@@ -631,7 +642,7 @@ export const usageTelemetryOpenFragment: WebviewFragment = {
         usageTelemetryRenderRangeButtons();
         usageTelemetryRenderMetricButtons();
         usageTelemetryRenderTrendSections();
-        usageTelemetryRequest(false);
+        usageTelemetryRequest();
       }
 
 `.slice(1)
@@ -645,7 +656,6 @@ export const usageTelemetryCloseFragment: WebviewFragment = {
         usageTelemetryOverlay.classList.add('hidden');
         usageTelemetryState.requestId = '';
         usageTelemetryState.data = null;
-        if (usageTelemetryRefreshBtn) usageTelemetryRefreshBtn.disabled = false;
         if (usageTelemetryNotice) {
           usageTelemetryNotice.textContent = '';
           usageTelemetryNotice.classList.add('hidden');
@@ -681,7 +691,7 @@ export const usageTelemetryBindingsFragment: WebviewFragment = {
           if (range === usageTelemetryState.range) return;
           usageTelemetryState.range = range;
           usageTelemetryRenderRangeButtons();
-          usageTelemetryRequest(false);
+          usageTelemetryRequest();
         });
       }
 
@@ -696,12 +706,6 @@ export const usageTelemetryBindingsFragment: WebviewFragment = {
           usageTelemetryState.metric = metric;
           usageTelemetryRenderMetricButtons();
           if (usageTelemetryState.data) usageTelemetryRenderDaily(usageTelemetryState.data);
-        });
-      }
-
-      if (usageTelemetryRefreshBtn) {
-        usageTelemetryRefreshBtn.addEventListener('click', function() {
-          usageTelemetryRequest(true);
         });
       }
 

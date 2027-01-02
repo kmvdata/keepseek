@@ -18,7 +18,7 @@ import type { UsageArchiveSnapshot } from './usageArchive/usageArchiveStore';
  *
  * The scan reads every workspace, every session and all 256 ledger buckets, so
  * it must never run on a startup or model hot path: only opening the telemetry
- * panel, switching its range or pressing refresh reach this service.
+ * panel or switching its range reach this service.
  *
  * Results are cached in one shared document holding all four ranges plus the
  * timestamp of the last scan. The panel therefore paints the previous result
@@ -71,20 +71,17 @@ export class UsageTelemetryService {
    * Returns what the panel can show right now and, when a scan may start, the
    * promise of the fresh numbers.
    *
-   * An explicit refresh bypasses the one-minute window; a panel with nothing
-   * cached is never throttled, because there would be nothing to display while
-   * it waited. A scan already in flight is shared instead of duplicated.
+   * Every call tries to start one scan, but the shared one-minute throttle
+   * still applies: inside that window the cached numbers are returned with
+   * `refreshing: false` and nothing is scanned. A scan already in flight is
+   * shared instead of duplicated.
    */
-  public async open(
-    range: UsageTelemetryRange,
-    options: { refresh?: boolean } = {}
-  ): Promise<UsageTelemetryOpenResult> {
+  public async open(range: UsageTelemetryRange): Promise<UsageTelemetryOpenResult> {
     const cached = await this.loadCache();
     const data = cached?.ranges[range];
     const running = this.scan;
     if (running) return { ...(data ? { data } : {}), refreshing: true, settled: running };
-    const force = options.refresh === true || !data;
-    if (!(await this.claimScan(force))) {
+    if (!(await this.claimScan())) {
       const latest = (await this.loadCache())?.ranges[range] ?? data;
       return { ...(latest ? { data: latest } : {}), refreshing: false };
     }
@@ -105,16 +102,17 @@ export class UsageTelemetryService {
     return this.cache;
   }
 
-  private async claimScan(force: boolean): Promise<boolean> {
+  private async claimScan(): Promise<boolean> {
     const nowMs = this.now().getTime();
     if (!this.persistence) {
-      if (!force && this.lastScanStartedAt > 0
-        && nowMs - this.lastScanStartedAt < USAGE_TELEMETRY_MIN_AGGREGATION_INTERVAL_MS) return false;
+      const elapsed = this.lastScanStartedAt > 0
+        ? nowMs - this.lastScanStartedAt : Number.POSITIVE_INFINITY;
+      if (elapsed >= 0 && elapsed < USAGE_TELEMETRY_MIN_AGGREGATION_INTERVAL_MS) return false;
       this.lastScanStartedAt = nowMs;
       return true;
     }
     const fallback: { claimed: boolean; previous?: UsageTelemetryPersistedSnapshot } = { claimed: true };
-    const claim = await this.persistence.claim(nowMs, { force }).catch(() => fallback);
+    const claim = await this.persistence.claim(nowMs).catch(() => fallback);
     if (claim.previous) {
       // Another window scanned inside the shared window, or we just reserved the
       // next one: its results are newer than anything held in memory.

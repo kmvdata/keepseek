@@ -14,7 +14,6 @@ export const usageTelemetryTemplateFragment: WebviewFragment = {
               <button id="usageTelemetryRange30d" type="button" class="usage-telemetry-range-btn" data-usage-telemetry-range="30d" data-i18n="usageTelemetryRange30d">30 天</button>
               <button id="usageTelemetryRange1y" type="button" class="usage-telemetry-range-btn" data-usage-telemetry-range="1y" data-i18n="usageTelemetryRange1y">1 年</button>
             </div>
-            <button id="usageTelemetryRefreshBtn" type="button" class="secondary" data-i18n="usageTelemetryRefresh">刷新</button>
             <button id="usageTelemetryCloseBtn" type="button" class="secondary" data-i18n="close">关闭</button>
           </div>
         </div>

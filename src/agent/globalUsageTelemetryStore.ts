@@ -31,10 +31,11 @@ export class UsageTelemetrySnapshotStore implements UsageTelemetrySnapshotPersis
 
   /**
    * Reserves the global throttle window before a scan starts, keeping the
-   * previous results readable for every window while it runs. `force` bypasses
-   * the window only when there is no usable stored result to show.
+   * previous results readable for every window while it runs. Inside the
+   * one-minute window the claim is refused and `previous` comes back so the
+   * caller can keep painting the cached numbers.
    */
-  public async claim(nowMs: number, options: { force?: boolean } = {}): Promise<{
+  public async claim(nowMs: number): Promise<{
     claimed: boolean;
     previous?: UsageTelemetryPersistedSnapshot;
   }> {
@@ -44,8 +45,7 @@ export class UsageTelemetrySnapshotStore implements UsageTelemetrySnapshotPersis
       const elapsed = previous ? nowMs - previous.lastAggregatedAt : Number.POSITIVE_INFINITY;
       // A clock that jumped backwards must not freeze the panel for good, so a
       // negative elapsed only counts as throttled inside a sane one-minute band.
-      if (options.force !== true && elapsed >= 0
-        && elapsed < USAGE_TELEMETRY_MIN_AGGREGATION_INTERVAL_MS) {
+      if (elapsed >= 0 && elapsed < USAGE_TELEMETRY_MIN_AGGREGATION_INTERVAL_MS) {
         return { claimed: false, previous };
       }
       const reservation: UsageTelemetryPersistedSnapshot = {

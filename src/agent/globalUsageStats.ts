@@ -24,13 +24,11 @@ export const USAGE_TELEMETRY_RANGES: readonly UsageTelemetryRange[] = ['today', 
 export const DEFAULT_USAGE_TELEMETRY_RANGE: UsageTelemetryRange = '7d';
 /** Global throttle: every project and window shares one scan per window. */
 export const USAGE_TELEMETRY_MIN_AGGREGATION_INTERVAL_MS = 60_000;
-export const USAGE_TELEMETRY_SNAPSHOT_VERSION = 3;
+export const USAGE_TELEMETRY_SNAPSHOT_VERSION = 4;
 /** Snapshot document version; the snapshot store shares this value. */
 export const USAGE_TELEMETRY_STORE_VERSION = USAGE_TELEMETRY_SNAPSHOT_VERSION;
 
 const HOURS_PER_DAY = 24;
-const HOUR_MS = 60 * 60 * 1000;
-const DAY_MS = HOURS_PER_DAY * HOUR_MS;
 const HEATMAP_DAYS = 365;
 const MODEL_TOP_LIMIT = 5;
 const SESSION_TITLE_SOURCE_KEY = 'session_title';
@@ -88,7 +86,10 @@ export interface UsageTelemetryDailySeries {
 export interface UsageTelemetryHourlyPoint {
   /** Local hour of day (0-23) of the bucket start; the window may cross midnight. */
   hour: number;
-  /** ISO start of the one-hour bucket; buckets tile the trailing 24 hours. */
+  /**
+   * ISO start of the local-hour-aligned bucket. Bucket i covers
+   * `[startAt[i], startAt[i + 1])`; the last bucket ends at `rangeEnd`.
+   */
   startAt: string;
   tokens: number;
   requests: number;
@@ -228,7 +229,7 @@ export interface UsageTelemetryPersistedSnapshot {
 /** Storage seam so a host or test can replace the shared snapshot document. */
 export interface UsageTelemetrySnapshotPersistence {
   load(): Promise<UsageTelemetryPersistedSnapshot | undefined>;
-  claim(nowMs: number, options?: { force?: boolean }): Promise<{
+  claim(nowMs: number): Promise<{
     claimed: boolean;
     previous?: UsageTelemetryPersistedSnapshot;
   }>;
@@ -376,6 +377,10 @@ export function startOfLocalDay(date: Date): Date {
   return new Date(date.getFullYear(), date.getMonth(), date.getDate());
 }
 
+export function startOfLocalHour(date: Date): Date {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate(), date.getHours());
+}
+
 export function localDateKey(date: Date): string {
   const year = date.getFullYear();
   const month = String(date.getMonth() + 1).padStart(2, '0');
@@ -384,17 +389,57 @@ export function localDateKey(date: Date): string {
 }
 
 /**
- * `today` is a rolling window: the trailing 24 hours ending at `now`, so just
- * after local midnight the range still covers yesterday and the hourly chart
- * keeps 24 hour-wide columns instead of a single bar. Wider ranges stay
- * aligned to local calendar days.
+ * `today` is a local-hour-aligned 24-hour window: the current local hour
+ * stepped back 23 wall-clock hours, so opening at 01:42 covers yesterday
+ * 02:00 through now and the hourly chart keeps 24 aligned columns. Wider
+ * ranges stay aligned to local calendar days.
  */
 export function usageTelemetryRangeStart(range: UsageTelemetryRange, now: Date): Date {
-  if (range === 'today') return new Date(now.getTime() - DAY_MS);
+  if (range === 'today') {
+    const start = startOfLocalHour(now);
+    start.setHours(start.getHours() - (HOURS_PER_DAY - 1));
+    return start;
+  }
   const days = range === '7d' ? 7 : range === '30d' ? 30 : HEATMAP_DAYS;
   const start = startOfLocalDay(now);
   start.setDate(start.getDate() - (days - 1));
   return start;
+}
+
+/**
+ * Next local hour boundary after `start`. `setHours` keeps the step on the
+ * local wall clock instead of adding 3_600_000 ms, so DST transitions never
+ * shift the bucket grid; a repeated or backward result advances again so the
+ * bucket starts stay strictly increasing.
+ */
+function nextLocalHour(start: Date): Date {
+  const next = new Date(start.getTime());
+  next.setHours(next.getHours() + 1);
+  for (let guard = 0; guard < 4 && next.getTime() <= start.getTime(); guard += 1) {
+    next.setHours(next.getHours() + 1);
+  }
+  return next;
+}
+
+/** 24 local-hour bucket starts beginning at `start`. */
+function hourlyBucketStartTimes(start: Date): number[] {
+  const starts: number[] = [];
+  let cursor = new Date(start.getTime());
+  for (let index = 0; index < HOURS_PER_DAY; index += 1) {
+    starts.push(cursor.getTime());
+    cursor = nextLocalHour(cursor);
+  }
+  return starts;
+}
+
+/** Last bucket whose start is not after `startedMs`, clamped to the 24 buckets. */
+function hourlySlotFor(starts: readonly number[], startedMs: number): number {
+  let slot = 0;
+  for (let index = 1; index < starts.length; index += 1) {
+    if (startedMs >= starts[index]!) slot = index;
+    else break;
+  }
+  return slot;
 }
 
 function heatmapWindowStart(now: Date): Date {
@@ -424,10 +469,12 @@ export function aggregateUsageTelemetry(input: {
   }
   const daily = new Map<string, { accumulator: Accumulator; sessions: Set<string> }>();
   for (const key of dayKeys) daily.set(key, { accumulator: createAccumulator(), sessions: new Set<string>() });
-  // Hourly buckets always describe the trailing 24 hours ending at `now`, one
-  // hour wide each and independent of the selected range: index i covers
-  // [hourlyStartMs + i * HOUR_MS, hourlyStartMs + (i + 1) * HOUR_MS).
-  const hourlyStartMs = nowMs - DAY_MS;
+  // Hourly buckets always describe the 24 local hours of the `today` window,
+  // independent of the selected range: bucket i covers
+  // [hourlyStarts[i], hourlyStarts[i + 1]) and the last bucket starts at the
+  // current local hour and ends at `rangeEnd`.
+  const hourlyStarts = hourlyBucketStartTimes(usageTelemetryRangeStart('today', input.now));
+  const hourlyStartMs = hourlyStarts[0]!;
   const hourly: Accumulator[] = Array.from({ length: HOURS_PER_DAY }, createAccumulator);
 
   const heatCells = new Map<string, UsageTelemetryHeatmapCell>();
@@ -554,10 +601,9 @@ export function aggregateUsageTelemetry(input: {
         if (usage) dayBucket.sessions.add(sessionKey);
       }
       if (startedMs >= hourlyStartMs) {
-        const hourlySlot = Math.min(
-          HOURS_PER_DAY - 1,
-          Math.max(0, Math.floor((startedMs - hourlyStartMs) / HOUR_MS))
-        );
+        // The `now + 60s` tolerance may cross into the next local hour; those
+        // records stay in the last bucket.
+        const hourlySlot = hourlySlotFor(hourlyStarts, startedMs);
         addUsageRecord(hourly[hourlySlot]!, pricedRecord);
       }
       if (project) {
@@ -708,10 +754,10 @@ export function aggregateUsageTelemetry(input: {
     },
     daily: { costCurrency: displayCurrency, points: dailyPoints },
     hourly: hourly.map((accumulator, index) => {
-      const bucketStartMs = hourlyStartMs + index * HOUR_MS;
+      const bucketStart = new Date(hourlyStarts[index]!);
       return {
-        hour: new Date(bucketStartMs).getHours(),
-        startAt: new Date(bucketStartMs).toISOString(),
+        hour: bucketStart.getHours(),
+        startAt: bucketStart.toISOString(),
         tokens: accumulator.totalTokens,
         requests: accumulator.requestCount
       };
@@ -885,6 +931,29 @@ export function normalizeUsageTelemetryPersistedSnapshot(
   };
 }
 
+/**
+ * Hourly buckets must be the local-hour-aligned series: exactly 24 strictly
+ * increasing buckets that each start on a local hour boundary.
+ */
+function isHourlyBucketSeries(value: unknown): boolean {
+  if (!Array.isArray(value) || value.length !== HOURS_PER_DAY) return false;
+  let previousMs = Number.NEGATIVE_INFINITY;
+  for (const point of value) {
+    if (!point || typeof point !== 'object') return false;
+    const candidate = point as Partial<UsageTelemetryHourlyPoint>;
+    if (typeof candidate.hour !== 'number' || !Number.isInteger(candidate.hour)
+      || candidate.hour < 0 || candidate.hour > 23) return false;
+    if (typeof candidate.startAt !== 'string') return false;
+    const startMs = Date.parse(candidate.startAt);
+    if (!Number.isFinite(startMs) || startMs <= previousMs) return false;
+    const date = new Date(startMs);
+    if (date.getMinutes() !== 0 || date.getSeconds() !== 0 || date.getMilliseconds() !== 0) return false;
+    if (date.getHours() !== candidate.hour) return false;
+    previousMs = startMs;
+  }
+  return true;
+}
+
 /** A cached range value is usable only when every section the panel reads exists. */
 function isUsageTelemetryRangeResult(
   value: unknown,
@@ -901,10 +970,7 @@ function isUsageTelemetryRangeResult(
     && typeof totals.totalTokens === 'number'
     && Boolean(result.daily) && typeof result.daily === 'object'
     && Array.isArray(result.daily.points)
-    && Array.isArray(result.hourly)
-    && result.hourly.every((point) => Boolean(point) && typeof point === 'object'
-      && typeof point.hour === 'number'
-      && typeof point.startAt === 'string')
+    && isHourlyBucketSeries(result.hourly)
     && Boolean(result.heatmap) && typeof result.heatmap === 'object'
     && Array.isArray(result.heatmap.cells)
     && Array.isArray(result.models)

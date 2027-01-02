@@ -3167,7 +3167,7 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
         await this.postOtherWorkspaces();
         return;
       case 'getUsageTelemetry':
-        await this.postUsageTelemetry(message.requestId, message.range, message.refresh === true);
+        await this.postUsageTelemetry(message.requestId, message.range);
         return;
       case 'loadOtherWorkspaceSessions':
         await this.postOtherWorkspaceSessions(message.workspaceKey);
@@ -5395,15 +5395,15 @@ export class KeepseekChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   /** Read-only cross-project aggregation; never writes and never takes a write lease. */
-  private async postUsageTelemetry(requestId: string, range: string, refresh: boolean): Promise<void> {
+  private async postUsageTelemetry(requestId: string, range: string): Promise<void> {
     if (!requestId) return;
     const normalizedRange = normalizeUsageTelemetryRange(range);
-    // Only opening the telemetry panel (and its explicit refresh) reaches this
+    // Only opening the telemetry panel and switching its range reach this
     // path. Nothing on startup or in a model turn aggregates all projects, and
     // the shared snapshot store keeps every project and window to one scan per
     // minute.
     try {
-      const opened = await this.globalUsageTelemetry.open(normalizedRange, { refresh });
+      const opened = await this.globalUsageTelemetry.open(normalizedRange);
       if (opened.data && this.views.size) {
         // Cached result first, so the panel paints immediately.
         this.postToWebview({
